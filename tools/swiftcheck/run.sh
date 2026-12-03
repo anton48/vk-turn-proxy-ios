@@ -73,6 +73,9 @@ SOURCES=(
     "$S/ConnectionReport.swift"
     # The csqtt 2.5 link decoder (Foundation + CryptoKit): RUN on vectors.
     "$S/Csqtt25Link.swift"
+    # The calls-only link (Foundation only): the dispatch by type, the line
+    # rules, the wording and the write into UserDefaults are all RUN.
+    "$S/CallListLink.swift"
 )
 
 require_tracked "$0" "${SOURCES[@]}"

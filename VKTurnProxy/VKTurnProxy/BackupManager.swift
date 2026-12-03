@@ -50,6 +50,14 @@ enum BackupError: Error, LocalizedError {
     }
 }
 
+/// What a parsed link turned out to be. A connection link ADDS a server; a
+/// call-list link replaces the global call list and touches no server
+/// (GitHub #119). The envelope's `type` decides — see LinkPayload.
+enum ImportedLink {
+    case connection(ConnectionLink)
+    case calls(CallListImport)
+}
+
 enum BackupManager {
     /// Schema version of AppConfig itself. Bump when the wrapper shape
     /// changes (new top-level fields, restructured settings, etc.).
@@ -399,19 +407,19 @@ enum BackupManager {
     /// with the registered scheme. Throws on any structural error so
     /// the caller can show a single "Connection Link Invalid" alert
     /// with the underlying message.
-    static func parseConnectionLink(from url: URL) throws -> ConnectionLink {
+    static func parseConnectionLink(from url: URL) throws -> ImportedLink {
         // amurcanov compat: wdtt:// links use a flat colon-delimited format,
         // not our base64 payload — route them to the dedicated parser.
         if url.scheme?.lowercased() == "wdtt" {
-            return try parseWdttLink(url.absoluteString)
+            return .connection(try parseWdttLink(url.absoluteString))
         }
         // samosvalishe free-turn-proxy compat: freeturn://<base64url(json)>.
         if url.scheme?.lowercased() == "freeturn" {
-            return try parseFreeturnLink(url.absoluteString)
+            return .connection(try parseFreeturnLink(url.absoluteString))
         }
         // amurcanov csqtt compat: csqtt://connect?… and csqtt://<pw>@<host>:<port>.
         if url.scheme?.lowercased() == "csqtt" {
-            return try parseCsqttLink(url.absoluteString)
+            return .connection(try parseCsqttLink(url.absoluteString))
         }
         guard url.scheme?.lowercased() == "vkturnproxy" else {
             throw BackupError.decodeFailed("URL scheme is not vkturnproxy://")
@@ -433,19 +441,19 @@ enum BackupManager {
     /// Same as parseConnectionLink(from:) but takes the raw clipboard
     /// string. Tolerant of either a full URL ("vkturnproxy://…") or a
     /// bare base64 blob — the user might have copied either form.
-    static func parseConnectionLinkString(_ raw: String) throws -> ConnectionLink {
+    static func parseConnectionLinkString(_ raw: String) throws -> ImportedLink {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         // amurcanov compat: a pasted wdtt:// link (his android server's format).
         if trimmed.lowercased().hasPrefix("wdtt://") {
-            return try parseWdttLink(trimmed)
+            return .connection(try parseWdttLink(trimmed))
         }
         // samosvalishe free-turn-proxy compat: a pasted freeturn:// link.
         if trimmed.lowercased().hasPrefix("freeturn://") {
-            return try parseFreeturnLink(trimmed)
+            return .connection(try parseFreeturnLink(trimmed))
         }
         // amurcanov csqtt compat: a pasted csqtt:// link, either form.
         if trimmed.lowercased().hasPrefix("csqtt://") {
-            return try parseCsqttLink(trimmed)
+            return .connection(try parseCsqttLink(trimmed))
         }
         if let url = URL(string: trimmed), url.scheme?.lowercased() == "vkturnproxy" {
             return try parseConnectionLink(from: url)
@@ -455,9 +463,14 @@ enum BackupManager {
     }
 
     /// Decodes a base64 string (standard or url-safe, with or without
-    /// padding) into the ConnectionLink JSON. Common bottom layer for
-    /// both URL- and clipboard-string entry points.
-    private static func parseConnectionLinkBase64(_ b64Input: String) throws -> ConnectionLink {
+    /// padding) into the link's JSON. Common bottom layer for both URL- and
+    /// clipboard-string entry points.
+    ///
+    /// The envelope's `type` says which payload it is BEFORE any settings are
+    /// decoded (LinkPayload.kind): "connection" adds a server, "calls" replaces
+    /// the global call list (GitHub #119). 🚫 Never by which fields are there —
+    /// a connection payload without its server is refused, not read as calls.
+    private static func parseConnectionLinkBase64(_ b64Input: String) throws -> ImportedLink {
         // Normalise to standard base64 with padding before Foundation's
         // Data(base64Encoded:) — it's strict about both.
         var b64 = b64Input.replacingOccurrences(of: "-", with: "+")
@@ -467,19 +480,22 @@ enum BackupManager {
         guard let data = Data(base64Encoded: b64) else {
             throw BackupError.decodeFailed("Invalid base64 in connection link")
         }
-        let link: ConnectionLink
         do {
-            link = try JSONDecoder().decode(ConnectionLink.self, from: data)
+            switch try LinkPayload.kind(of: data, supportedVersion: supportedConfigVersion) {
+            case .calls:
+                return .calls(try CallListRules.decode(data))
+            case .connection:
+                break
+            }
+        } catch let e as LinkPayloadError {
+            if case .version(let v) = e { throw BackupError.versionMismatch(v) }
+            throw BackupError.decodeFailed(e.errorDescription ?? "invalid link")
+        }
+        do {
+            return .connection(try JSONDecoder().decode(ConnectionLink.self, from: data))
         } catch {
             throw BackupError.decodeFailed("Connection link JSON: \(error.localizedDescription)")
         }
-        if link.version != supportedConfigVersion {
-            throw BackupError.versionMismatch(link.version)
-        }
-        if link.type != "connection" {
-            throw BackupError.decodeFailed("Expected type=connection, got '\(link.type)'")
-        }
-        return link
     }
 
     // MARK: - amurcanov wdtt:// compat link
@@ -884,6 +900,17 @@ enum BackupManager {
         let created = ServerStore.shared.addAndActivate(ServerProfile(link: s))
         SharedLogger.shared.log("[AppDebug] Backup: connection link imported as new server \"\(stripControlChars(created.serverName))\" [\(created.modeLabel)] (peer=\(stripControlChars(created.peerAddress)), numConnections=\(created.numConnections), dnsServers=\(stripControlChars(created.dnsServers)))")
         return created
+    }
+
+    /// Applies a "calls" link: REPLACES the global call list (and sets the
+    /// cookie switch if the link carries it); no server is added or changed.
+    /// Returns how many call links there were before. The log line carries the
+    /// counts and never a link.
+    static func applyCallListLink(_ imp: CallListImport) -> Int {
+        let old = CallListRules.apply(imp, to: UserDefaults.standard)
+        let auth = imp.vkAuth.map { $0 ? "on" : "off" } ?? "unchanged"
+        SharedLogger.shared.log("[AppDebug] Backup: call-list link imported — \(imp.links.count) call link(s) replace \(old), \(imp.skipped) line(s) skipped, VKAuth \(auth)")
+        return old
     }
 
     /// Strip ASCII control characters (CR/LF/etc.) from an imported free-form

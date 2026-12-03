@@ -42,6 +42,7 @@
 		6795B707AE033110D01EB135 /* AppIntents.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 41F2E4485000AF848A0CFE03 /* AppIntents.framework */; };
 		69634039BA6025FF5BECEBF7 /* ProxyConfigRedaction.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1C7C4C08873404E9AB6C562A /* ProxyConfigRedaction.swift */; };
 		6C715D35A7DE938BCED16E7A /* ServerStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC7905B75584E8ECB5B29CDF /* ServerStore.swift */; };
+		72993D5003A1384E68649187 /* CallListLink.swift in Sources */ = {isa = PBXBuildFile; fileRef = AA017CA79A8E3F0FD01ECFA6 /* CallListLink.swift */; };
 		73952EE6108E076CA46AC66B /* WireGuardConfText.swift in Sources */ = {isa = PBXBuildFile; fileRef = D50AB4E14F60429CED233BAF /* WireGuardConfText.swift */; };
 		74676C96495AC72E7D7C7EB5 /* TunnelMTU.swift in Sources */ = {isa = PBXBuildFile; fileRef = C80CE8603F45C625FABAC090 /* TunnelMTU.swift */; };
 		7CA072A4E64691BE582D450C /* RoutingShortcuts.swift in Sources */ = {isa = PBXBuildFile; fileRef = 41B2D2BACDE5E78E1E2E72C2 /* RoutingShortcuts.swift */; };
@@ -174,6 +175,7 @@
 		A54CED450E2D5EC00BF655D8 /* SessionServer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionServer.swift; sourceTree = "<group>"; };
 		A648919F90B0D8CBE826BC6E /* SharedLogger.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SharedLogger.swift; sourceTree = "<group>"; };
 		A8330245254538EE46DB7157 /* VKOAuthWebView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VKOAuthWebView.swift; sourceTree = "<group>"; };
+		AA017CA79A8E3F0FD01ECFA6 /* CallListLink.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CallListLink.swift; sourceTree = "<group>"; };
 		ABD27AB0E7EC764C51D52D10 /* BridgeHeader.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = BridgeHeader.h; sourceTree = "<group>"; };
 		AC23EC10E8345DCDF502ACA0 /* AdvancedView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AdvancedView.swift; sourceTree = "<group>"; };
 		AD358E048E7135E1596359E1 /* AppConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppConfig.swift; sourceTree = "<group>"; };
@@ -277,6 +279,7 @@
 				50685ED014984982ABF8CF0C /* Assets.xcassets */,
 				4D13B015BF30B930DDDB8BBF /* BackupManager.swift */,
 				00AF3235469FAE0005F97B29 /* BridgeHeader.h */,
+				AA017CA79A8E3F0FD01ECFA6 /* CallListLink.swift */,
 				0ACB6146869BD6DC55039EC2 /* ConfigValidation.swift */,
 				265AEB27D8C6B50F6E1B6CB8 /* ConnectButtonAction.swift */,
 				E04340A5B77EA3853EAB93D0 /* ConnectionLinkFragment.swift */,
@@ -509,6 +512,7 @@
 				CBF9B6203060C546C778DABA /* AppConfig.swift in Sources */,
 				121CB1E4F13DAA593FF6B4D9 /* AppEntitlements.swift in Sources */,
 				FD1864DD0B5915A3945CE086 /* BackupManager.swift in Sources */,
+				72993D5003A1384E68649187 /* CallListLink.swift in Sources */,
 				23FB3FA154A0B74AE5DFB39C /* ConfigValidation.swift in Sources */,
 				BB1A6E7006B44511D4D22F68 /* ConnectButtonAction.swift in Sources */,
 				91082FA4C05ECE0FC876A499 /* ConnectionLinkFragment.swift in Sources */,

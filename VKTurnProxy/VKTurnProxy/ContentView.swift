@@ -487,7 +487,7 @@ struct SettingsView: View {
     // URL is handled by `ConnectionLinkImporter` at the root, and re-attaching
     // the inbox here would give the app two consumers (double prompt, or one
     // swallowing the other's URL). → ConnectionLinkImport.swift.
-    @State private var pendingConnectionLink: ConnectionLink? = nil
+    @State private var pendingConnectionLink: ImportedLink? = nil
     @State private var showConnectionLinkConfirm = false
 
     // serverModeBinding lived here until the server-mode Picker moved into

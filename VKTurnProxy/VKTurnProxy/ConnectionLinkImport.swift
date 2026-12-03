@@ -19,7 +19,7 @@ import SwiftUI
 struct ConnectionLinkImporter: View {
     @StateObject private var inbox = ConnectionLinkInbox.shared
 
-    @State private var pending: ConnectionLink?
+    @State private var pending: ImportedLink?
     @State private var showConfirm = false
     @State private var resultTitle = ""
     @State private var resultMessage: String?
@@ -159,6 +159,21 @@ enum ConnectionLinkPrompt {
     static let importedTitle = "Connection Link Imported"
     static let invalidTitle = "Connection Link Invalid"
 
+    /// What the user is about to get, by the link's kind. A call-list link
+    /// (GitHub #119) is the one kind that REPLACES something — the global call
+    /// list — and its wording says so and says that no server is touched.
+    static func message(for imported: ImportedLink) -> String {
+        switch imported {
+        case .connection(let link):
+            return message(for: link)
+        case .calls(let imp):
+            let d = UserDefaults.standard
+            return CallListRules.message(for: imp,
+                                         currentList: d.string(forKey: CallListRules.vkLinkKey) ?? "",
+                                         currentVKAuth: d.bool(forKey: CallListRules.vkAuthKey))
+        }
+    }
+
     /// What the user is about to get. Names what will be CREATED rather than
     /// what gets overwritten: since build 179 a link ADDS a named server and
     /// makes it active instead of replacing the current configuration.
@@ -252,9 +267,15 @@ enum ConnectionLinkPrompt {
     /// Applies the link and returns the message to show afterwards — with the
     /// name the server actually got (a collision with an existing name adds
     /// " 2", which the confirmation could not know).
-    static func apply(_ link: ConnectionLink) -> String {
-        let created = BackupManager.applyConnectionLink(link)
-        return "Added \"\(created.serverName)\" [\(created.modeLabel)] and made it active. Reconnect to use it."
+    static func apply(_ imported: ImportedLink) -> String {
+        switch imported {
+        case .connection(let link):
+            let created = BackupManager.applyConnectionLink(link)
+            return "Added \"\(created.serverName)\" [\(created.modeLabel)] and made it active. Reconnect to use it."
+        case .calls(let imp):
+            let old = BackupManager.applyCallListLink(imp)
+            return CallListRules.receipt(new: imp.links.count, old: old)
+        }
     }
 
     /// "a", "a and b", "a, b and c".

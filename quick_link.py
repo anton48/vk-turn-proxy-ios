@@ -45,6 +45,23 @@ Three ways to feed it:
        peerPublicKey / vkLink / peerAddress still come from CONFIG — the server
        side is fixed; only the client keypair + tunnel IP vary per client.
 
+    4. A CALLS-ONLY link (app builds after 502): it carries the VK call links
+       and nothing of a server. Importing it REPLACES the app's global call
+       list and adds no server — one link for a whole group, with no key in
+       it, to hand out again whenever the calls change:
+
+           python3 quick_link.py -calls
+           python3 quick_link.py -calls vkturnproxy-backup.json
+           python3 quick_link.py -calls https://vk.ru/call/join/<token> https://vk.ru/call/join/<token>
+           python3 quick_link.py -calls -vk-auth on vkturnproxy-backup.json
+
+       With no further argument the links are CONFIG["vkLink"] (one per line);
+       a file argument is a CONFIG-shaped JSON or a Full Backup (its global
+       vkLink); anything else is taken as the call links themselves.
+       "-vk-auth on|off" also sets the app's "Use VK account (cookie) auth"
+       switch; without it the device keeps its own. The payload's "type" is
+       "calls" — an app build that does not know it refuses the link by name.
+
 Required fields (the link is rejected by the iOS parser if any are
 missing or empty):
 
@@ -158,6 +175,7 @@ Export/Import flow in the app instead.
 import base64
 import json
 import os
+import re
 import sys
 
 # Edit these to your deployment values, then run the script.
@@ -402,6 +420,81 @@ def build_link(settings):
     return f"vkturnproxy://import?data={b64}"
 
 
+# ─── the calls-only link (the -calls mode) ──────────────────────────────────
+# The same envelope with another "type": the app replaces its global call list
+# and adds no server (anton48/vk-turn-proxy-ios#119). The rules below are the
+# app's own (CallListLink.swift) — a line it would skip, or a list it would
+# refuse, is refused HERE, where the person who can fix it reads the message.
+
+CALLS_TYPE = "calls"
+CALLS_MAX = 20
+CALL_LINK = re.compile(
+    r"https://(?:www\.|m\.)?(?:vk\.(?:com|ru)/call/join/|vk\.me/join/)([A-Za-z0-9_-]{16,128})"
+)
+
+
+def call_links(vk_link):
+    """The call links of a vkLink value: one per line, blank lines dropped."""
+    return [line.strip() for line in str(vk_link or "").splitlines() if line.strip()]
+
+
+def build_calls_link(links, vk_auth=None):
+    kept, seen, bad = [], set(), []
+    for n, link in enumerate(links, 1):
+        m = CALL_LINK.fullmatch(link)
+        if m is None:
+            bad.append(n)
+        elif m.group(1) not in seen:
+            seen.add(m.group(1))
+            kept.append(link)
+    if bad:
+        raise SystemExit(
+            "ERROR: not a VK call link (https://vk.ru/call/join/<token>, "
+            "https://vk.com/call/join/<token> or https://vk.me/join/<token>): "
+            f"line(s) {', '.join(map(str, bad))}"
+        )
+    if not kept:
+        raise SystemExit("ERROR: no VK call link to put into the link")
+    if len(kept) > CALLS_MAX:
+        raise SystemExit(f"ERROR: {len(kept)} call links; the app accepts at most {CALLS_MAX} in one link")
+    settings = {"vkLink": "\n".join(kept)}
+    if vk_auth is not None:
+        settings["vkAuth"] = bool(vk_auth)
+    payload = {
+        "version": SCHEMA_VERSION,
+        "type": CALLS_TYPE,
+        "settings": settings,
+    }
+    raw = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    b64 = base64.urlsafe_b64encode(raw).decode("ascii").rstrip("=")
+    return f"vkturnproxy://import?data={b64}"
+
+
+def calls_mode(args):
+    """-calls [-vk-auth on|off] [CONFIG.json | backup.json | LINK ...]"""
+    vk_auth = None
+    rest = []
+    i = 0
+    while i < len(args):
+        if args[i] in ("-vk-auth", "--vk-auth"):
+            if i + 1 >= len(args) or args[i + 1] not in ("on", "off"):
+                raise SystemExit("ERROR: -vk-auth needs on or off")
+            vk_auth = args[i + 1] == "on"
+            i += 2
+            continue
+        rest.append(args[i])
+        i += 1
+    if not rest:
+        links = call_links(CONFIG.get("vkLink"))
+    elif len(rest) == 1 and os.path.isfile(rest[0]):
+        with open(rest[0], "r", encoding="utf-8") as f:
+            data = json.load(f)
+        links = call_links(data.get("settings", data).get("vkLink"))
+    else:
+        links = rest
+    return build_calls_link(links, vk_auth)
+
+
 # ─── WireGuard keypair generation (for the -gen-peer-key mode) ──────────────
 # Pure-Python X25519 (RFC 7748) so the script stays dependency-free. Produces
 # the same base64 keys as `wg genkey` / `wg pubkey`.
@@ -461,6 +554,10 @@ def peer_section(settings, public_key_b64):
 
 def main():
     argv = sys.argv
+    # -calls: a link with the VK call links alone — no server, no key.
+    if len(argv) > 1 and argv[1] == "-calls":
+        print(calls_mode(argv[2:]))
+        return
     # -gen-peer-key: generate a fresh WireGuard client keypair, override
     # CONFIG["privateKey"] with it (even if already filled), optionally override
     # tunnelAddress from a second "ip/mask" arg, then emit the link AND the

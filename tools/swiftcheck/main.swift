@@ -5059,6 +5059,237 @@ do {
           "Go's probe names every relay in turn_addresses — the key the app reads")
 }
 
+// The calls-only link (anton48/vk-turn-proxy-ios#119): `vkturnproxy://` with
+// "type":"calls" replaces the GLOBAL call list and touches no server.
+//
+// 🚫 The kind is the envelope's `type` and nothing else — a connection payload
+// without its server is refused, never read as a call list. The dispatch, the
+// line rules, the wording and the write are in CallListLink.swift and are RUN
+// here; the scans below pin only where they are plugged in.
+do {
+    func payload(_ json: String) -> Data { Data(json.utf8) }
+    func kindOrError(_ json: String, version: Int = 1) -> Result<LinkPayloadKind, LinkPayloadError> {
+        do { return .success(try LinkPayload.kind(of: payload(json), supportedVersion: version)) }
+        catch let e as LinkPayloadError { return .failure(e) }
+        catch { return .failure(.notJSON("other")) }
+    }
+    func isNotJSON(_ r: Result<LinkPayloadKind, LinkPayloadError>) -> Bool {
+        if case .failure(.notJSON) = r { return true }
+        return false
+    }
+
+    // — the dispatch —
+    check(kindOrError(#"{"version":1,"type":"connection","settings":{}}"#) == .success(.connection),
+          "type=connection is a connection link, whatever its settings hold")
+    check(kindOrError(#"{"version":1,"type":"calls","settings":{}}"#) == .success(.calls),
+          "type=calls is a call-list link")
+    check(kindOrError(#"{"version":1,"type":"full","settings":{}}"#) == .failure(.unknownType("full")),
+          "a backup's type is refused by name")
+    check(kindOrError(#"{"version":1,"type":"Calls","settings":{}}"#) == .failure(.unknownType("Calls")),
+          "the type is matched exactly")
+    check(kindOrError(#"{"version":2,"type":"calls","settings":{}}"#) == .failure(.version(2)),
+          "another schema version is refused before the type is looked at")
+    check(kindOrError(#"{"version":2,"type":"nonsense"}"#) == .failure(.version(2)),
+          "the version is judged first")
+    check(isNotJSON(kindOrError(#"{"version":1,"settings":{}}"#)) && isNotJSON(kindOrError("not json")),
+          "an envelope without a type, or no JSON at all, is a decode error")
+    check(LinkPayloadError.unknownType("ab cd\n<x>!").errorDescription?.contains("'abcdx'") == true
+          && LinkPayloadError.unknownType(String(repeating: "z", count: 90)).errorDescription?.contains(String(repeating: "z", count: 25)) == false,
+          "the sender's type goes into the alert as letters and digits, and not much of it")
+
+    // — one line: a VK call link or not —
+    let tok = "TESTtoken000000000000000000000000000000000A"
+    for good in ["https://vk.com/call/join/\(tok)", "https://vk.ru/call/join/\(tok)", "https://vk.me/join/\(tok)",
+                 "https://m.vk.com/call/join/\(tok)", "https://www.vk.ru/call/join/\(tok)",
+                 "HTTPS://VK.RU/call/join/\(tok)", "  https://vk.ru/call/join/\(tok)  ",
+                 "https://vk.ru/call/join/" + String(repeating: "a", count: 16),
+                 "https://vk.ru/call/join/" + String(repeating: "a", count: 128)] {
+        check(CallListRules.callToken(good) != nil, "a VK call link is accepted: \(good.prefix(34))…")
+    }
+    check(CallListRules.callToken("https://vk.ru/call/join/\(tok)") == tok
+          && CallListRules.callToken("https://vk.me/join/\(tok)") == tok,
+          "the call's token is what comes back, whichever host named it")
+    let bad: [(String, String)] = [
+        ("http://vk.ru/call/join/\(tok)", "http"),
+        ("vkturnproxy://vk.ru/call/join/\(tok)", "another scheme"),
+        ("https://vk.ru.example/call/join/\(tok)", "a host that only begins like VK's"),
+        ("https://evilvk.ru/call/join/\(tok)", "a host that only ends like VK's"),
+        ("https://vk.ru@example.org/call/join/\(tok)", "VK's name as the user of another host"),
+        ("https://user@vk.ru/call/join/\(tok)", "a user"),
+        ("https://vk.ru:8443/call/join/\(tok)", "a port"),
+        ("https://vk.ru/call/join/\(tok)?x=1", "a query"),
+        ("https://vk.ru/call/join/\(tok)#frag", "a fragment"),
+        ("https://vk.ru/call/join/\(tok)/more", "a longer path"),
+        ("https://vk.ru/join/\(tok)", "vk.me's path on vk.ru"),
+        ("https://vk.me/call/join/\(tok)", "vk.ru's path on vk.me"),
+        ("https://www.m.vk.ru/call/join/\(tok)", "two prefixes"),
+        ("https://vk.ru/call/join/" + String(repeating: "a", count: 15), "a token of 15"),
+        ("https://vk.ru/call/join/" + String(repeating: "a", count: 129), "a token of 129"),
+        ("https://vk.ru/call/join/TESTtoken.0000000000000000", "a dot in the token"),
+        ("https://vk.ru/call/join/TESTtoken%410000000000000000", "an escape in the token"),
+        ("https://vk.ru/call/join/TESTtoken0000000000000000é", "a letter outside ASCII"),
+        (tok, "a bare token"),
+        ("", "an empty line"),
+        ("https://vk.ru/call/join/\(tok)\u{07}", "a control character behind the token"),
+        ("https://vk.ru/call/join/TESTtoken 0000000000000000", "a space inside the token"),
+        ("https://vk.ru/call/join/\(tok)\nhttps://vk.ru/call/join/\(tok)", "two links in one line's place"),
+    ]
+    for (line, what) in bad {
+        check(CallListRules.callToken(line) == nil, "not a call link: \(what)")
+    }
+
+    // — the list —
+    func accepted(_ list: String, vkAuth: Bool? = nil) -> Result<CallListImport, LinkPayloadError> {
+        do { return .success(try CallListRules.accept(CallListSettings(vkLink: list, vkAuth: vkAuth))) }
+        catch let e as LinkPayloadError { return .failure(e) }
+        catch { return .failure(.notJSON("other")) }
+    }
+    func link(_ n: Int, host: String = "vk.ru") -> String {
+        "https://\(host)/call/join/TESTtoken" + String(repeating: "0", count: 30) + String(format: "%04d", n)
+    }
+    check(accepted("  \(link(1)) \r\njunk line\n\n\(link(2))\n") == .success(CallListImport(links: [link(1), link(2)], skipped: 1, vkAuth: nil)),
+          "the lines are trimmed, kept in order, a blank one is nothing and one that is no call link is counted and left out")
+    check(accepted("\(link(1))\n\(link(1, host: "vk.com"))\n\(link(1))") == .success(CallListImport(links: [link(1)], skipped: 0, vkAuth: nil)),
+          "a call named twice — by either host — is taken once, as first written, and is not a skipped line")
+    check(accepted(link(1), vkAuth: true) == .success(CallListImport(links: [link(1)], skipped: 0, vkAuth: true))
+          && accepted(link(1), vkAuth: false) == .success(CallListImport(links: [link(1)], skipped: 0, vkAuth: false)),
+          "the cookie switch travels with the list")
+    check(accepted("") == .failure(.noCallLinks(skipped: 0)) && accepted("junk\nmore junk") == .failure(.noCallLinks(skipped: 2)),
+          "a payload with no call link is refused — and says how many lines it looked at")
+    let twenty = (1...20).map { link($0) }.joined(separator: "\n")
+    check((try? accepted(twenty).get())?.links.count == 20, "twenty call links are accepted")
+    check(accepted(twenty + "\n" + link(21)) == .failure(.tooManyCallLinks(21)),
+          "twenty-one are refused whole — a list cut short would look complete")
+    check((try? accepted(twenty + "\n" + link(7, host: "vk.com")).get())?.links.count == 20,
+          "the limit counts calls, not lines: a repeat does not push a list over it")
+    check(CallListRules.maxLinks == 20, "the limit is twenty")
+
+    // — a whole payload —
+    func decoded(_ json: String) -> Result<CallListImport, LinkPayloadError> {
+        do { return .success(try CallListRules.decode(payload(json))) }
+        catch let e as LinkPayloadError { return .failure(e) }
+        catch { return .failure(.notJSON("other")) }
+    }
+    check(decoded(#"{"version":1,"type":"calls","settings":{"vkLink":"\#(link(1))\n\#(link(2))","vkAuth":true}}"#)
+            == .success(CallListImport(links: [link(1), link(2)], skipped: 0, vkAuth: true)),
+          "a calls payload decodes into the list and the switch")
+    check(decoded(#"{"version":1,"type":"calls","settings":{"vkLink":"\#(link(1))","peerAddress":"relay.example:1","privateKey":"k","serverName":"x"}}"#)
+            == .success(CallListImport(links: [link(1)], skipped: 0, vkAuth: nil)),
+          "🚫 whatever else a calls payload carries is not read — it cannot bring a server with it")
+    if case .failure(.notJSON) = decoded(#"{"version":1,"type":"calls","settings":{"vkAuth":true}}"#) {} else {
+        check(false, "a calls payload without vkLink is a decode error")
+    }
+    // The generator's own output (quick_link.py -calls, made-up tokens).
+    let generated = "eyJzZXR0aW5ncyI6eyJ2a0xpbmsiOiJodHRwczovL3ZrLnJ1L2NhbGwvam9pbi9URVNUdG9rZW4wMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDBBXG5odHRwczovL3ZrLmNvbS9jYWxsL2pvaW4vVEVTVHRva2VuMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwQiJ9LCJ0eXBlIjoiY2FsbHMiLCJ2ZXJzaW9uIjoxfQ"
+    if let data = Data(base64Encoded: generated + String(repeating: "=", count: (4 - generated.count % 4) % 4)) {
+        check((try? LinkPayload.kind(of: data, supportedVersion: 1)) == .calls
+              && (try? CallListRules.decode(data))?.links == ["https://vk.ru/call/join/TESTtoken000000000000000000000000000000000A",
+                                                               "https://vk.com/call/join/TESTtoken000000000000000000000000000000000B"],
+              "a link made by quick_link.py -calls is read as the generator wrote it")
+    } else {
+        check(false, "the generator's fixture is base64")
+    }
+    let py = source("quick_link.py")
+    check(py.contains("CALLS_TYPE = \"calls\"") && py.contains("\"type\": CALLS_TYPE,") && py.contains("CALLS_MAX = 20")
+          && py.contains("r\"https://(?:www\\.|m\\.)?(?:vk\\.(?:com|ru)/call/join/|vk\\.me/join/)([A-Za-z0-9_-]{16,128})\""),
+          "quick_link.py writes the app's type, the app's limit and the app's line rule")
+
+    // — the wording —
+    let one = CallListImport(links: [link(1)], skipped: 0, vkAuth: nil)
+    let m0 = CallListRules.message(for: one, currentList: "", currentVKAuth: false)
+    check(m0 == "Replace the VK call links with the 1 from this link? This device has none now. No server is added or changed.",
+          "the confirmation says what replaces what and that no server is touched")
+    let m3 = CallListRules.message(for: CallListImport(links: [link(1), link(2)], skipped: 0, vkAuth: nil),
+                                   currentList: "\(link(5))\n \n\(link(6))\n\(link(7))", currentVKAuth: false)
+    check(m3.contains("with the 2 from this link") && m3.contains("The 3 on this device will be removed."),
+          "it counts the links on the device as the app reads them — blank lines are none")
+    check(CallListRules.message(for: CallListImport(links: [link(1)], skipped: 1, vkAuth: nil), currentList: "", currentVKAuth: false)
+            .contains(" 1 line of the link is not a VK call link and will be skipped.")
+          && CallListRules.message(for: CallListImport(links: [link(1)], skipped: 2, vkAuth: nil), currentList: "", currentVKAuth: false)
+            .contains(" 2 lines of the link are not VK call links and will be skipped.")
+          && !m0.contains("skipped"),
+          "skipped lines are said, with their number, and only when there are any")
+    let trust = "your signed-in VK account joins these calls"
+    func msg(_ link: Bool?, _ current: Bool) -> String {
+        CallListRules.message(for: CallListImport(links: ["x"], skipped: 0, vkAuth: link), currentList: "", currentVKAuth: current)
+    }
+    check(msg(true, false).contains("Turns \"Use VK account (cookie) auth\" ON.") && msg(true, false).contains(trust),
+          "a link that switches cookie auth on says so, and says whose account will join")
+    check(msg(false, true).contains("Turns \"Use VK account (cookie) auth\" OFF.") && !msg(false, true).contains(trust),
+          "a link that switches it off says so — and the account sentence is not for a mode being left")
+    check(!msg(nil, true).contains("Turns") && msg(nil, true).contains(trust)
+          && !msg(true, true).contains("Turns") && msg(true, true).contains(trust),
+          "with cookie auth staying on nothing is said to turn, and the account sentence stands")
+    check(!msg(nil, false).contains("Turns") && !msg(nil, false).contains(trust)
+          && !msg(false, false).contains("Turns") && !msg(false, false).contains(trust),
+          "with cookie auth staying off neither is said")
+    check(CallListRules.receipt(new: 2, old: 5) == "VK call links replaced: 2 now (5 before). No server was added or changed. Reconnect to use them.",
+          "the receipt gives both counts and says a reconnect is needed")
+
+    // — the write —
+    let d = freshDefaults("calllist-apply")
+    d.set("\(link(5))\n\(link(6))\n\(link(7))", forKey: "vkLink")
+    d.set("kept", forKey: "peerAddress")
+    let old = CallListRules.apply(CallListImport(links: [link(1), link(2)], skipped: 3, vkAuth: nil), to: d)
+    check(old == 3 && d.string(forKey: "vkLink") == "\(link(1))\n\(link(2))",
+          "the list is REPLACED — one link a line, nothing of the old one left — and the old count comes back")
+    check(d.object(forKey: "VKAuth") == nil && d.string(forKey: "peerAddress") == "kept",
+          "a link without the switch leaves it as it was, and nothing else is written")
+    CallListRules.apply(CallListImport(links: [link(3)], skipped: 0, vkAuth: true), to: d)
+    check(d.object(forKey: "VKAuth") as? Bool == true && d.string(forKey: "vkLink") == link(3), "a link with the switch on sets it")
+    CallListRules.apply(CallListImport(links: [link(3)], skipped: 0, vkAuth: false), to: d)
+    check(d.object(forKey: "VKAuth") as? Bool == false, "and with it off clears it")
+    check(CallListRules.vkLinkKey == "vkLink" && CallListRules.vkAuthKey == "VKAuth"
+          && source("VKTurnProxy/VKTurnProxy/TunnelManager.swift").contains("d.string(forKey: \"vkLink\")")
+          && source("VKTurnProxy/VKTurnProxy/TunnelManager.swift").contains("useCookieAuth: d.bool(forKey: \"VKAuth\")"),
+          "the keys written are the ones the tunnel's config is built from")
+
+    // — where it is plugged in (scans) —
+    let backup = source("VKTurnProxy/VKTurnProxy/BackupManager.swift")
+    let b64Body: String = {
+        guard let a = backup.range(of: "private static func parseConnectionLinkBase64("),
+              let z = backup.range(of: "// MARK: - amurcanov wdtt:// compat link", range: a.upperBound..<backup.endIndex) else { return "" }
+        return String(backup[a.lowerBound..<z.lowerBound])
+    }()
+    check(!b64Body.isEmpty && inOrder(b64Body, ["switch try LinkPayload.kind(of: data, supportedVersion: supportedConfigVersion) {",
+                                                "case .calls:",
+                                                "return .calls(try CallListRules.decode(data))",
+                                                "return .connection(try JSONDecoder().decode(ConnectionLink.self, from: data))"]),
+          "the parser asks the envelope's type first and decodes the settings of that kind alone")
+    check(b64Body.contains("if case .version(let v) = e { throw BackupError.versionMismatch(v) }"),
+          "another schema version keeps its own error")
+    check(backup.contains("static func parseConnectionLink(from url: URL) throws -> ImportedLink {")
+          && backup.contains("static func parseConnectionLinkString(_ raw: String) throws -> ImportedLink {")
+          && backup.contains("enum ImportedLink {\n    case connection(ConnectionLink)\n    case calls(CallListImport)\n}"),
+          "a tapped link and a pasted one both come back as one of the two kinds")
+    let appConfig = source("VKTurnProxy/VKTurnProxy/AppConfig.swift")
+    check(appConfig.contains("    let vkLink: String\n    let peerAddress: String\n"),
+          "🚫 a connection link's vkLink and peerAddress stay required — a link without its server is an error, not a call list")
+    let applyBody: String = {
+        guard let a = backup.range(of: "static func applyCallListLink("),
+              let z = backup.range(of: "/// Strip ASCII control characters", range: a.upperBound..<backup.endIndex) else { return "" }
+        return String(backup[a.lowerBound..<z.lowerBound])
+    }()
+    check(applyBody.contains("let old = CallListRules.apply(imp, to: UserDefaults.standard)")
+          && !applyBody.contains("ServerStore") && !applyBody.contains("ServerProfile"),
+          "applying a call list writes the globals through the one rule and touches no server")
+    check(applyBody.contains("SharedLogger.shared.log(") && !applyBody.contains("imp.links.joined") && !applyBody.contains("\\(imp.links)"),
+          "its log line carries the counts and never a call link")
+    let prompt = source("VKTurnProxy/VKTurnProxy/ConnectionLinkImport.swift")
+    check(prompt.contains("static func message(for imported: ImportedLink) -> String {")
+          && prompt.contains("return CallListRules.message(for: imp,")
+          && prompt.contains("currentList: d.string(forKey: CallListRules.vkLinkKey) ?? \"\",")
+          && prompt.contains("currentVKAuth: d.bool(forKey: CallListRules.vkAuthKey))"),
+          "the confirmation for a call list is the rule's, fed with what the device holds now")
+    check(prompt.contains("static func apply(_ imported: ImportedLink) -> String {")
+          && inOrder(prompt, ["case .calls(let imp):\n            let old = BackupManager.applyCallListLink(imp)",
+                              "return CallListRules.receipt(new: imp.links.count, old: old)"]),
+          "Import applies a call list through the one path and shows its receipt")
+    check(prompt.contains("@State private var pending: ImportedLink?")
+          && source("VKTurnProxy/VKTurnProxy/ContentView.swift").contains("@State private var pendingConnectionLink: ImportedLink? = nil"),
+          "both presenters — the tapped link's and the pasted one's — hold either kind")
+}
+
 print("")
 if failures == 0 {
     print("swiftcheck: all checks passed")
