@@ -569,6 +569,7 @@ func csqttStartImpl(proxyConfigJSON string) int32 {
 		TurnPort:    cfg.TurnPort,
 		TurnServers: cfg.TurnServers,
 		SeededTURN:  seed,
+		ControlTCP:  !cfg.UseUDP,
 	})
 	e := &csqttEntry{ctx: ctx, cancel: cancel, pool: pool, started: time.Now(), dialed: make(chan struct{}), mtu: csqttMTU}
 	if gen25 {

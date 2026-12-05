@@ -661,7 +661,7 @@ func NewProxy(cfg Config) *Proxy {
 			poolSize = 2 * n
 		}
 	}
-	p.credPool = newCredPool(ctx, poolSize, cfg.CredPoolCooldown, cfg.CredCachePath, p.fetchFreshCreds)
+	p.credPool = newCredPool(ctx, poolSize, cfg.CredPoolCooldown, cfg.CredCachePath, p.fetchFreshCreds, withControlTCP(!cfg.UseUDP))
 	p.credPool.setColdStartTarget(cfg.NumConns)
 	// A relay the pool marks UNREACHABLE ends the sessions still on it
 	// (relaymarkend.go); the pool calls this outside its lock.
