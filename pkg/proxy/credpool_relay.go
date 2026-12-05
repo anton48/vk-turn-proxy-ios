@@ -1014,7 +1014,7 @@ func (cp *credPool) relayQuarantineUntilLocked(relay string) time.Time {
 	if !ok {
 		return time.Time{}
 	}
-	if until := t.Add(credSaturationCooldown); until.After(time.Now()) {
+	if until := t.Add(cp.seatCooldown()); until.After(time.Now()) {
 		return until
 	}
 	return time.Time{}

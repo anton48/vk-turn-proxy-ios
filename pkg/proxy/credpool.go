@@ -60,6 +60,15 @@ type CredPoolConfig struct {
 	// Fetch replaces the standard VK fetcher (tests, or another minter). It
 	// must return ("host:port", creds, nil) with creds.Addresses non-empty.
 	Fetch func(allowCaptchaBlock bool, slot int) (string, *TURNCreds, error)
+	// ControlTCP says the TURN control connection is TCP, as the app's default
+	// transport is. The relay then deletes an allocation when its control
+	// connection closes, so a credential's seats are reusable a second after
+	// its lease ends instead of after VK's 600 s lifetime — the path-change
+	// smart-pause, the load-from-disk clock and the relay's quota clock all
+	// shrink to the relay's second (seatCooldown). false keeps the historical
+	// conservative view; a caller that does not know the transport should
+	// leave it false.
+	ControlTCP bool
 }
 
 // CredPool wraps the package's credPool for use outside Proxy.
@@ -108,7 +117,7 @@ func NewCredPool(ctx context.Context, cfg CredPoolConfig) *CredPool {
 			size = 2 * n // two per link; the list's fixed entries are added by setOverride (growForListLocked)
 		}
 	}
-	p.cp = newCredPool(ctx, size, cfg.Cooldown, cfg.CachePath, fetch)
+	p.cp = newCredPool(ctx, size, cfg.Cooldown, cfg.CachePath, fetch, withControlTCP(cfg.ControlTCP))
 	p.cp.setColdStartTarget(cfg.NumConns)
 	p.cp.setOverride(turnOverride{servers: ResolveTURNServers(ctx, cfg.TurnServers, resolvedVKHostIPs), raw: cfg.TurnServers, host: cfg.TurnServer, port: cfg.TurnPort}) // names → IPs first (#105)
 	if cfg.SeededTURN != nil {
