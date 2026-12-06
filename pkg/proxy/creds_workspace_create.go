@@ -1,0 +1,124 @@
+package proxy
+
+// Creating a VK WorkSpace call as a guest (2026-12-06).
+//
+// A WorkSpace guest — no login — may CREATE a call: okcdn's
+// vchat.startConversation, with a conversation id the client makes up and
+// createJoinLink=true, answers with the new call's join code. The app's "Get
+// WorkSpace call URL" control puts a link made of it into the call list, and
+// from there on nothing is new: every mint joins that link through
+// getVKCredsViaWorkspace like any other WorkSpace link.
+//
+//	1–4. workspaceGuestSession           a guest whose scope names no call — there is none yet
+//	5.   okcdn vchat.startConversation   → id, join_link
+//	6.   okcdn vchat.hangupConversation  → the creating guest leaves
+//
+// The call outlives its creator's leave: a new guest joined one by its link
+// a quarter of an hour after its creator had left (measured on a stand the day
+// this was written).
+//
+// 🚫 Nothing here mints. The creation's answer carries TURN credentials too,
+// and they are not used: a call made at every mint is the one thing this path
+// is NOT for — one call a press of a button, then joins.
+//
+// 🚫 The link that is returned has been READ BACK by parseCallLink, the one
+// reader every mint goes through. A join link that reader would not take as
+// a WorkSpace link with that very code is refused here, in words: a link this
+// function hands out is one the tunnel can use.
+
+import (
+	"errors"
+	"fmt"
+	"log"
+	neturl "net/url"
+	"strings"
+
+	"github.com/google/uuid"
+)
+
+// CreateWorkspaceCall creates a new VK WorkSpace call as a guest and returns
+// its link (https://calls.myteam.mail.ru/join/<code>). No login and no cookie
+// is involved; the cookie switch does not concern it. Nothing of a token, and
+// nothing of the join code but its length, reaches the log or an error.
+func CreateWorkspaceCall() (string, error) {
+	const step = "create (vchat.startConversation)"
+	name := generateName()
+	log.Printf("workspace: creating a call — guest name: %s", name)
+
+	// The scope's word after "calls/" is free at the service when a call is
+	// created (a fixed word and a random one were both taken) — a random one
+	// each time.
+	g, err := workspaceGuestSession(name, "calls/"+strings.ReplaceAll(uuid.New().String(), "-", "")[:12])
+	if err != nil {
+		return "", err
+	}
+
+	// Step 5: the call. Its id is ours to choose; the answer repeats it.
+	convID := uuid.New().String()
+	form := neturl.Values{
+		"method":          {"vchat.startConversation"},
+		"format":          {"JSON"},
+		"application_key": {workspaceOKAppKey},
+		"session_key":     {g.sessionKey},
+		"anonymToken":     {g.callToken},
+		"conversationId":  {convID},
+		"isVideo":         {"false"},
+		"protocolVersion": {"6"},
+		"createJoinLink":  {"true"},
+	}
+	resp, err := workspacePost(workspaceOKEndpoint, "application/x-www-form-urlencoded", []byte(form.Encode()), g.ua)
+	if err != nil {
+		return "", fmt.Errorf("workspace %s: %w", step, err)
+	}
+	if err := okcdnAnswerError(resp, step); err != nil {
+		return "", err
+	}
+
+	// Step 6: the creating guest leaves — whatever becomes of the link below:
+	// it is in the call either way. IN LINE, unlike a mint's: nobody waits for
+	// a credential here, and the app that asked may not live to run a
+	// goroutine left behind.
+	callID, _ := extractStrFromResp(resp, "id")
+	if callID == "" {
+		callID = convID
+	}
+	workspaceHangup(callID, g.sessionKey, g.ua)
+
+	raw, _ := extractStrFromResp(resp, "join_link")
+	if raw == "" {
+		return "", fmt.Errorf("workspace %s: no join link in the answer (its fields: %v)", step, workspaceFields(resp))
+	}
+	link, code, err := workspaceLinkOf(raw)
+	if err != nil {
+		return "", fmt.Errorf("workspace %s: %w", step, err)
+	}
+	log.Printf("workspace: call created — a join code of %d characters", len(code))
+	return link, nil
+}
+
+// workspaceLinkOf turns the creation answer's join link — a bare join code,
+// or a whole link — into the call link the list holds, and returns the code
+// with it. The code is whatever parseCallLink reads in the link: a bare code
+// must come back WHOLE, and a whole link must be one of the WorkSpace calls
+// host. An error says the length and the host, never the value.
+func workspaceLinkOf(raw string) (link, code string, err error) {
+	s := strings.TrimSpace(raw)
+	bare := !strings.Contains(s, "://")
+	candidate := s
+	if bare {
+		candidate = "https://" + workspaceCallsHost + "/join/" + s
+	}
+	kind, code := parseCallLink(candidate)
+	if kind != callLinkWorkspace || code == "" || (bare && code != s) {
+		return "", "", fmt.Errorf("the answer's join link is not one this client reads as a WorkSpace call link (%d characters, host %q)", len(s), hostOf(candidate))
+	}
+	return "https://" + workspaceCallsHost + "/join/" + code, code, nil
+}
+
+// WorkspaceCaptchaAsked reports whether err is a captcha asked on the
+// WorkSpace front — the one refusal a caller outside this package says in its
+// own words ("try again later") rather than by the error's text.
+func WorkspaceCaptchaAsked(err error) bool {
+	var c *workspaceCaptchaError
+	return errors.As(err, &c)
+}

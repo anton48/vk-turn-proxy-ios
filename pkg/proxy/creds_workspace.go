@@ -159,15 +159,81 @@ func getVKCredsViaWorkspace(code string) (*TURNCreds, error) {
 	if code == "" {
 		return nil, errors.New("workspace: the link has no join code (expected https://" + workspaceCallsHost + "/join/<code>)")
 	}
-	ua := GetSessionUserAgent()
-	deviceID := strings.ReplaceAll(uuid.New().String(), "-", "")
 	name := generateName()
 	log.Printf("workspace: guest join — name: %s", name)
+	g, err := workspaceGuestSession(name, "calls/"+code)
+	if err != nil {
+		return nil, err
+	}
 
-	// Step 1: a guest of this call.
+	// Step 5: the join — TURN credentials.
+	form5 := neturl.Values{
+		"method":          {"vchat.joinConversationByLink"},
+		"format":          {"JSON"},
+		"application_key": {workspaceOKAppKey},
+		"joinLink":        {code},
+		"session_key":     {g.sessionKey},
+		"anonymToken":     {g.callToken},
+		"isVideo":         {"false"},
+		"protocolVersion": {"6"},
+		"capabilities":    {"253F"},
+	}
+	resp5, err := workspacePost(workspaceOKEndpoint, "application/x-www-form-urlencoded", []byte(form5.Encode()), g.ua)
+	if err != nil {
+		return nil, fmt.Errorf("workspace step5 (vchat.joinConversationByLink): %w", err)
+	}
+	if err := okcdnAnswerError(resp5, "step5 (vchat.joinConversationByLink)"); err != nil {
+		return nil, err
+	}
+
+	// Step 6: leave the call — whenever the join answered with a conversation,
+	// whatever becomes of the credential below: the guest is in the call
+	// either way.
+	if callID, _ := extractStrFromResp(resp5, "id"); callID != "" {
+		workspaceLeave(func() { workspaceHangup(callID, g.sessionKey, g.ua) })
+	} else {
+		log.Printf("workspace: the join answer names no conversation — the guest stays in the call")
+	}
+
+	user, _ := extractStrFromResp(resp5, "turn_server", "username")
+	pass, _ := extractStrFromResp(resp5, "turn_server", "credential")
+	if user == "" || pass == "" {
+		return nil, fmt.Errorf("workspace step5 (vchat.joinConversationByLink): no TURN username or credential in the answer (its fields: %v)", workspaceFields(resp5))
+	}
+	addresses := parseTURNAddressesFromResp(resp5)
+	if len(addresses) == 0 {
+		return nil, errors.New("workspace step5 (vchat.joinConversationByLink): turn_server.urls empty")
+	}
+
+	log.Printf("workspace: SUCCESS — username=%s, addresses=%v", user, addresses)
+	return &TURNCreds{
+		Username:  user,
+		Password:  pass,
+		Address:   addresses[0],
+		Addresses: addresses,
+	}, nil
+}
+
+// workspaceGuest is a guest's session at both services — what steps 1–4 give
+// and every later request of that guest is made with.
+type workspaceGuest struct {
+	callToken  string // the WorkSpace API's token for the call service
+	sessionKey string // okcdn's session for that token
+	ua         string
+}
+
+// workspaceGuestSession makes steps 1–4: a guest named name with the given
+// scope, its WorkSpace session, the call token, okcdn's session. The ONE place
+// those four requests are made — the mint and the call's creation both start
+// here. Nothing of a token reaches the log or an error.
+func workspaceGuestSession(name, scope string) (*workspaceGuest, error) {
+	ua := GetSessionUserAgent()
+	deviceID := strings.ReplaceAll(uuid.New().String(), "-", "")
+
+	// Step 1: a guest, with the scope its caller names.
 	body1, err := json.Marshal(map[string]interface{}{
 		"reqId":  uuid.New().String(),
-		"params": map[string]interface{}{"name": name, "scopes": []string{"calls/" + code}},
+		"params": map[string]interface{}{"name": name, "scopes": []string{scope}},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("workspace step1 (auth/guest): %w", err)
@@ -257,53 +323,7 @@ func getVKCredsViaWorkspace(code string) (*TURNCreds, error) {
 		return nil, fmt.Errorf("workspace step4 (auth.anonymLogin): no session_key in the answer (its fields: %v)", workspaceFields(resp4))
 	}
 	log.Printf("workspace: step4 OK, session_key (%d chars)", len(sessionKey))
-
-	// Step 5: the join — TURN credentials.
-	form5 := neturl.Values{
-		"method":          {"vchat.joinConversationByLink"},
-		"format":          {"JSON"},
-		"application_key": {workspaceOKAppKey},
-		"joinLink":        {code},
-		"session_key":     {sessionKey},
-		"anonymToken":     {callToken},
-		"isVideo":         {"false"},
-		"protocolVersion": {"6"},
-		"capabilities":    {"253F"},
-	}
-	resp5, err := workspacePost(workspaceOKEndpoint, "application/x-www-form-urlencoded", []byte(form5.Encode()), ua)
-	if err != nil {
-		return nil, fmt.Errorf("workspace step5 (vchat.joinConversationByLink): %w", err)
-	}
-	if err := okcdnAnswerError(resp5, "step5 (vchat.joinConversationByLink)"); err != nil {
-		return nil, err
-	}
-
-	// Step 6: leave the call — whenever the join answered with a conversation,
-	// whatever becomes of the credential below: the guest is in the call
-	// either way.
-	if callID, _ := extractStrFromResp(resp5, "id"); callID != "" {
-		workspaceLeave(func() { workspaceHangup(callID, sessionKey, ua) })
-	} else {
-		log.Printf("workspace: the join answer names no conversation — the guest stays in the call")
-	}
-
-	user, _ := extractStrFromResp(resp5, "turn_server", "username")
-	pass, _ := extractStrFromResp(resp5, "turn_server", "credential")
-	if user == "" || pass == "" {
-		return nil, fmt.Errorf("workspace step5 (vchat.joinConversationByLink): no TURN username or credential in the answer (its fields: %v)", workspaceFields(resp5))
-	}
-	addresses := parseTURNAddressesFromResp(resp5)
-	if len(addresses) == 0 {
-		return nil, errors.New("workspace step5 (vchat.joinConversationByLink): turn_server.urls empty")
-	}
-
-	log.Printf("workspace: SUCCESS — username=%s, addresses=%v", user, addresses)
-	return &TURNCreds{
-		Username:  user,
-		Password:  pass,
-		Address:   addresses[0],
-		Addresses: addresses,
-	}, nil
+	return &workspaceGuest{callToken: callToken, sessionKey: sessionKey, ua: ua}, nil
 }
 
 // workspaceLeave runs a mint's hang-up. The mint does not wait for it: the
