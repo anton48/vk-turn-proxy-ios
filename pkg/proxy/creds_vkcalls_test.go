@@ -340,18 +340,57 @@ func TestPathChangeHooksDropTheVKConnectionPool(t *testing.T) {
 	}
 }
 
+// A request that dies on the client library's own framing race — an HTTP/2
+// frame read as an HTTP/1 answer — is the connection's failure, not the
+// service's: it is asked again ONCE, on a fresh client. Beside it the refused
+// arm: an answer that merely is not JSON is the service's, and is not asked
+// again.
+func TestSessionPostRetriesAMalformedResponseOnAFreshClient(t *testing.T) {
+	f := newFakeVK(t)
+	useFakeVK(t, f)
+	if _, err := vkCallsPost(fakeVKURL, "ua"); err != nil { // the client has served a request: it may hold a bad connection
+		t.Fatalf("warm-up request: %v", err)
+	}
+	var clients []tls_client.HttpClient
+	malformed := errors.New(`Post "https://calls.okcdn.ru/fb.do": net/http: HTTP/1.x transport connection broken: malformed HTTP response "\x00\x00\x12\x04\x00"`)
+	resp, err := sessionPost("test", func(c tls_client.HttpClient) (map[string]interface{}, error) {
+		clients = append(clients, c)
+		if len(clients) == 1 {
+			return nil, malformed
+		}
+		return map[string]interface{}{"ok": true}, nil
+	})
+	if err != nil || resp["ok"] != true {
+		t.Fatalf("the request was not carried through: %v", err)
+	}
+	if len(clients) != 2 || clients[0] == clients[1] {
+		t.Fatalf("%d attempts (the same client twice: %v) — want one retry on a FRESH client", len(clients), len(clients) == 2 && clients[0] == clients[1])
+	}
+
+	calls := 0
+	_, err = sessionPost("test", func(tls_client.HttpClient) (map[string]interface{}, error) {
+		calls++
+		return nil, errors.New("the answer is not JSON (HTTP 200, 21 bytes)")
+	})
+	if err == nil || calls != 1 {
+		t.Fatalf("an answer that is not JSON was asked %d times (err %v) — the service's own answer is not retried", calls, err)
+	}
+}
+
 // What is and is not a network-class error: the socket's and the timer's are,
 // VK's answers are not — those must reach the caller's fallback unchanged.
 func TestIsNetworkClassError(t *testing.T) {
 	for text, want := range map[string]bool{
-		`Post "https://api.vk.me/x": context deadline exceeded`:                                                   true,
-		`Post "https://api.vk.me/x": net/http: request canceled (Client.Timeout exceeded while awaiting headers)`: true,
-		`read tcp 192.168.0.7:59321->203.0.113.15:443: read: can't assign requested address`:                      true,
-		`dial tcp: lookup api.vk.me: no such host`:                                                                true,
-		`write tcp 10.0.0.2:1->203.0.113.16:443: write: broken pipe`:                                              true,
-		`unmarshal: invalid character '<', body: <html>`:                                                          false,
-		`vkcalls step2 (calls.start): VK error 14: Captcha need`:                                                  false,
-		`vkcalls: no session client`:                                                                              false,
+		`Post "https://api.vk.me/x": context deadline exceeded`:                                                                               true,
+		`Post "https://api.vk.me/x": net/http: request canceled (Client.Timeout exceeded while awaiting headers)`:                             true,
+		`read tcp 192.168.0.7:59321->203.0.113.15:443: read: can't assign requested address`:                                                  true,
+		`dial tcp: lookup api.vk.me: no such host`:                                                                                            true,
+		`write tcp 10.0.0.2:1->203.0.113.16:443: write: broken pipe`:                                                                          true,
+		`Post "https://calls.okcdn.ru/fb.do": net/http: HTTP/1.x transport connection broken: malformed HTTP response "\x00\x00\x12\x04\x00"`: true,
+		`the answer is not JSON (HTTP 200, 21 bytes)`:                                                                                         false,
+		`unmarshal: invalid character '<', body: <html>`:                                                                                      false,
+		`vkcalls step2 (calls.start): VK error 14: Captcha need`:                                                                              false,
+		`vkcalls: no session client`:                                                                                                          false,
 	} {
 		if got := isNetworkClassError(errors.New(text)); got != want {
 			t.Errorf("isNetworkClassError(%q) = %v, want %v", text, got, want)

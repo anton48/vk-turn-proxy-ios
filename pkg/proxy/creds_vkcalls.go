@@ -369,6 +369,12 @@ var networkErrorKinds = []string{
 	"unexpected EOF",
 	"http2: client connection",  // fhttp: "force closed via ClientConn.Close" / "lost" — a neighbour stream's write hit the dead socket
 	"http2: server sent GOAWAY", // VK closed a pooled connection under a request in flight
+	// "…transport connection broken: malformed HTTP response": the client
+	// library read an HTTP/2 frame as an HTTP/1 answer — its own race when
+	// several requests go out at once (three mints starting together; met
+	// twice on 2026-12-06, at different steps of a mint). The connection's,
+	// not the service's: the same request passes on another connection.
+	"malformed HTTP response",
 }
 
 // isNetworkClassError reports whether err is the socket's or the timer's, not
