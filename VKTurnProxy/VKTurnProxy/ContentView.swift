@@ -475,6 +475,9 @@ struct SettingsView: View {
     @State private var showVKAuthLogin = false
     @State private var showVKCallCreate = false
     @State private var vkCallStatus = ""
+    // "Get WorkSpace call URL": a creation under way, and its outcome line.
+    @State private var wsCallCreating = false
+    @State private var wsCallStatus = ""
     @State private var showDeleteCookiesConfirm = false
     @State private var vkCookieInfo: VKCookieStore.Stored? = nil
     @State private var alertMessage: String? = nil
@@ -526,16 +529,29 @@ struct SettingsView: View {
     private func createVKCall(token: String) async {
         switch await VKCallsAPI.startCall(accessToken: token) {
         case let .success(created):
-            let link = created.joinLink.trimmingCharacters(in: .whitespacesAndNewlines)
-            if vkLinkLines.contains(link) {
+            guard let list = CallListRules.insertingFirst(created.joinLink, into: vkLinkLines) else {
                 vkCallStatus = "VK returned a link that is already in the list."
                 return
             }
-            vkLink = ([link] + vkLinkLines).joined(separator: "\n")
+            vkLink = list
             vkCallStatus = "Call created and added as the first link."
         case let .failure(err):
             vkCallStatus = err.userMessage
         }
+    }
+    /// Create a VK WorkSpace call as a guest — no account — and put its link
+    /// first, as `createVKCall` does. What the answer means, what becomes of
+    /// the list and what the line says are `WorkspaceCallCreation`'s; this
+    /// only carries them out.
+    @MainActor
+    private func createWorkspaceCall() async {
+        wsCallCreating = true
+        wsCallStatus = WorkspaceCallCreation.creatingStatus
+        let outcome = await WorkspaceCallsAPI.createCall()
+        let applied = WorkspaceCallCreation.apply(outcome, to: vkLinkLines, cookieAuth: vkAuthEnabled)
+        if let list = applied.list { vkLink = list }
+        wsCallStatus = applied.status
+        wsCallCreating = false
     }
     // Cookie-mode connection cap. Shared with the value connect() actually
     // applies (TunnelConfig.effectiveNumConnections) so the label can't drift
@@ -598,6 +614,25 @@ struct SettingsView: View {
                         .foregroundColor(.secondary)
                 }
                 Text("Creates a new VK call FROM YOUR VK ACCOUNT and puts its link at the top of the field above. This is not anonymous: the call belongs to the account you confirm on the next screen, so a burner is recommended. Created from the saved VK login; the cookie-auth toggle below may stay off.")
+                    .font(.caption2)
+                    .foregroundColor(.secondary)
+
+                // The same without an account: a VK WorkSpace call can be made
+                // by a GUEST. No login is its precondition, so nothing gates
+                // the control but a creation already under way — every press
+                // makes a call on VK's side.
+                Button {
+                    Task { await createWorkspaceCall() }
+                } label: {
+                    Label("Get WorkSpace call URL", systemImage: "person.badge.plus")
+                }
+                .disabled(wsCallCreating)
+                if !wsCallStatus.isEmpty {
+                    Text(wsCallStatus)
+                        .font(.caption2)
+                        .foregroundColor(.secondary)
+                }
+                Text("Creates a new VK WorkSpace call as a guest — no VK account is used — and puts its link at the top of the field above. With “Use VK account (cookie) auth” off, the next connect joins that call as a guest.")
                     .font(.caption2)
                     .foregroundColor(.secondary)
             }

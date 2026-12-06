@@ -76,6 +76,9 @@ SOURCES=(
     # The calls-only link (Foundation only): the dispatch by type, the line
     # rules, the wording and the write into UserDefaults are all RUN.
     "$S/CallListLink.swift"
+    # The "Get WorkSpace call URL" control's rule (Foundation only): the
+    # answer's reading, what a press does to the list and its words are RUN.
+    "$S/WorkspaceCallCreation.swift"
 )
 
 require_tracked "$0" "${SOURCES[@]}"

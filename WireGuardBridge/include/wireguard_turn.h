@@ -229,6 +229,17 @@ const char *wgProbeVKCreds(const char *linkID, const char *vkHostIPsJSON,
                            const char *savedToken1, const char *savedClientID,
                            double savedTs, double savedAttempt);
 
+/// Create a new VK WorkSpace call as a guest — no login, no cookie — and
+/// return its link. Runs in the CALLING process (the main app's "Get
+/// WorkSpace call URL" control). Blocking: six HTTPS requests; call it off
+/// the main thread. Nothing is minted and no tunnel is involved.
+///
+/// Returns a JSON C string — caller must free():
+///   {"status":"ok",      "link":"https://calls.myteam.mail.ru/join/<code>"}
+///   {"status":"captcha", "message":"..."}
+///   {"status":"error",   "message":"..."}
+const char *wgCreateWorkspaceCall(void);
+
 /// Get library version.
 /// @return Version string
 const char *wgVersion(void);

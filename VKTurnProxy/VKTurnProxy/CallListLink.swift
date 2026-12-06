@@ -214,6 +214,16 @@ enum CallListRules {
         }
     }
 
+    /// A call link the app has just made goes FIRST in the list and the other
+    /// lines are kept: line one is the call the next connect uses — the whole
+    /// point of making one. nil when the link is a line of the list already.
+    /// The ONE rule both "Get … call URL" controls use.
+    static func insertingFirst(_ link: String, into lines: [String]) -> String? {
+        let made = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        if lines.contains(made) { return nil }
+        return ([made] + lines).joined(separator: "\n")
+    }
+
     /// The non-empty lines of a call list, as the app reads the global setting.
     static func lines(_ raw: String) -> [String] {
         raw.split(whereSeparator: { $0.isNewline })

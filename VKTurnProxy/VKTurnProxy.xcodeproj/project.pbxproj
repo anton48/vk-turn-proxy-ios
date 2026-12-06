@@ -59,12 +59,14 @@
 		9AF94263F91A1841F2B88B04 /* AdvancedView.swift in Sources */ = {isa = PBXBuildFile; fileRef = AC23EC10E8345DCDF502ACA0 /* AdvancedView.swift */; };
 		9FC59D2A14AA5E66C86F6C95 /* OSLogReader.swift in Sources */ = {isa = PBXBuildFile; fileRef = B579DDFDDB7800E681CAC9C4 /* OSLogReader.swift */; };
 		A02BF48D27F1B0BCFADA8912 /* ConnectionLinkInbox.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9BFB01AD2F5F70DE3F7A4A8C /* ConnectionLinkInbox.swift */; };
+		A566E29D34E066FD8868C324 /* WorkspaceCallCreation.swift in Sources */ = {isa = PBXBuildFile; fileRef = C7FE5DD2122FBB7C1E792D56 /* WorkspaceCallCreation.swift */; };
 		A5F981BC28E1E88C8DE0F804 /* SessionServer.swift in Sources */ = {isa = PBXBuildFile; fileRef = A54CED450E2D5EC00BF655D8 /* SessionServer.swift */; };
 		A91D8A56BEB9208F5DB59DD6 /* SpeedTestServerPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7C7ECFED5F30EC971C412EFC /* SpeedTestServerPicker.swift */; };
 		AACB3A08FC4C5ACF9B5D9FE0 /* VPNActivityAttributes.swift in Sources */ = {isa = PBXBuildFile; fileRef = 284043E2EA6CAC284FF241D3 /* VPNActivityAttributes.swift */; };
 		AE025DA7D5CF543AFACF6F20 /* VKCookieStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = D5927A5725339CB3E0F08E4B /* VKCookieStore.swift */; };
 		B1B5B221672B08CCCC35BE51 /* PacketTunnelProvider.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D06132B25271A4E9DA8F0C6 /* PacketTunnelProvider.swift */; };
 		BB1A6E7006B44511D4D22F68 /* ConnectButtonAction.swift in Sources */ = {isa = PBXBuildFile; fileRef = 265AEB27D8C6B50F6E1B6CB8 /* ConnectButtonAction.swift */; };
+		BB897DF7B8A904FEBCA4FAE6 /* WorkspaceCallsAPI.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C6120E97B6C3386A245E4B9 /* WorkspaceCallsAPI.swift */; };
 		C07AD74762F97A40A235BC7A /* VKCallCreationGate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 520A89BC048B5B2568DC9866 /* VKCallCreationGate.swift */; };
 		C272EDFB69425D4F95736DE9 /* LiveActivityController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8B1A512B35CE1D505CB1A3CD /* LiveActivityController.swift */; };
 		C283D9BDC8B44E083F84A76B /* ConnectionReport.swift in Sources */ = {isa = PBXBuildFile; fileRef = 54AD060976AEB359770E134A /* ConnectionReport.swift */; };
@@ -156,6 +158,7 @@
 		54AD060976AEB359770E134A /* ConnectionReport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConnectionReport.swift; sourceTree = "<group>"; };
 		54B78245B4410AB09F5B6E47 /* VPNConfigFailure.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VPNConfigFailure.swift; sourceTree = "<group>"; };
 		58612E89BCBF7234C05D3831 /* VPNLiveActivity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VPNLiveActivity.swift; sourceTree = "<group>"; };
+		5C6120E97B6C3386A245E4B9 /* WorkspaceCallsAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceCallsAPI.swift; sourceTree = "<group>"; };
 		605ED1D89D0F1886A8414767 /* NetworkExtension.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = NetworkExtension.framework; path = System/Library/Frameworks/NetworkExtension.framework; sourceTree = SDKROOT; };
 		618AF5E8F98BA1F32614B29C /* PublishChain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PublishChain.swift; sourceTree = "<group>"; };
 		642EE859E329B8CA42D7FEB6 /* SpeedTestPath.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeedTestPath.swift; sourceTree = "<group>"; };
@@ -184,6 +187,7 @@
 		B72BF34DDA41B9171843CDA5 /* CredCache.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CredCache.swift; sourceTree = "<group>"; };
 		B9126F72D30AE6D3503CC167 /* VKTurnProxyWidgetBundle.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VKTurnProxyWidgetBundle.swift; sourceTree = "<group>"; };
 		C3A5B4FA5218B9A32CDB5F78 /* SwiftUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = SwiftUI.framework; path = System/Library/Frameworks/SwiftUI.framework; sourceTree = SDKROOT; };
+		C7FE5DD2122FBB7C1E792D56 /* WorkspaceCallCreation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceCallCreation.swift; sourceTree = "<group>"; };
 		C80CE8603F45C625FABAC090 /* TunnelMTU.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnelMTU.swift; sourceTree = "<group>"; };
 		CFF216A96C8B2716DA861C50 /* LiveActivityIntents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveActivityIntents.swift; sourceTree = "<group>"; };
 		D0A267ADEB4BF4BEA7C448CE /* UnseededStartPolicy.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = UnseededStartPolicy.swift; sourceTree = "<group>"; };
@@ -334,6 +338,8 @@
 				284043E2EA6CAC284FF241D3 /* VPNActivityAttributes.swift */,
 				54B78245B4410AB09F5B6E47 /* VPNConfigFailure.swift */,
 				D50AB4E14F60429CED233BAF /* WireGuardConfText.swift */,
+				C7FE5DD2122FBB7C1E792D56 /* WorkspaceCallCreation.swift */,
+				5C6120E97B6C3386A245E4B9 /* WorkspaceCallsAPI.swift */,
 			);
 			path = VKTurnProxy;
 			sourceTree = "<group>";
@@ -565,6 +571,8 @@
 				AACB3A08FC4C5ACF9B5D9FE0 /* VPNActivityAttributes.swift in Sources */,
 				55808C77B750142FE667ECDE /* VPNConfigFailure.swift in Sources */,
 				73952EE6108E076CA46AC66B /* WireGuardConfText.swift in Sources */,
+				A566E29D34E066FD8868C324 /* WorkspaceCallCreation.swift in Sources */,
+				BB897DF7B8A904FEBCA4FAE6 /* WorkspaceCallsAPI.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

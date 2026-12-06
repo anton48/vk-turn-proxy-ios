@@ -1213,6 +1213,43 @@ func wgProbeVKCreds(linkID, vkHostIPsJSON, savedSID, savedKey, savedToken1, save
 	return C.CString(string(out))
 }
 
+// workspaceCallAnswer is wgCreateWorkspaceCall's answer: the JSON the app
+// reads. Plain Go, apart from the export, so that a test reaches it — a test
+// cannot call an exported cgo function.
+//
+//	{"status":"ok","link":"https://calls.myteam.mail.ru/join/<code>"}
+//	{"status":"captcha","message":"…"}   the service asked for a captcha
+//	{"status":"error","message":"…"}     anything else, in the error's own words
+func workspaceCallAnswer(create func() (string, error)) string {
+	resp := map[string]interface{}{}
+	link, err := create()
+	switch {
+	case err == nil:
+		resp["status"] = "ok"
+		resp["link"] = link
+	case errors.Is(err, proxy.ErrWorkspaceCaptcha):
+		resp["status"] = "captcha"
+		resp["message"] = err.Error()
+	default:
+		resp["status"] = "error"
+		resp["message"] = err.Error()
+	}
+	out, mErr := json.Marshal(resp)
+	if mErr != nil {
+		out = []byte(`{"status":"error","message":"the answer could not be encoded"}`)
+	}
+	return string(out)
+}
+
+// wgCreateWorkspaceCall creates a new VK WorkSpace call as a guest — no
+// login — from the calling process (the main app's "Get WorkSpace call URL"
+// control) and answers with its link. Blocking: six HTTPS requests.
+//
+//export wgCreateWorkspaceCall
+func wgCreateWorkspaceCall() *C.char {
+	return C.CString(workspaceCallAnswer(proxy.CreateWorkspaceCall))
+}
+
 //export wgVersion
 func wgVersion() *C.char {
 	return C.CString("0.1.0-turn")

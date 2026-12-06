@@ -27,7 +27,6 @@ package proxy
 // function hands out is one the tunnel can use.
 
 import (
-	"errors"
 	"fmt"
 	"log"
 	neturl "net/url"
@@ -39,7 +38,8 @@ import (
 // CreateWorkspaceCall creates a new VK WorkSpace call as a guest and returns
 // its link (https://calls.myteam.mail.ru/join/<code>). No login and no cookie
 // is involved; the cookie switch does not concern it. Nothing of a token, and
-// nothing of the join code but its length, reaches the log or an error.
+// nothing of the join code but its length, reaches the log or an error. A
+// captcha asked on the way is ErrWorkspaceCaptcha (errors.Is).
 func CreateWorkspaceCall() (string, error) {
 	const step = "create (vchat.startConversation)"
 	name := generateName()
@@ -113,12 +113,4 @@ func workspaceLinkOf(raw string) (link, code string, err error) {
 		return "", "", fmt.Errorf("the answer's join link is not one this client reads as a WorkSpace call link (%d characters, host %q)", len(s), hostOf(candidate))
 	}
 	return "https://" + workspaceCallsHost + "/join/" + code, code, nil
-}
-
-// WorkspaceCaptchaAsked reports whether err is a captcha asked on the
-// WorkSpace front — the one refusal a caller outside this package says in its
-// own words ("try again later") rather than by the error's text.
-func WorkspaceCaptchaAsked(err error) bool {
-	var c *workspaceCaptchaError
-	return errors.As(err, &c)
 }

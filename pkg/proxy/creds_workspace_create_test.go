@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"reflect"
@@ -187,16 +188,24 @@ func TestWorkspaceCreateRefusals(t *testing.T) {
 }
 
 // A captcha at the creation is said as one, and a caller outside the package
-// can tell it without reading the text.
+// tells it by what the error IS — never by its words.
 func TestWorkspaceCreateCaptchaIsTold(t *testing.T) {
 	f := newFakeWorkspaceForCreate(t)
 	f.answers[wsKeyCreate] = `{"error_code":14,"error_msg":"Captcha needed","captcha_sid":"1"}`
 	_, err := CreateWorkspaceCall()
-	if !WorkspaceCaptchaAsked(err) {
+	if !errors.Is(err, ErrWorkspaceCaptcha) {
 		t.Fatalf("a captcha answer is not told as one: %v", err)
 	}
-	if WorkspaceCaptchaAsked(nil) || WorkspaceCaptchaAsked(fmt.Errorf("workspace create: a captcha is asked")) {
-		t.Error("something that is no captcha error is told as one")
+	if errors.Is(err, ErrCookieRejected) {
+		t.Error("a WorkSpace captcha is told as another package error too")
+	}
+	if errors.Is(fmt.Errorf("workspace create: a captcha is asked — not solved on this path"), ErrWorkspaceCaptcha) {
+		t.Error("words that only speak of a captcha are told as one")
+	}
+	// The mint's captcha is the same kind of thing.
+	f.answers[wsKeyJoin] = `{"error_code":14,"error_msg":"Captcha needed"}`
+	if _, err := GetVKCreds(wsLink, nil, "", "", 0, 0, "", ""); !errors.Is(err, ErrWorkspaceCaptcha) {
+		t.Errorf("a captcha at the join is not ErrWorkspaceCaptcha: %v", err)
 	}
 }
 

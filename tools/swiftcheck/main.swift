@@ -5424,6 +5424,128 @@ do {
           "quick_link.py -calls takes a WorkSpace link by the app's line rule and names a call by its kind and token")
 }
 
+// MARK: - "Get WorkSpace call URL": a guest-made call's link put first in the list (2026-12-06)
+//
+// A press asks the app's Go library to create a VK WorkSpace call as a guest
+// (wgCreateWorkspaceCall) and puts the link it answers with FIRST in the call
+// list. What the answer means, what becomes of the list and what the line
+// under the control says are one value type, RUN here; the scans pin where it
+// is plugged in — the control, the bridge call, the export and the words the
+// two sides exchange.
+do {
+    print("\n— the WorkSpace call control: the answer, the list, the words")
+    let code = "AbCdEf0123456789_xyz-XYZ"
+    let ws = "https://calls.myteam.mail.ru/join/\(code)"
+    let vk = "https://vk.ru/call/join/abcDEFabcDEFabcDEF"
+    func answer(_ fields: [String: Any]) -> String {
+        String(data: try! JSONSerialization.data(withJSONObject: fields), encoding: .utf8)!
+    }
+    let notRead = WorkspaceCallCreation.Outcome.failed("VK answered with a link this app does not read as a VK WorkSpace call link")
+    let noAnswer = WorkspaceCallCreation.Outcome.failed("the app's network library gave no readable answer")
+
+    // — the answer's reading —
+    check(WorkspaceCallCreation.outcome(bridgeAnswer: answer(["status": "ok", "link": ws])) == .created(link: ws)
+          && WorkspaceCallCreation.outcome(bridgeAnswer: answer(["status": "ok", "link": "  \(ws)\n"])) == .created(link: ws),
+          "an ok answer with a WorkSpace call link is a created call, the link trimmed")
+    for (what, link) in [
+        ("a VK call link", vk),
+        ("the calls host over http", "http://calls.myteam.mail.ru/join/\(code)"),
+        ("a link with a query", ws + "?x=1"),
+        ("a code too short for a call link", "https://calls.myteam.mail.ru/join/abc"),
+        ("another host", "https://example.org/join/\(code)"),
+        ("a bare code", code),
+        ("nothing", ""),
+    ] {
+        check(WorkspaceCallCreation.outcome(bridgeAnswer: answer(["status": "ok", "link": link])) == notRead,
+              "🚨 an ok answer is refused when the list's own rule does not read its link as WorkSpace's: \(what)")
+    }
+    check(WorkspaceCallCreation.outcome(bridgeAnswer: answer(["status": "ok"])) == notRead,
+          "an ok answer with no link is refused")
+    check(WorkspaceCallCreation.outcome(bridgeAnswer: answer(["status": "captcha", "message": "workspace create: a captcha is asked"])) == .captcha,
+          "a captcha answer is a captcha, whatever its words")
+    check(WorkspaceCallCreation.outcome(bridgeAnswer: answer(["status": "error", "message": " workspace step1 (auth/guest): status 40000 \n"]))
+            == .failed("workspace step1 (auth/guest): status 40000")
+          && WorkspaceCallCreation.outcome(bridgeAnswer: answer(["status": "error"])) == .failed("no reason was given")
+          && WorkspaceCallCreation.outcome(bridgeAnswer: answer(["status": "something new", "link": ws])) == .failed("no reason was given"),
+          "an error is said in its own words; a status this side does not know is an error and creates nothing")
+    check(WorkspaceCallCreation.outcome(bridgeAnswer: nil) == noAnswer
+          && WorkspaceCallCreation.outcome(bridgeAnswer: "not json") == noAnswer
+          && WorkspaceCallCreation.outcome(bridgeAnswer: "[1]") == noAnswer,
+          "no answer, or one that is no JSON object, is said as that")
+
+    // — the one insert-first rule —
+    check(CallListRules.insertingFirst(ws, into: [vk]) == ws + "\n" + vk
+          && CallListRules.insertingFirst("  \(ws)\n", into: []) == ws
+          && CallListRules.insertingFirst(vk, into: [ws, "x"]) == vk + "\n" + ws + "\nx",
+          "a made link goes first, trimmed, and the other lines are kept in their order")
+    check(CallListRules.insertingFirst(ws, into: [vk, ws]) == nil && CallListRules.insertingFirst(" \(ws) ", into: [ws]) == nil,
+          "a link that is a line of the list already changes nothing")
+
+    // — what a press does —
+    let created = WorkspaceCallCreation.Outcome.created(link: ws)
+    check(WorkspaceCallCreation.apply(created, to: [vk], cookieAuth: false)
+            == WorkspaceCallCreation.Applied(list: ws + "\n" + vk, status: "Call created and added as the first link. The next connect joins it as a guest."),
+          "a created call: its link first, and with the cookie switch off the line says the next connect joins it")
+    check(WorkspaceCallCreation.apply(created, to: [vk], cookieAuth: true)
+            == WorkspaceCallCreation.Applied(list: ws + "\n" + vk, status: "Call created and added as the first link. It is not used while “Use VK account (cookie) auth” is on."),
+          "with the cookie switch on the link is stored all the same and the line says it is not used")
+    check(WorkspaceCallCreation.apply(created, to: [ws], cookieAuth: false)
+            == WorkspaceCallCreation.Applied(list: nil, status: "VK returned a link that is already in the list."),
+          "a link already in the list leaves the list alone and says so")
+    check(WorkspaceCallCreation.apply(.captcha, to: [vk], cookieAuth: false)
+            == WorkspaceCallCreation.Applied(list: nil, status: "VK asked for a captcha before creating the call. Try again later or from another network.")
+          && WorkspaceCallCreation.apply(.failed("why"), to: [vk], cookieAuth: false)
+            == WorkspaceCallCreation.Applied(list: nil, status: "The call was not created: why"),
+          "a captcha and a failure change no list and say what happened")
+    check(WorkspaceCallCreation.creatingStatus == "Creating a VK WorkSpace call…", "the line while a creation is under way")
+
+    // — where it is plugged in —
+    let cv = source("VKTurnProxy/VKTurnProxy/ContentView.swift")
+    check(inOrder(cv, ["private func createWorkspaceCall() async {",
+                       "wsCallCreating = true",
+                       "wsCallStatus = WorkspaceCallCreation.creatingStatus",
+                       "let outcome = await WorkspaceCallsAPI.createCall()",
+                       "let applied = WorkspaceCallCreation.apply(outcome, to: vkLinkLines, cookieAuth: vkAuthEnabled)",
+                       "if let list = applied.list { vkLink = list }",
+                       "wsCallStatus = applied.status",
+                       "wsCallCreating = false\n    }"])
+          && cv.components(separatedBy: "wsCallCreating = true").count - 1 == 1
+          && cv.components(separatedBy: "WorkspaceCallsAPI.createCall()").count - 1 == 1,
+          "the control's handler carries out the rule's answer: the list it names, the line it says, and the control free again at the end")
+    if let label = cv.range(of: "Label(\"Get WorkSpace call URL\", systemImage: \"person.badge.plus\")"),
+       let end = cv.range(of: "            Section {", range: label.upperBound..<cv.endIndex) {
+        let control = String(cv[label.upperBound..<end.lowerBound])
+        check(control.hasPrefix("\n                }\n                .disabled(wsCallCreating)\n")
+              && control.contains("if !wsCallStatus.isEmpty {\n                    Text(wsCallStatus)")
+              && !control.contains("VKCallCreationGate") && !control.contains("vkCookieInfo"),
+              "the control is off only while a creation is under way — no login gates it — and its outcome line is shown")
+    } else {
+        check(false, "the \"Get WorkSpace call URL\" control is on the settings screen")
+    }
+    check(cv.contains("guard let list = CallListRules.insertingFirst(created.joinLink, into: vkLinkLines) else {")
+          && !cv.contains("([link] + vkLinkLines)"),
+          "\"Get VK call URL\" puts its link first by the same rule, not by a copy of it")
+    let api = source("VKTurnProxy/VKTurnProxy/WorkspaceCallsAPI.swift")
+    check(api.components(separatedBy: "wgCreateWorkspaceCall()").count - 1 == 1
+          && inOrder(api, ["guard let answer = wgCreateWorkspaceCall() else {",
+                           "return WorkspaceCallCreation.outcome(bridgeAnswer: nil)",
+                           "let text = String(cString: answer)",
+                           "free(UnsafeMutableRawPointer(mutating: answer))",
+                           "return WorkspaceCallCreation.outcome(bridgeAnswer: text)"])
+          && api.contains("await Task.detached(priority: .userInitiated) {"),
+          "the bridge call runs off the main thread, its C string is copied and freed, and the one rule reads it")
+    let header = source("WireGuardBridge/include/wireguard_turn.h")
+    let bridge = source("WireGuardBridge/bridge.go")
+    check(header.contains("const char *wgCreateWorkspaceCall(void);")
+          && bridge.contains("//export wgCreateWorkspaceCall\nfunc wgCreateWorkspaceCall() *C.char {\n\treturn C.CString(workspaceCallAnswer(proxy.CreateWorkspaceCall))\n}"),
+          "the export is declared in the header and answers with Go's creation of a WorkSpace call")
+    let rule = source("VKTurnProxy/VKTurnProxy/WorkspaceCallCreation.swift")
+    check(bridge.contains("resp[\"status\"] = \"ok\"\n\t\tresp[\"link\"] = link") && bridge.contains("case errors.Is(err, proxy.ErrWorkspaceCaptcha):\n\t\tresp[\"status\"] = \"captcha\"")
+          && rule.contains("switch dict[\"status\"] as? String {\n        case \"ok\":") && rule.contains("dict[\"link\"] as? String")
+          && rule.contains("case \"captcha\":") && rule.contains("dict[\"message\"] as? String"),
+          "🚨 the two sides exchange the same words: status ok / captcha, link, message")
+}
+
 print("")
 if failures == 0 {
     print("swiftcheck: all checks passed")

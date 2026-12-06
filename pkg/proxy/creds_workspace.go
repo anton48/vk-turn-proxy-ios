@@ -383,6 +383,13 @@ func (e *workspaceCaptchaError) Error() string {
 	return "workspace " + e.step + ": a captcha is asked — not solved on this path"
 }
 
+// ErrWorkspaceCaptcha is what every captcha asked on the WorkSpace front IS
+// (errors.Is) — how a caller outside the package tells one, never by the
+// error's words.
+var ErrWorkspaceCaptcha = errors.New("workspace: a captcha is asked")
+
+func (e *workspaceCaptchaError) Is(target error) bool { return target == ErrWorkspaceCaptcha }
+
 // workspaceStatus refuses a WorkSpace API answer whose status is not "done".
 func workspaceStatus(resp map[string]interface{}, step string) error {
 	st, _ := resp["status"].(map[string]interface{})
