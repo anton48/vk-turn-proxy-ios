@@ -28,6 +28,8 @@ type fakeVK struct {
 	dials      atomic.Int32
 	requests   atomic.Int32
 	garbage    atomic.Bool            // answer a non-JSON body: VK's side, not the network's
+	errorPage  atomic.Pointer[string] // answer HTTP 502 with this body: a well-formed answer that is an error page
+	cutBody    atomic.Bool            // promise a longer body than is sent: the answer dies on its way
 	hangAll    atomic.Bool            // answer nothing on ANY connection
 	setCookie  atomic.Bool            // answer with Set-Cookie: remixstid=sess1
 	lastCookie atomic.Pointer[string] // the Cookie header of the last answered request
@@ -55,6 +57,18 @@ func newFakeVK(t *testing.T) *fakeVK {
 		f.lastCookie.Store(&ck)
 		if f.setCookie.Load() {
 			http.SetCookie(w, &http.Cookie{Name: "remixstid", Value: "sess1", Path: "/"})
+		}
+		if f.cutBody.Load() {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", "4096")
+			_, _ = w.Write([]byte(`{"response":`))
+			return
+		}
+		if page := f.errorPage.Load(); page != nil {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(*page))
+			return
 		}
 		if f.garbage.Load() {
 			w.Header().Set("Content-Type", "text/html")
@@ -352,7 +366,7 @@ func TestSessionPostRetriesAMalformedResponseOnAFreshClient(t *testing.T) {
 		t.Fatalf("warm-up request: %v", err)
 	}
 	var clients []tls_client.HttpClient
-	malformed := errors.New(`Post "https://calls.okcdn.ru/fb.do": net/http: HTTP/1.x transport connection broken: malformed HTTP response "\x00\x00\x12\x04\x00"`)
+	malformed := &transportError{errors.New(`Post "https://calls.okcdn.ru/fb.do": net/http: HTTP/1.x transport connection broken: malformed HTTP response "\x00\x00\x12\x04\x00"`)}
 	resp, err := sessionPost("test", func(c tls_client.HttpClient) (map[string]interface{}, error) {
 		clients = append(clients, c)
 		if len(clients) == 1 {
@@ -377,6 +391,88 @@ func TestSessionPostRetriesAMalformedResponseOnAFreshClient(t *testing.T) {
 	}
 }
 
+// Both fronts mark what client.Do returns as the transport's — and nothing
+// else: a request that got no answer comes back marked, an answer that did
+// not decode does not.
+func TestAttemptsMarkTheTransportsErrorsAndOnlyThose(t *testing.T) {
+	isTransports := func(err error) bool {
+		var te *transportError
+		return errors.As(err, &te)
+	}
+	f := newFakeVK(t)
+	useFakeVK(t, f)
+	f.garbage.Store(true)
+	if _, err := vkCallsPost(fakeVKURL, "ua"); err == nil || isTransports(err) {
+		t.Errorf("the VK Calls flow: an answer that did not decode is marked as the transport's (%v)", err)
+	}
+	if _, err := workspacePost(workspaceAPIBase+"rapi/auth/guest", "application/json", []byte(`{}`), "ua"); err == nil || isTransports(err) {
+		t.Errorf("the WorkSpace front: an answer that did not decode is marked as the transport's (%v)", err)
+	}
+	f.garbage.Store(false)
+	f.hangAll.Store(true)
+	if _, err := vkCallsPost(fakeVKURL, "ua"); !isTransports(err) {
+		t.Errorf("the VK Calls flow: a request that got no answer is not marked as the transport's (%v)", err)
+	}
+	if _, err := workspacePost(workspaceAPIBase+"rapi/auth/guest", "application/json", []byte(`{}`), "ua"); !isTransports(err) {
+		t.Errorf("the WorkSpace front: a request that got no answer is not marked as the transport's (%v)", err)
+	}
+}
+
+// An error PAGE is the service's answer, whatever its text says: a well-formed
+// HTTP 502 whose body happens to read "malformed HTTP response" is asked ONCE
+// and replaces no client. (The decode error of the VK Calls flow quotes the
+// body's first 200 characters — the words of a page must not be read as the
+// transport's verdict.)
+func TestAnErrorPageThatQuotesTheTransportsWordsIsNotRetried(t *testing.T) {
+	f := newFakeVK(t)
+	useFakeVK(t, f)
+	if _, err := vkCallsPost(fakeVKURL, "ua"); err != nil { // the client has served a request
+		t.Fatalf("warm-up request: %v", err)
+	}
+	before := sessionClient.Load()
+	// Every kind the rule knows, said by a page: the new one and the older ones alike.
+	for _, words := range []string{
+		"malformed HTTP response", "connection reset by peer", "broken pipe", "unexpected EOF", "context deadline exceeded",
+		"Client.Timeout exceeded", "use of closed network connection", "can't assign requested address",
+		"http2: server sent GOAWAY", "http2: client connection lost", "no such host", "connection refused", "i/o timeout",
+	} {
+		page := "<html><body>Bad Gateway: " + words + " while reading upstream</body></html>"
+		f.errorPage.Store(&page)
+		asked := f.requests.Load()
+		_, err := vkCallsPost(fakeVKURL, "ua")
+		if err == nil {
+			t.Fatalf("%q: an error page was taken for an answer", words)
+		}
+		if got := f.requests.Load() - asked; got != 1 {
+			t.Errorf("%q: the page was asked %d times, want ONCE", words, got)
+		}
+		if f.dials.Load() != 1 || sessionClient.Load() != before {
+			t.Errorf("%q: dials %d, client replaced: %v — an error page must not rotate the shared client", words, f.dials.Load(), sessionClient.Load() != before)
+		}
+		if isNetworkClassError(err) {
+			t.Errorf("%q: the page's words made a network-class error of the service's own answer", words)
+		}
+	}
+}
+
+// An answer that dies on its way — the body cut short — is the transport's
+// failure as much as a dial is: both fronts mark it, so the retry rule sees it.
+func TestAnAnswerCutShortIsTheTransports(t *testing.T) {
+	isTransports := func(err error) bool {
+		var te *transportError
+		return errors.As(err, &te)
+	}
+	f := newFakeVK(t)
+	useFakeVK(t, f)
+	f.cutBody.Store(true)
+	if _, err := vkCallsPost(fakeVKURL, "ua"); err == nil || !isTransports(err) {
+		t.Errorf("the VK Calls flow: a cut answer is not marked as the transport's (%v)", err)
+	}
+	if _, err := workspacePost(workspaceAPIBase+"rapi/auth/guest", "application/json", []byte(`{}`), "ua"); err == nil || !isTransports(err) {
+		t.Errorf("the WorkSpace front: a cut answer is not marked as the transport's (%v)", err)
+	}
+}
+
 // What is and is not a network-class error: the socket's and the timer's are,
 // VK's answers are not — those must reach the caller's fallback unchanged.
 func TestIsNetworkClassError(t *testing.T) {
@@ -392,12 +488,24 @@ func TestIsNetworkClassError(t *testing.T) {
 		`vkcalls step2 (calls.start): VK error 14: Captcha need`:                                                                              false,
 		`vkcalls: no session client`:                                                                                                          false,
 	} {
-		if got := isNetworkClassError(errors.New(text)); got != want {
-			t.Errorf("isNetworkClassError(%q) = %v, want %v", text, got, want)
+		// The kind is read in what the TRANSPORT returned — and the same words
+		// without the transport's mark are only words: an error page may say them.
+		if got := isNetworkClassError(&transportError{errors.New(text)}); got != want {
+			t.Errorf("isNetworkClassError(the transport's %q) = %v, want %v", text, got, want)
+		}
+		if isNetworkClassError(errors.New(text)) {
+			t.Errorf("isNetworkClassError(%q, unmarked) = true — words alone are not the transport's verdict", text)
 		}
 	}
 	if isNetworkClassError(nil) {
 		t.Error("nil is not a network error")
+	}
+	framing := `Post "https://calls.okcdn.ru/fb.do": net/http: HTTP/1.x transport connection broken: malformed HTTP response "\x00\x00\x12\x04\x00"`
+	if te := (&transportError{errors.New(framing)}); !isNetworkClassError(te) || networkErrorKind(te) != "malformed HTTP response" || te.Error() != framing {
+		t.Error("a response the TRANSPORT could not frame is a network-class error, named as such, and reads as it did")
+	}
+	if te := (&transportError{errors.New("some other word of the transport")}); isNetworkClassError(te) {
+		t.Error("the transport's mark alone makes no network-class error — the kind does")
 	}
 	// EADDRNOTAVAIL has two shapes: the established socket that lost its
 	// source address (retry and legacy-wave transient) and the dial on an
@@ -408,8 +516,8 @@ func TestIsNetworkClassError(t *testing.T) {
 	if !isTransientNetworkError(readShape) || isTransientNetworkError(connectShape) {
 		t.Errorf("isTransientNetworkError: read shape %v, connect shape %v — want true, false", isTransientNetworkError(readShape), isTransientNetworkError(connectShape))
 	}
-	if !isNetworkClassError(readShape) || !isNetworkClassError(connectShape) {
-		t.Error("isNetworkClassError must accept both EADDRNOTAVAIL shapes")
+	if !isNetworkClassError(&transportError{readShape}) || !isNetworkClassError(&transportError{connectShape}) {
+		t.Error("isNetworkClassError must accept both EADDRNOTAVAIL shapes from the transport")
 	}
 	if k := networkErrorKind(errors.New(`Post "https://api.vk.me/x?link=secret": context deadline exceeded`)); k != "context deadline exceeded" {
 		t.Errorf("networkErrorKind = %q", k)

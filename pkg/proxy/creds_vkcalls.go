@@ -43,6 +43,7 @@ package proxy
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -342,13 +343,13 @@ func vkCallsAttempt(client tls_client.HttpClient, url, ua string) (map[string]in
 
 	httpResp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, &transportError{err} // the transport's own word, marked as such
 	}
 	defer func() { _ = httpResp.Body.Close() }()
 
 	body, err := io.ReadAll(httpResp.Body)
 	if err != nil {
-		return nil, err
+		return nil, &transportError{err} // the answer died on its way: the transport's too
 	}
 	var resp map[string]interface{}
 	if err := json.Unmarshal(body, &resp); err != nil {
@@ -377,17 +378,35 @@ var networkErrorKinds = []string{
 	"malformed HTTP response",
 }
 
+// transportError marks an error the TRANSPORT returned — from client.Do, or
+// from reading the answer's body: its own word about a request (a dial, a dead
+// socket, a response it could not frame, an answer cut short) as against
+// anything said ABOUT an answer that did arrive. It carries the original
+// inside and reads exactly as it did.
+type transportError struct{ err error }
+
+func (e *transportError) Error() string { return e.err.Error() }
+func (e *transportError) Unwrap() error { return e.err }
+
 // isNetworkClassError reports whether err is the socket's or the timer's, not
 // VK's — what a fresh connection may fix. VK's own answers (a captcha, an
 // error object, a body that does not parse) are not.
+//
+// 🚫 The kinds are read ONLY in an error the transport returned
+// (transportError), never in an error's text at large. A decode error quotes
+// the first 200 characters of the answer's body, and an error page may say
+// any of these words: a well-formed 502 reading "connection reset by peer
+// while reading upstream" is the service's answer — asked once, the shared
+// client left alone.
 func isNetworkClassError(err error) bool {
-	if err == nil {
+	var te *transportError
+	if err == nil || !errors.As(err, &te) {
 		return false
 	}
-	if isTransientNetworkError(err) {
+	if isTransientNetworkError(te) {
 		return true
 	}
-	s := err.Error()
+	s := te.Error()
 	for _, k := range networkErrorKinds {
 		if strings.Contains(s, k) {
 			return true

@@ -463,13 +463,13 @@ func workspaceAttempt(client tls_client.HttpClient, url, contentType string, bod
 
 	httpResp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, &transportError{err} // the transport's own word, marked as such
 	}
 	defer func() { _ = httpResp.Body.Close() }()
 
 	raw, err := io.ReadAll(httpResp.Body)
 	if err != nil {
-		return nil, err
+		return nil, &transportError{err} // the answer died on its way: the transport's too
 	}
 	var resp map[string]interface{}
 	if err := json.Unmarshal(raw, &resp); err != nil {
