@@ -234,7 +234,7 @@ func TestWorkspaceMintAsksTheSixRequestsAndNothingElse(t *testing.T) {
 	if len(s6) != 6 {
 		t.Errorf("step 6 carries %d fields, want the six of a hang-up", len(s6))
 	}
-	if !strings.Contains(logged(), "workspace: step6 OK, left the call") {
+	if !strings.Contains(logged(), "workspace: step6 OK — the hang-up was answered without an error") {
 		t.Error("leaving the call is not said")
 	}
 

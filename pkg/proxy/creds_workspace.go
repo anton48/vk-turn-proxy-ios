@@ -319,6 +319,11 @@ func leaveInBackground(hangup func()) { go hangup() }
 // workspaceHangup takes this mint's guest out of the call:
 // vchat.hangupConversation for the conversation the join named. A failure is
 // SAID and is nobody's error — the mint's result is the credential.
+//
+// A clean answer is NOT proof that the guest left: the service answers a
+// hang-up for a conversation it does not know with the same empty object and
+// no error. So the line below says what was answered, not what became of the
+// guest.
 func workspaceHangup(callID, sessionKey, ua string) {
 	form := neturl.Values{
 		"method":          {"vchat.hangupConversation"},
@@ -336,7 +341,7 @@ func workspaceHangup(callID, sessionKey, ua string) {
 		log.Printf("workspace: the hang-up failed — the guest stays in the call: %v", err)
 		return
 	}
-	log.Printf("workspace: step6 OK, left the call")
+	log.Printf("workspace: step6 OK — the hang-up was answered without an error")
 }
 
 // workspaceSessionData is auth.anonymLogin's session_data as the WorkSpace
