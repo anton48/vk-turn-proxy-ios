@@ -36,7 +36,6 @@ import (
 	mathrand "math/rand"
 	"net"
 	"sort"
-	"strings"
 	"sync/atomic"
 	"time"
 )
@@ -137,16 +136,16 @@ func (p *CredPool) Close() {
 	p.cancel()
 }
 
-// parseVKLinkID is Proxy.Start's link parsing: the id after "join/", cut at
-// the first "/", "?" or "#".
+// parseVKLinkID is Proxy.Start's link parsing — the link id as it travels
+// from here on. For a VK link: the id after "join/", cut at the first "/",
+// "?" or "#". For a VK WorkSpace link: its join code behind workspaceLinkTag,
+// so that the KIND travels with the id (GetVKCreds reads it back). The
+// reading itself is parseCallLink's — the one reader of a call link; applying
+// this function to its own result changes nothing.
 func parseVKLinkID(link string) string {
-	id := link
-	if strings.Contains(id, "join/") {
-		parts := strings.Split(id, "join/")
-		id = parts[len(parts)-1]
-	}
-	if i := strings.IndexAny(id, "/?#"); i != -1 {
-		id = id[:i]
+	kind, id := parseCallLink(link)
+	if kind == callLinkWorkspace {
+		return workspaceLinkTag + id
 	}
 	return id
 }

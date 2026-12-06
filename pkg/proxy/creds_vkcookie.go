@@ -111,10 +111,22 @@ func SetVKCookieAuth(enabled bool, cookieHeader string, links []string) {
 	cookieHeaderStore.Store(strings.TrimSpace(cookieHeader))
 	cookieAuthFatal.Store("")
 	norm := make([]string, 0, len(links))
+	notVK := 0
 	for _, l := range links {
+		// Cookie mode joins VK calls with the signed-in account. A VK
+		// WorkSpace link is not one: its code must never be asked of VK as a
+		// call id (the call list may hold both kinds — the first line decides
+		// the kind when cookie mode is off).
+		if kind, _ := parseCallLink(l); kind != callLinkVK {
+			notVK++
+			continue
+		}
 		if id := cookieLinkID(l); id != "" {
 			norm = append(norm, id)
 		}
+	}
+	if notVK > 0 && enabled {
+		log.Printf("vk: cookie auth: %d of the %d call links are VK WorkSpace links — not used in cookie mode", notVK, len(links))
 	}
 	cookieLinksStore.Store(norm)
 	cookieMu.Lock()

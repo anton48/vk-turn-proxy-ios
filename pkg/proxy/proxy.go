@@ -1913,6 +1913,12 @@ func (p *Proxy) RefreshCaptchaURL() string {
 		log.Printf("proxy: RefreshCaptchaURL: no linkID")
 		return ""
 	}
+	if kind, _ := parseCallLink(linkID); kind != callLinkVK {
+		// The captcha URL is the VK legacy path's; a WorkSpace link has none,
+		// and its code is never put into a VK request.
+		log.Printf("proxy: RefreshCaptchaURL: the link is not a VK call link — no captcha URL for it")
+		return ""
+	}
 
 	// Pick a random client_id for the fresh request
 	vc := vkCredentialsList[mathrand.Intn(len(vkCredentialsList))]

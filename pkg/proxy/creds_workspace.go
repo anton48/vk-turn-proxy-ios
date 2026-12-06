@@ -1,0 +1,433 @@
+package proxy
+
+// VK WorkSpace (VK Teams) guest join — a third way to TURN credentials
+// (2026-12-06).
+//
+// A WorkSpace call link (https://calls.myteam.mail.ru/join/<code>) is joined
+// as a GUEST with no login: three requests to the WorkSpace API give a call
+// token, and the two okcdn calls every one of our mint paths ends with turn
+// it into TURN credentials — the same kind, on the same relays, with VK's own
+// quota of about ten allocations per (identity, relay). Each mint is a fresh
+// identity, as the anonymous VK paths gave before VK switched anonymous joins
+// of VK calls off (2026-12-02), so the pool runs its ANONYMOUS model on this
+// front unchanged.
+//
+//	1. rapi/auth/guest          {name, scopes: ["calls/<code>"]}  → guest token, sn, ts
+//	2. wim/aim/startSession     the guest token as `a`            → aimsid
+//	3. rapi/okcalls/getAuthToken {aimsid}                         → call token, apiServer
+//	4. okcdn auth.anonymLogin   session_data{auth_token, …}       → session_key
+//	5. okcdn vchat.joinConversationByLink                         → turn_server
+//
+// What differs from the VK paths' okcdn tail is parameters alone: the
+// WorkSpace client's application_key, session_data version 3 WITH the call
+// token, protocolVersion 6 and a capabilities word.
+//
+// 🚫 No VK-side request is made for such a link, and there is no fallback
+// from this front to a VK path or back: the link is one kind or the other,
+// and the kind is read from its HOST by parseCallLink — the one reader.
+//
+// 🚫 A captcha answer is NOT solved here (none was met while this was
+// written): the mint fails in words and the answer's field NAMES are logged,
+// so that the first one met says what it is.
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	neturl "net/url"
+	"sort"
+	"strconv"
+	"strings"
+
+	fhttp "github.com/bogdanfinn/fhttp"
+	tls_client "github.com/bogdanfinn/tls-client"
+	"github.com/google/uuid"
+)
+
+const (
+	// workspaceCallsHost is the host of a WorkSpace call link — what makes a
+	// link this kind.
+	workspaceCallsHost = "calls.myteam.mail.ru"
+	// workspaceAPIBase is the WorkSpace API the web client talks to.
+	workspaceAPIBase = "https://u.myteam.vmailru.net/api/v150/"
+	// workspaceOKAPIServer is the only call API server this front goes on
+	// to: the third answer names one, and a token of ours is never sent to a
+	// host an answer chose.
+	workspaceOKAPIServer = "https://calls.okcdn.ru"
+	workspaceOKEndpoint  = workspaceOKAPIServer + "/fb.do"
+	// What the web client sends with every request.
+	workspaceOrigin  = "https://myteam.mail.ru"
+	workspaceReferer = "https://myteam.mail.ru/"
+	// workspaceLinkTag marks the id of a WorkSpace link wherever a link id
+	// travels as a string (Proxy.linkID, CredPool.linkID, the app's probe).
+	// ':' cannot occur in a VK link id, so a tagged id is never read as one.
+	workspaceLinkTag = "workspace:"
+	// workspaceStatusOK is the WorkSpace API's "done" status code.
+	workspaceStatusOK = 20000
+	// okcdnCaptchaNeeded is okcdn's (VK's) "captcha needed" error code.
+	okcdnCaptchaNeeded = 14
+)
+
+// callLinkKind is which service a call link belongs to — which mint front
+// serves it.
+type callLinkKind int
+
+const (
+	callLinkVK callLinkKind = iota
+	callLinkWorkspace
+)
+
+// parseCallLink is the ONE reader of a call link: it says which service the
+// link is of and returns its id. Every other reader goes through it.
+//
+// A link is WorkSpace's when its HOST is workspaceCallsHost (or it is an id
+// this function tagged before — the form is its own fixed point); the id is
+// then the join code, EMPTY when the link has no usable one — the mint
+// refuses that in words, it is never guessed at and never handed to a VK
+// path. Anything else is read as VK's, exactly as before: the id after
+// "join/", cut at the first "/", "?" or "#".
+func parseCallLink(link string) (callLinkKind, string) {
+	s := strings.TrimSpace(link)
+	if code, ok := strings.CutPrefix(s, workspaceLinkTag); ok {
+		return callLinkWorkspace, cleanWorkspaceCode(code)
+	}
+	if code, ok := workspaceCodeFromURL(s); ok {
+		return callLinkWorkspace, code
+	}
+	id := link
+	if strings.Contains(id, "join/") {
+		parts := strings.Split(id, "join/")
+		id = parts[len(parts)-1]
+	}
+	if i := strings.IndexAny(id, "/?#"); i != -1 {
+		id = id[:i]
+	}
+	return callLinkVK, id
+}
+
+// workspaceCodeFromURL reports whether s is a link to the WorkSpace calls
+// host and, if so, its join code ("" when the path is not /join/<code>). A
+// link with a user part is nobody's: the host a reader sees in it is not the
+// host it leads to.
+func workspaceCodeFromURL(s string) (string, bool) {
+	raw := s
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	u, err := neturl.Parse(raw)
+	if err != nil || u.User != nil || !strings.EqualFold(u.Hostname(), workspaceCallsHost) {
+		return "", false
+	}
+	rest, ok := strings.CutPrefix(u.EscapedPath(), "/join/")
+	if !ok {
+		return "", true
+	}
+	if i := strings.IndexByte(rest, '/'); i >= 0 {
+		rest = rest[:i]
+	}
+	return cleanWorkspaceCode(rest), true
+}
+
+// cleanWorkspaceCode returns code if it is a join code — letters, digits,
+// '-' and '_' — and "" otherwise.
+func cleanWorkspaceCode(code string) string {
+	if code == "" || len(code) > 256 {
+		return ""
+	}
+	for _, c := range code {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9', c == '-', c == '_':
+		default:
+			return ""
+		}
+	}
+	return code
+}
+
+// getVKCredsViaWorkspace mints TURN credentials by a guest join of the
+// WorkSpace call with the given join code. Nothing of a token reaches the log
+// or an error.
+func getVKCredsViaWorkspace(code string) (*TURNCreds, error) {
+	if code == "" {
+		return nil, errors.New("workspace: the link has no join code (expected https://" + workspaceCallsHost + "/join/<code>)")
+	}
+	ua := GetSessionUserAgent()
+	deviceID := strings.ReplaceAll(uuid.New().String(), "-", "")
+	name := generateName()
+	log.Printf("workspace: guest join — name: %s", name)
+
+	// Step 1: a guest of this call.
+	body1, err := json.Marshal(map[string]interface{}{
+		"reqId":  uuid.New().String(),
+		"params": map[string]interface{}{"name": name, "scopes": []string{"calls/" + code}},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("workspace step1 (auth/guest): %w", err)
+	}
+	resp1, err := workspacePost(workspaceAPIBase+"rapi/auth/guest", "application/json", body1, ua)
+	if err != nil {
+		return nil, fmt.Errorf("workspace step1 (auth/guest): %w", err)
+	}
+	if err := workspaceStatus(resp1, "step1 (auth/guest)"); err != nil {
+		return nil, err
+	}
+	guestToken, _ := extractStrFromResp(resp1, "results", "token")
+	sn, _ := extractStrFromResp(resp1, "results", "sn")
+	ts := workspaceScalar(resp1, "results", "ts")
+	if guestToken == "" || sn == "" || ts == "" {
+		return nil, fmt.Errorf("workspace step1 (auth/guest): the answer lacks a token, an sn or a ts (its fields: %v)", workspaceFields(resp1, "results"))
+	}
+	log.Printf("workspace: step1 OK, guest token (%d chars)", len(guestToken))
+
+	// Step 2: a session of that guest.
+	form2 := neturl.Values{
+		"k":              {workspaceWimDevKey},
+		"view":           {"online"},
+		"clientName":     {"webVKTeams"},
+		"language":       {"en-US"},
+		"sessionTimeout": {"2592000"},
+		"assertCaps":     {workspaceAssertCaps},
+		"events":         {workspaceEvents},
+		"a":              {guestToken},
+		"ts":             {ts},
+		"userSn":         {sn},
+		"deviceId":       {deviceID},
+	}
+	resp2, err := workspacePost(workspaceAPIBase+"wim/aim/startSession", "application/x-www-form-urlencoded", []byte(form2.Encode()), ua)
+	if err != nil {
+		return nil, fmt.Errorf("workspace step2 (startSession): %w", err)
+	}
+	aimsid, _ := extractStrFromResp(resp2, "response", "data", "aimsid")
+	if aimsid == "" {
+		return nil, fmt.Errorf("workspace step2 (startSession): no aimsid in the answer (status %s; its fields: %v)", workspaceScalar(resp2, "response", "statusCode"), workspaceFields(resp2, "response"))
+	}
+	log.Printf("workspace: step2 OK, aimsid (%d chars)", len(aimsid))
+
+	// Step 3: the call token and the call API server.
+	body3, err := json.Marshal(map[string]interface{}{"reqId": uuid.New().String(), "aimsid": aimsid})
+	if err != nil {
+		return nil, fmt.Errorf("workspace step3 (getAuthToken): %w", err)
+	}
+	resp3, err := workspacePost(workspaceAPIBase+"rapi/okcalls/getAuthToken", "application/json", body3, ua)
+	if err != nil {
+		return nil, fmt.Errorf("workspace step3 (getAuthToken): %w", err)
+	}
+	if err := workspaceStatus(resp3, "step3 (getAuthToken)"); err != nil {
+		return nil, err
+	}
+	callToken, _ := extractStrFromResp(resp3, "results", "token")
+	if callToken == "" {
+		return nil, fmt.Errorf("workspace step3 (getAuthToken): no call token in the answer (its fields: %v)", workspaceFields(resp3, "results"))
+	}
+	apiServer, _ := extractStrFromResp(resp3, "results", "apiServer")
+	if strings.TrimRight(apiServer, "/") != workspaceOKAPIServer {
+		// Its host alone: an answer chose it, and a URL may carry anything.
+		return nil, fmt.Errorf("workspace step3 (getAuthToken): the call API server is not %s (the answer names host %q) — not going on", workspaceOKAPIServer, hostOf(apiServer))
+	}
+	log.Printf("workspace: step3 OK, call token (%d chars)", len(callToken))
+
+	// Step 4: okcdn's session for that token.
+	sessionData, err := json.Marshal(workspaceSessionData{AuthToken: callToken, DeviceID: deviceID, Version: 3, ClientVersion: 1.1, ClientType: "SDK_JS"})
+	if err != nil {
+		return nil, fmt.Errorf("workspace step4 (auth.anonymLogin): %w", err)
+	}
+	form4 := neturl.Values{
+		"method":          {"auth.anonymLogin"},
+		"format":          {"JSON"},
+		"application_key": {workspaceOKAppKey},
+		"session_data":    {string(sessionData)},
+	}
+	resp4, err := workspacePost(workspaceOKEndpoint, "application/x-www-form-urlencoded", []byte(form4.Encode()), ua)
+	if err != nil {
+		return nil, fmt.Errorf("workspace step4 (auth.anonymLogin): %w", err)
+	}
+	if err := okcdnAnswerError(resp4, "step4 (auth.anonymLogin)"); err != nil {
+		return nil, err
+	}
+	sessionKey, _ := extractStrFromResp(resp4, "session_key")
+	if sessionKey == "" {
+		return nil, fmt.Errorf("workspace step4 (auth.anonymLogin): no session_key in the answer (its fields: %v)", workspaceFields(resp4))
+	}
+	log.Printf("workspace: step4 OK, session_key (%d chars)", len(sessionKey))
+
+	// Step 5: the join — TURN credentials.
+	form5 := neturl.Values{
+		"method":          {"vchat.joinConversationByLink"},
+		"format":          {"JSON"},
+		"application_key": {workspaceOKAppKey},
+		"joinLink":        {code},
+		"session_key":     {sessionKey},
+		"anonymToken":     {callToken},
+		"isVideo":         {"false"},
+		"protocolVersion": {"6"},
+		"capabilities":    {"253F"},
+	}
+	resp5, err := workspacePost(workspaceOKEndpoint, "application/x-www-form-urlencoded", []byte(form5.Encode()), ua)
+	if err != nil {
+		return nil, fmt.Errorf("workspace step5 (vchat.joinConversationByLink): %w", err)
+	}
+	if err := okcdnAnswerError(resp5, "step5 (vchat.joinConversationByLink)"); err != nil {
+		return nil, err
+	}
+	user, _ := extractStrFromResp(resp5, "turn_server", "username")
+	pass, _ := extractStrFromResp(resp5, "turn_server", "credential")
+	if user == "" || pass == "" {
+		return nil, fmt.Errorf("workspace step5 (vchat.joinConversationByLink): no TURN username or credential in the answer (its fields: %v)", workspaceFields(resp5))
+	}
+	addresses := parseTURNAddressesFromResp(resp5)
+	if len(addresses) == 0 {
+		return nil, errors.New("workspace step5 (vchat.joinConversationByLink): turn_server.urls empty")
+	}
+
+	log.Printf("workspace: SUCCESS — username=%s, addresses=%v", user, addresses)
+	return &TURNCreds{
+		Username:  user,
+		Password:  pass,
+		Address:   addresses[0],
+		Addresses: addresses,
+	}, nil
+}
+
+// workspaceSessionData is auth.anonymLogin's session_data as the WorkSpace
+// web client sends it — the field order is the client's.
+type workspaceSessionData struct {
+	AuthToken     string  `json:"auth_token"`
+	DeviceID      string  `json:"device_id"`
+	Version       int     `json:"version"`
+	ClientVersion float64 `json:"client_version"`
+	ClientType    string  `json:"client_type"`
+}
+
+// workspaceCaptchaError is a captcha asked on the WorkSpace front. It is NOT
+// a CaptchaRequiredError: that one starts the legacy path's solve-and-retry,
+// which has no entry on this front.
+type workspaceCaptchaError struct{ step string }
+
+func (e *workspaceCaptchaError) Error() string {
+	return "workspace " + e.step + ": a captcha is asked — not solved on this path"
+}
+
+// workspaceStatus refuses a WorkSpace API answer whose status is not "done".
+func workspaceStatus(resp map[string]interface{}, step string) error {
+	st, _ := resp["status"].(map[string]interface{})
+	code, ok := st["code"].(float64)
+	if ok && int(code) == workspaceStatusOK {
+		return nil
+	}
+	reason, _ := st["reason"].(string)
+	if !ok {
+		return fmt.Errorf("workspace %s: no status code in the answer (its fields: %v)", step, workspaceFields(resp))
+	}
+	return fmt.Errorf("workspace %s: status %d %s", step, int(code), truncate(reason, 120))
+}
+
+// okcdnAnswerError turns an okcdn error object into an error: the code and
+// the service's own short message. A captcha is said as one, with the
+// answer's field NAMES in the log — what the first one met looks like.
+func okcdnAnswerError(resp map[string]interface{}, step string) error {
+	codeV, has := resp["error_code"]
+	if !has {
+		return nil
+	}
+	code, _ := codeV.(float64)
+	if int(code) == okcdnCaptchaNeeded {
+		log.Printf("workspace: %s — a captcha answer; its fields: %v", step, workspaceFields(resp))
+		return &workspaceCaptchaError{step: step}
+	}
+	msg, _ := resp["error_msg"].(string)
+	return fmt.Errorf("workspace %s: okcdn error %d: %s", step, int(code), truncate(msg, 120))
+}
+
+// workspaceScalar reads a string or a number at the path as the text a form
+// field carries; "" when it is neither.
+func workspaceScalar(resp map[string]interface{}, keys ...string) string {
+	var cur interface{} = resp
+	for _, k := range keys {
+		m, ok := cur.(map[string]interface{})
+		if !ok {
+			return ""
+		}
+		cur = m[k]
+	}
+	switch v := cur.(type) {
+	case string:
+		return v
+	case float64:
+		return strconv.FormatFloat(v, 'f', -1, 64)
+	}
+	return ""
+}
+
+// workspaceFields lists the field NAMES of the object at the path — what an
+// error may say about an answer without quoting a value of it.
+func workspaceFields(resp map[string]interface{}, keys ...string) []string {
+	var cur interface{} = resp
+	for _, k := range keys {
+		m, ok := cur.(map[string]interface{})
+		if !ok {
+			return nil
+		}
+		cur = m[k]
+	}
+	m, _ := cur.(map[string]interface{})
+	names := make([]string, 0, len(m))
+	for k := range m {
+		names = append(names, k)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// hostOf is the host of a URL an answer named, "" when it does not parse.
+func hostOf(rawURL string) string {
+	u, err := neturl.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return u.Hostname()
+}
+
+// workspacePost is one POST of the WorkSpace front through the session
+// client, under the same once-on-a-fresh-connection rule as vkCallsPost.
+func workspacePost(url, contentType string, body []byte, ua string) (map[string]interface{}, error) {
+	return sessionPost("workspace", func(c tls_client.HttpClient) (map[string]interface{}, error) {
+		return workspaceAttempt(c, url, contentType, body, ua)
+	})
+}
+
+// workspaceAttempt is one request on one client, with the web client's
+// Origin and Referer.
+func workspaceAttempt(client tls_client.HttpClient, url, contentType string, body []byte, ua string) (map[string]interface{}, error) {
+	req, err := fhttp.NewRequest("POST", url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", ua)
+	req.Header.Set("Accept", "*/*")
+	req.Header.Set("Accept-Encoding", "gzip, deflate, br, zstd")
+	req.Header.Set("Accept-Language", "en-GB,en;q=0.9")
+	req.Header.Set("Content-Type", contentType)
+	req.Header.Set("Origin", workspaceOrigin)
+	req.Header.Set("Referer", workspaceReferer)
+
+	httpResp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = httpResp.Body.Close() }()
+
+	raw, err := io.ReadAll(httpResp.Body)
+	if err != nil {
+		return nil, err
+	}
+	var resp map[string]interface{}
+	if err := json.Unmarshal(raw, &resp); err != nil {
+		// The length alone: a body that is not the expected JSON may still
+		// carry a token.
+		return nil, fmt.Errorf("the answer is not JSON (HTTP %d, %d bytes)", httpResp.StatusCode, len(raw))
+	}
+	return resp, nil
+}

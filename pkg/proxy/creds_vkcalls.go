@@ -275,11 +275,20 @@ func getVKCredsViaVKCallsPath(linkID string) (*TURNCreds, error) {
 // real, and the caller's fallback to the legacy path is then the right answer,
 // which is why a network error does NOT skip that fallback.
 func vkCallsPost(url, ua string) (map[string]interface{}, error) {
+	return sessionPost("vkcalls", func(c tls_client.HttpClient) (map[string]interface{}, error) {
+		return vkCallsAttempt(c, url, ua)
+	})
+}
+
+// sessionPost is that rule for every front that posts through the session
+// client (the VK Calls flow, the WorkSpace front): attempt is ONE request on
+// the client it is handed, tag names the front in the log.
+func sessionPost(tag string, attempt func(tls_client.HttpClient) (map[string]interface{}, error)) (map[string]interface{}, error) {
 	if GetSessionClient() == nil {
-		return nil, fmt.Errorf("vkcalls: no session client")
+		return nil, fmt.Errorf("%s: no session client", tag)
 	}
 	h := sessionClient.Load()
-	resp, err := vkCallsAttempt(h.c, url, ua)
+	resp, err := attempt(h.c)
 	if err == nil {
 		h.used.Store(true)
 		return resp, nil
@@ -298,9 +307,9 @@ func vkCallsPost(url, ua string) (map[string]interface{}, error) {
 		return resp, err
 	}
 	if sessionClient.Load() != h {
-		log.Printf("vkcalls: request failed at the network level (%s) — a path event already replaced the client, retrying once on the replacement", networkErrorKind(err))
+		log.Printf("%s: request failed at the network level (%s) — a path event already replaced the client, retrying once on the replacement", tag, networkErrorKind(err))
 	} else {
-		log.Printf("vkcalls: request failed at the network level (%s) — rotating the session client, retrying once on a fresh connection", networkErrorKind(err))
+		log.Printf("%s: request failed at the network level (%s) — rotating the session client, retrying once on a fresh connection", tag, networkErrorKind(err))
 	}
 	fresh := rotateVKSessionClient(h, "network error on a pooled connection")
 	if fresh == nil {
@@ -310,7 +319,7 @@ func vkCallsPost(url, ua string) (map[string]interface{}, error) {
 	// the retry is done — the dead connection, once the neighbouring mint's
 	// stream is gone too — goes now, not at the pool's 90 s idle timer.
 	defer func() { go h.c.CloseIdleConnections() }()
-	resp, err = vkCallsAttempt(fresh.c, url, ua)
+	resp, err = attempt(fresh.c)
 	if err == nil {
 		fresh.used.Store(true)
 	}

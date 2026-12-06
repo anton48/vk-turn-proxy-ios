@@ -258,6 +258,15 @@ func GetVKCreds(linkID string, captchaSolver CaptchaSolver, solvedCaptchaSID, so
 		return creds, nil
 	}
 
+	// A VK WorkSpace link is minted by its own front (creds_workspace.go) and
+	// by nothing else: no VK-side request is made for it, and a failure there
+	// does not fall through to the VK paths below — the link is not VK's.
+	// Read from what the caller handed over, a link or an id (the app's probe
+	// passes its own): parseCallLink is the one reader.
+	if kind, code := parseCallLink(linkID); kind == callLinkWorkspace {
+		return getVKCredsViaWorkspace(code)
+	}
+
 	// VK Calls captcha-free path (added 2026-05-17 — see creds_vkcalls.go).
 	//
 	// Try this first on FRESH fetches only. Skip on captcha retry because:
