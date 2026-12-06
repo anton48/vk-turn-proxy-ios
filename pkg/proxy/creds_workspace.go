@@ -17,6 +17,11 @@ package proxy
 //	3. rapi/okcalls/getAuthToken {aimsid}                         → call token, apiServer
 //	4. okcdn auth.anonymLogin   session_data{auth_token, …}       → session_key
 //	5. okcdn vchat.joinConversationByLink                         → turn_server
+//	6. okcdn vchat.hangupConversation  (the join's conversation)  → out of the call
+//
+// The join makes a NAMED GUEST of every mint in the call, and nothing takes
+// it out by itself — one stood there for hours. Step 6 does; the relay accepts
+// the credential after it as before.
 //
 // What differs from the VK paths' okcdn tail is parameters alone: the
 // WorkSpace client's application_key, session_data version 3 WITH the call
@@ -272,6 +277,16 @@ func getVKCredsViaWorkspace(code string) (*TURNCreds, error) {
 	if err := okcdnAnswerError(resp5, "step5 (vchat.joinConversationByLink)"); err != nil {
 		return nil, err
 	}
+
+	// Step 6: leave the call — whenever the join answered with a conversation,
+	// whatever becomes of the credential below: the guest is in the call
+	// either way.
+	if callID, _ := extractStrFromResp(resp5, "id"); callID != "" {
+		workspaceLeave(func() { workspaceHangup(callID, sessionKey, ua) })
+	} else {
+		log.Printf("workspace: the join answer names no conversation — the guest stays in the call")
+	}
+
 	user, _ := extractStrFromResp(resp5, "turn_server", "username")
 	pass, _ := extractStrFromResp(resp5, "turn_server", "credential")
 	if user == "" || pass == "" {
@@ -289,6 +304,39 @@ func getVKCredsViaWorkspace(code string) (*TURNCreds, error) {
 		Address:   addresses[0],
 		Addresses: addresses,
 	}, nil
+}
+
+// workspaceLeave runs a mint's hang-up. The mint does not wait for it: the
+// credential is ready once the join has answered, and a hang-up on a dying
+// connection may take the client's two timeouts. (A variable, so that a test
+// can run the hang-up in line.)
+var workspaceLeave = leaveInBackground
+
+// leaveInBackground: everything the hang-up needs was handed to it by the
+// mint — it reads nothing of the mint's afterwards.
+func leaveInBackground(hangup func()) { go hangup() }
+
+// workspaceHangup takes this mint's guest out of the call:
+// vchat.hangupConversation for the conversation the join named. A failure is
+// SAID and is nobody's error — the mint's result is the credential.
+func workspaceHangup(callID, sessionKey, ua string) {
+	form := neturl.Values{
+		"method":          {"vchat.hangupConversation"},
+		"format":          {"JSON"},
+		"application_key": {workspaceOKAppKey},
+		"conversationId":  {callID},
+		"session_key":     {sessionKey},
+		"reason":          {"HUNGUP"},
+	}
+	resp, err := workspacePost(workspaceOKEndpoint, "application/x-www-form-urlencoded", []byte(form.Encode()), ua)
+	if err == nil {
+		err = okcdnAnswerError(resp, "step6 (vchat.hangupConversation)")
+	}
+	if err != nil {
+		log.Printf("workspace: the hang-up failed — the guest stays in the call: %v", err)
+		return
+	}
+	log.Printf("workspace: step6 OK, left the call")
 }
 
 // workspaceSessionData is auth.anonymLogin's session_data as the WorkSpace

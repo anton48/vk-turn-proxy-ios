@@ -12,6 +12,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // The fixture's values: every secret of the chain carries the word FIXTURE,
@@ -32,6 +33,8 @@ const (
 	wsKeyToken   = "u.myteam.vmailru.net/api/v150/rapi/okcalls/getAuthToken"
 	wsKeyLogin   = "calls.okcdn.ru/fb.do#auth.anonymLogin"
 	wsKeyJoin    = "calls.okcdn.ru/fb.do#vchat.joinConversationByLink"
+	wsKeyHangup  = "calls.okcdn.ru/fb.do#vchat.hangupConversation"
+	wsConvID     = "CONV-ID-FIXTURE-gggg"
 )
 
 // wsRequest is one request the fake received.
@@ -50,6 +53,7 @@ type fakeWorkspace struct {
 	mu      sync.Mutex
 	reqs    []wsRequest
 	answers map[string]string
+	hold    map[string]chan struct{} // a request of this key is answered only when its channel is closed
 }
 
 func newFakeWorkspace(t *testing.T) *fakeWorkspace {
@@ -59,7 +63,8 @@ func newFakeWorkspace(t *testing.T) *fakeWorkspace {
 		wsKeySession: `{"response":{"statusCode":200,"data":{"aimsid":"` + wsAimsid + `"}}}`,
 		wsKeyToken:   `{"status":{"code":20000},"results":{"token":"` + wsCallToken + `","apiServer":"https://calls.okcdn.ru"}}`,
 		wsKeyLogin:   `{"session_key":"` + wsSessionKey + `","uid":"1"}`,
-		wsKeyJoin: `{"id":"x","token":"JOIN-TOKEN-FIXTURE-ffff","turn_server":{"username":"` + wsTurnUser + `","credential":"` + wsTurnPass +
+		wsKeyHangup:  `{}`, // the service's answer to a hang-up that was taken: an empty object
+		wsKeyJoin: `{"id":"` + wsConvID + `","token":"JOIN-TOKEN-FIXTURE-ffff","turn_server":{"username":"` + wsTurnUser + `","credential":"` + wsTurnPass +
 			`","urls":["turn:203.0.113.7:19302?transport=udp","turn:203.0.113.9:19302?transport=udp"]},"stun_server":{"urls":["stun:203.0.113.1:19302"]}}`,
 	}}
 	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -82,7 +87,11 @@ func newFakeWorkspace(t *testing.T) *fakeWorkspace {
 		f.mu.Lock()
 		f.reqs = append(f.reqs, req)
 		answer, ok := f.answers[req.key]
+		held := f.hold[req.key]
 		f.mu.Unlock()
+		if held != nil {
+			<-held
+		}
 		if !ok {
 			http.Error(w, "the fake has no answer for "+req.key, http.StatusNotFound)
 			return
@@ -96,6 +105,10 @@ func newFakeWorkspace(t *testing.T) *fakeWorkspace {
 	seam := &fakeVK{release: make(chan struct{}), srv: srv}
 	t.Cleanup(func() { close(seam.release); srv.Close() })
 	useFakeVK(t, seam)
+	// The hang-up runs in line here, so that a test sees its request when the
+	// mint returns; the test of the background run puts production's back.
+	workspaceLeave = func(hangup func()) { hangup() }
+	t.Cleanup(func() { workspaceLeave = leaveInBackground })
 	if cookieAuthEnabled.Load() {
 		t.Fatal("cookie mode is on at the start of a WorkSpace test — another test left it")
 	}
@@ -116,10 +129,11 @@ func (f *fakeWorkspace) keys() []string {
 	return out
 }
 
-// The whole chain on a WorkSpace link: five requests, in order, each in the
+// The whole chain on a WorkSpace link: six requests, in order, each in the
 // web client's shape — and NOT ONE to a VK host. The credential that comes
-// back is the join answer's, its two relays cleaned as on every other path.
-func TestWorkspaceMintAsksTheFiveRequestsAndNothingElse(t *testing.T) {
+// back is the join answer's, its two relays cleaned as on every other path;
+// the sixth request takes the mint's guest out of the call it joined.
+func TestWorkspaceMintAsksTheSixRequestsAndNothingElse(t *testing.T) {
 	f := newFakeWorkspace(t)
 	logged := captureLog(t)
 
@@ -136,7 +150,7 @@ func TestWorkspaceMintAsksTheFiveRequestsAndNothingElse(t *testing.T) {
 	}
 
 	reqs := f.requests()
-	wantKeys := []string{wsKeyGuest, wsKeySession, wsKeyToken, wsKeyLogin, wsKeyJoin}
+	wantKeys := []string{wsKeyGuest, wsKeySession, wsKeyToken, wsKeyLogin, wsKeyJoin, wsKeyHangup}
 	if !reflect.DeepEqual(f.keys(), wantKeys) {
 		t.Fatalf("requests:\n got %v\nwant %v", f.keys(), wantKeys)
 	}
@@ -207,6 +221,23 @@ func TestWorkspaceMintAsksTheFiveRequestsAndNothingElse(t *testing.T) {
 		}
 	}
 
+	// 6: out of the call the join named, under the session that joined it.
+	s6 := reqs[5].form
+	for field, want := range map[string]string{
+		"conversationId": wsConvID, "session_key": wsSessionKey, "reason": "HUNGUP",
+		"application_key": workspaceOKAppKey, "format": "JSON",
+	} {
+		if s6.Get(field) != want {
+			t.Errorf("step 6: field %s is not what the client sends", field)
+		}
+	}
+	if len(s6) != 6 {
+		t.Errorf("step 6 carries %d fields, want the six of a hang-up", len(s6))
+	}
+	if !strings.Contains(logged(), "workspace: step6 OK, left the call") {
+		t.Error("leaving the call is not said")
+	}
+
 	// No token in the log — the TURN username is logged, as on the VK paths.
 	if text := strings.ReplaceAll(logged(), wsTurnUser, ""); strings.Contains(text, "FIXTURE") {
 		t.Errorf("the log carries a token of the chain:\n%s", text)
@@ -225,7 +256,7 @@ func TestWorkspaceMintByTheTaggedIDTheTunnelCarries(t *testing.T) {
 		if _, err := GetVKCreds(in, nil, "", "", 0, 0, "", ""); err != nil {
 			t.Fatalf("%q: the mint failed: %v", strings.ReplaceAll(in, wsCode, "<code>"), err)
 		}
-		if got := f.keys(); len(got) != 5 || got[0] != wsKeyGuest {
+		if got := f.keys(); len(got) != 6 || got[0] != wsKeyGuest || got[5] != wsKeyHangup {
 			t.Fatalf("%q: requests %v", strings.ReplaceAll(in, wsCode, "<code>"), got)
 		}
 		if f.requests()[4].form.Get("joinLink") != wsCode {
@@ -261,6 +292,9 @@ func TestWorkspaceRefusals(t *testing.T) {
 		{"no relay in the join answer", wsKeyJoin, `{"turn_server":{"username":"` + wsTurnUser + `","credential":"` + wsTurnPass + `","urls":[]}}`, wsLink, "turn_server.urls empty", 5},
 		{"no credential in the join answer", wsKeyJoin, `{"turn_server":{"username":"` + wsTurnUser + `","urls":["turn:203.0.113.7:19302"]}}`, wsLink, "no TURN username or credential", 5},
 		{"an answer that is not JSON", wsKeyJoin, `<html>` + wsCallToken + `</html>`, wsLink, "the answer is not JSON (HTTP 200,", 5},
+		// The join made a guest and named no relay: the mint fails, and the guest is STILL taken out of the call.
+		{"a guest made, no relay named", wsKeyJoin, `{"id":"` + wsConvID + `","turn_server":{"username":"` + wsTurnUser + `","credential":"` + wsTurnPass + `","urls":[]}}`, wsLink, "turn_server.urls empty", 6},
+		{"a guest made, no credential", wsKeyJoin, `{"id":"` + wsConvID + `","turn_server":{"urls":["turn:203.0.113.7:19302"]}}`, wsLink, "no TURN username or credential", 6},
 		{"a link without a code", "", "", "https://calls.myteam.mail.ru/join/", "the link has no join code", 0},
 		{"a link whose code is not one", "", "", "https://calls.myteam.mail.ru/join/ab%20cd", "the link has no join code", 0},
 		{"the host with another path", "", "", "https://calls.myteam.mail.ru/call/" + wsCode, "the link has no join code", 0},
@@ -338,6 +372,121 @@ func TestWorkspacePostRetriesOnceOnAFreshConnection(t *testing.T) {
 	}
 	if resp["response"] == nil || f.dials.Load() != 2 {
 		t.Fatalf("answer %v after %d dials, want the fake's answer after 2 (the warm-up and the retry)", resp, f.dials.Load())
+	}
+}
+
+// A hang-up that fails is SAID and fails nothing: the mint's result is the
+// credential, which the relay accepts whether or not the guest left.
+func TestWorkspaceHangupFailureIsSaidAndTheMintStands(t *testing.T) {
+	cases := []struct{ name, answer, wantLog string }{
+		{"refused by okcdn", `{"error_code":102,"error_msg":"PARAM_SESSION_EXPIRED"}`, "the hang-up failed — the guest stays in the call: workspace step6 (vchat.hangupConversation): okcdn error 102: PARAM_SESSION_EXPIRED"},
+		{"a captcha asked", `{"error_code":14,"error_msg":"Captcha needed"}`, "the hang-up failed — the guest stays in the call: workspace step6 (vchat.hangupConversation): a captcha is asked"},
+		{"not JSON", `<html>` + wsSessionKey + `</html>`, "the hang-up failed — the guest stays in the call: the answer is not JSON (HTTP 200,"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeWorkspace(t)
+			logged := captureLog(t)
+			f.answers[wsKeyHangup] = c.answer
+			creds, err := GetVKCreds(wsLink, nil, "", "", 0, 0, "", "")
+			if err != nil || creds == nil || creds.Username != wsTurnUser {
+				t.Fatalf("the mint did not stand: %v", err)
+			}
+			if got := f.keys(); len(got) != 6 || got[5] != wsKeyHangup {
+				t.Errorf("requests %v — the hang-up was not asked once", got)
+			}
+			if !strings.Contains(logged(), c.wantLog) {
+				t.Errorf("the failure is not said as %q:\n%s", c.wantLog, logged())
+			}
+			if strings.Contains(logged(), "step6 OK") {
+				t.Error("a failed hang-up is said as done")
+			}
+			if text := strings.ReplaceAll(logged(), wsTurnUser, ""); strings.Contains(text, "FIXTURE") {
+				t.Errorf("a token or the conversation id is in the log:\n%s", text)
+			}
+		})
+	}
+}
+
+// A join answer that names no conversation leaves nothing to hang up: the
+// mint stands, no sixth request is made, and the log says the guest stays.
+func TestWorkspaceJoinWithoutAConversationIDHangsNothingUp(t *testing.T) {
+	f := newFakeWorkspace(t)
+	logged := captureLog(t)
+	f.answers[wsKeyJoin] = `{"turn_server":{"username":"` + wsTurnUser + `","credential":"` + wsTurnPass + `","urls":["turn:203.0.113.7:19302"]}}`
+	if _, err := GetVKCreds(wsLink, nil, "", "", 0, 0, "", ""); err != nil {
+		t.Fatalf("the mint failed: %v", err)
+	}
+	if got := f.keys(); len(got) != 5 {
+		t.Errorf("requests %v, want the five of the join and no hang-up", got)
+	}
+	if !strings.Contains(logged(), "the join answer names no conversation — the guest stays in the call") {
+		t.Errorf("the missing conversation is not said:\n%s", logged())
+	}
+}
+
+// In production the mint does NOT wait for its hang-up: the credential is
+// ready once the join has answered. The fake holds the hang-up's answer; the
+// mint must return all the same, and the hang-up must have been asked.
+func TestWorkspaceHangupDoesNotHoldTheMint(t *testing.T) {
+	f := newFakeWorkspace(t)
+	logged := captureLog(t)
+	workspaceLeave = leaveInBackground // production's (the fixture's cleanup restores it too)
+	held := make(chan struct{})
+	f.mu.Lock()
+	f.hold = map[string]chan struct{}{wsKeyHangup: held}
+	f.mu.Unlock()
+	released := false
+	release := func() {
+		if !released {
+			released = true
+			close(held)
+		}
+	}
+	defer release()
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := GetVKCreds(wsLink, nil, "", "", 0, 0, "", "")
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("the mint failed: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the mint waited for its hang-up")
+	}
+	// The hang-up's answer is still held: a mint that comes back only behind
+	// its hang-up (after the client's timeouts) has it ENDED by now.
+	if strings.Contains(logged(), "step6 OK") || strings.Contains(logged(), "the hang-up failed") {
+		t.Fatal("the mint came back only behind its hang-up")
+	}
+	asked := func() bool {
+		for _, k := range f.keys() {
+			if k == wsKeyHangup {
+				return true
+			}
+		}
+		return false
+	}
+	for end := time.Now().Add(2 * time.Second); !asked() && time.Now().Before(end); {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !asked() {
+		t.Fatal("the hang-up was never asked")
+	}
+	// Let it end before the fixture is taken down: answered, or timed out.
+	release()
+	ended := func() bool {
+		return strings.Contains(logged(), "step6 OK") || strings.Contains(logged(), "the hang-up failed")
+	}
+	for end := time.Now().Add(5 * time.Second); !ended() && time.Now().Before(end); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !ended() {
+		t.Error("the background hang-up never ended")
 	}
 }
 
