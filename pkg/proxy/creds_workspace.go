@@ -353,9 +353,14 @@ func workspaceHangup(callID, sessionKey, ua string) {
 		"session_key":     {sessionKey},
 		"reason":          {"HUNGUP"},
 	}
-	resp, err := workspacePost(workspaceOKEndpoint, "application/x-www-form-urlencoded", []byte(form.Encode()), ua)
+	resp, status, err := workspacePostStatus(workspaceOKEndpoint, "application/x-www-form-urlencoded", []byte(form.Encode()), ua)
 	if err == nil {
 		err = okcdnAnswerError(resp, "step6 (vchat.hangupConversation)")
+	}
+	if err == nil && status >= 300 {
+		// A hang-up has no field to succeed by — its success is the absence of
+		// an error, and an HTTP error is one whatever JSON rides in its body.
+		err = fmt.Errorf("workspace step6 (vchat.hangupConversation): HTTP %d (the answer's fields: %v)", status, workspaceFields(resp))
 	}
 	if err != nil {
 		log.Printf("workspace: the hang-up failed — the guest stays in the call: %v", err)
@@ -473,17 +478,36 @@ func hostOf(rawURL string) string {
 // workspacePost is one POST of the WorkSpace front through the session
 // client, under the same once-on-a-fresh-connection rule as vkCallsPost.
 func workspacePost(url, contentType string, body []byte, ua string) (map[string]interface{}, error) {
-	return sessionPost("workspace", func(c tls_client.HttpClient) (map[string]interface{}, error) {
-		return workspaceAttempt(c, url, contentType, body, ua)
+	resp, _, err := workspacePostStatus(url, contentType, body, ua)
+	return resp, err
+}
+
+// workspacePostStatus is workspacePost with the HTTP status of the answer
+// that was read — for a caller whose success is the ABSENCE of an error and
+// has no field of the answer to tell it by.
+func workspacePostStatus(url, contentType string, body []byte, ua string) (map[string]interface{}, int, error) {
+	status := 0
+	resp, err := sessionPost("workspace", func(c tls_client.HttpClient) (map[string]interface{}, error) {
+		r, st, err := workspaceAttemptStatus(c, url, contentType, body, ua)
+		status = st
+		return r, err
 	})
+	return resp, status, err
 }
 
 // workspaceAttempt is one request on one client, with the web client's
 // Origin and Referer.
 func workspaceAttempt(client tls_client.HttpClient, url, contentType string, body []byte, ua string) (map[string]interface{}, error) {
+	resp, _, err := workspaceAttemptStatus(client, url, contentType, body, ua)
+	return resp, err
+}
+
+// workspaceAttemptStatus is workspaceAttempt with the answer's HTTP status
+// (0 when no answer was read).
+func workspaceAttemptStatus(client tls_client.HttpClient, url, contentType string, body []byte, ua string) (map[string]interface{}, int, error) {
 	req, err := fhttp.NewRequest("POST", url, bytes.NewReader(body))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	req.Header.Set("User-Agent", ua)
 	req.Header.Set("Accept", "*/*")
@@ -495,19 +519,19 @@ func workspaceAttempt(client tls_client.HttpClient, url, contentType string, bod
 
 	httpResp, err := client.Do(req)
 	if err != nil {
-		return nil, &transportError{err} // the transport's own word, marked as such
+		return nil, 0, &transportError{err} // the transport's own word, marked as such
 	}
 	defer func() { _ = httpResp.Body.Close() }()
 
 	raw, err := io.ReadAll(httpResp.Body)
 	if err != nil {
-		return nil, &transportError{err} // the answer died on its way: the transport's too
+		return nil, 0, &transportError{err} // the answer died on its way: the transport's too
 	}
 	var resp map[string]interface{}
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		// The length alone: a body that is not the expected JSON may still
 		// carry a token.
-		return nil, fmt.Errorf("the answer is not JSON (HTTP %d, %d bytes)", httpResp.StatusCode, len(raw))
+		return nil, httpResp.StatusCode, fmt.Errorf("the answer is not JSON (HTTP %d, %d bytes)", httpResp.StatusCode, len(raw))
 	}
-	return resp, nil
+	return resp, httpResp.StatusCode, nil
 }

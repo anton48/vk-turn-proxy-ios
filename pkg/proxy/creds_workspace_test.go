@@ -54,11 +54,13 @@ type fakeWorkspace struct {
 	reqs    []wsRequest
 	answers map[string]string
 	hold    map[string]chan struct{} // a request of this key is answered only when its channel is closed
+	status  map[string]int           // a request of this key is answered with this HTTP status (200 when unset)
+	cut     map[string]bool          // a request of this key is RECEIVED and its answer dies on the way
 }
 
 func newFakeWorkspace(t *testing.T) *fakeWorkspace {
 	t.Helper()
-	f := &fakeWorkspace{answers: map[string]string{
+	f := &fakeWorkspace{status: map[string]int{}, cut: map[string]bool{}, answers: map[string]string{
 		wsKeyGuest:   `{"status":{"code":20000},"results":{"token":"` + wsGuestToken + `","sn":"` + wsSN + `","ts":1700000123}}`,
 		wsKeySession: `{"response":{"statusCode":200,"data":{"aimsid":"` + wsAimsid + `"}}}`,
 		wsKeyToken:   `{"status":{"code":20000},"results":{"token":"` + wsCallToken + `","apiServer":"https://calls.okcdn.ru"}}`,
@@ -88,15 +90,29 @@ func newFakeWorkspace(t *testing.T) *fakeWorkspace {
 		f.reqs = append(f.reqs, req)
 		answer, ok := f.answers[req.key]
 		held := f.hold[req.key]
+		status, cut := f.status[req.key], f.cut[req.key]
 		f.mu.Unlock()
 		if held != nil {
 			<-held
+		}
+		if cut {
+			// The request was taken; the answer promises more than is sent.
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Length", "4096")
+			_, _ = w.Write([]byte(`{"id":"`))
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			panic(http.ErrAbortHandler)
 		}
 		if !ok {
 			http.Error(w, "the fake has no answer for "+req.key, http.StatusNotFound)
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if status != 0 {
+			w.WriteHeader(status)
+		}
 		_, _ = w.Write([]byte(answer))
 	}))
 	srv.EnableHTTP2 = true

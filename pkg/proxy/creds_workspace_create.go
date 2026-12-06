@@ -13,6 +13,11 @@ package proxy
 //	5.   okcdn vchat.startConversation   → id, join_link
 //	6.   okcdn vchat.hangupConversation  → the creating guest leaves
 //
+// The guest is taken out whenever the call MAY exist: after an answer that
+// names it, and after no readable answer at all — the request can have been
+// taken with its answer lost, and the call's id is the client's own. Only a
+// refusal by the service (an error object) means there is nothing to leave.
+//
 // The call outlives its creator's leave: a new guest joined one by its link
 // a quarter of an hour after its creator had left (measured on a stand the day
 // this was written).
@@ -68,6 +73,12 @@ func CreateWorkspaceCall() (string, error) {
 	}
 	resp, err := workspacePost(workspaceOKEndpoint, "application/x-www-form-urlencoded", []byte(form.Encode()), g.ua)
 	if err != nil {
+		// No answer that can be read — and the request may have been TAKEN all
+		// the same: the call made, the creating guest in it. The call's id is
+		// ours, so the guest is taken out by it. A hang-up for a call that was
+		// never made is answered like any other and harms nothing.
+		log.Printf("workspace: the creation's answer did not arrive — the call may exist; hanging up the conversation it named")
+		workspaceHangup(convID, g.sessionKey, g.ua)
 		return "", fmt.Errorf("workspace %s: %w", step, err)
 	}
 	if err := okcdnAnswerError(resp, step); err != nil {

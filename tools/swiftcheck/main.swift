@@ -5495,32 +5495,66 @@ do {
     check(WorkspaceCallCreation.apply(.captcha, to: [vk], cookieAuth: false)
             == WorkspaceCallCreation.Applied(list: nil, status: "VK asked for a captcha before creating the call. Try again later or from another network.")
           && WorkspaceCallCreation.apply(.failed("why"), to: [vk], cookieAuth: false)
-            == WorkspaceCallCreation.Applied(list: nil, status: "The call was not created: why"),
-          "a captcha and a failure change no list and say what happened")
+            == WorkspaceCallCreation.Applied(list: nil, status: "No call link was obtained: why"),
+          "a captcha and a failure change no list and say what happened — a failure as a link not obtained, never as a call not created")
     check(WorkspaceCallCreation.creatingStatus == "Creating a VK WorkSpace call…", "the line while a creation is under way")
 
     // — where it is plugged in —
+    // — one creation at a time, and its outcome against the STORED list —
+    var op = WorkspaceCallCreation.Operation()
+    check(op.begin() && !op.begin() && !op.begin(),
+          "🚨 the first press owns the creation; a press while it runs is refused, however many")
+    op.end()
+    check(op.begin(), "when the creation has ended a press owns the next one")
+    let d = freshDefaults("swiftcheck.workspace.call")
+    d.set(vk, forKey: CallListRules.vkLinkKey)
+    let ws2 = "https://calls.myteam.mail.ru/join/\(code)-second"
+    check(WorkspaceCallCreation.store(created, in: d) == "Call created and added as the first link. The next connect joins it as a guest."
+          && d.string(forKey: CallListRules.vkLinkKey) == ws + "\n" + vk,
+          "an outcome is carried out against the stored list: the made link first, with the switch off")
+    check(WorkspaceCallCreation.store(.created(link: ws2), in: d) == "Call created and added as the first link. The next connect joins it as a guest."
+          && d.string(forKey: CallListRules.vkLinkKey) == ws2 + "\n" + ws + "\n" + vk,
+          "🚨 a second outcome reads the list as it is THEN: the link stored meanwhile stays, under the new one")
+    d.set(true, forKey: CallListRules.vkAuthKey)
+    check(WorkspaceCallCreation.store(.created(link: ws2 + "x"), in: d) == "Call created and added as the first link. It is not used while “Use VK account (cookie) auth” is on.",
+          "the cookie switch is read from the store at that moment too")
+    let before = d.string(forKey: CallListRules.vkLinkKey)
+    check(WorkspaceCallCreation.store(.failed("why"), in: d) == "No call link was obtained: why"
+          && WorkspaceCallCreation.store(.captcha, in: d) == "VK asked for a captcha before creating the call. Try again later or from another network."
+          && d.string(forKey: CallListRules.vkLinkKey) == before,
+          "a failure and a captcha leave the stored list as it was")
+
+    // — where it is plugged in —
     let cv = source("VKTurnProxy/VKTurnProxy/ContentView.swift")
-    check(inOrder(cv, ["private func createWorkspaceCall() async {",
-                       "wsCallCreating = true",
-                       "wsCallStatus = WorkspaceCallCreation.creatingStatus",
-                       "let outcome = await WorkspaceCallsAPI.createCall()",
-                       "let applied = WorkspaceCallCreation.apply(outcome, to: vkLinkLines, cookieAuth: vkAuthEnabled)",
-                       "if let list = applied.list { vkLink = list }",
-                       "wsCallStatus = applied.status",
-                       "wsCallCreating = false\n    }"])
-          && cv.components(separatedBy: "wsCallCreating = true").count - 1 == 1
-          && cv.components(separatedBy: "WorkspaceCallsAPI.createCall()").count - 1 == 1,
-          "the control's handler carries out the rule's answer: the list it names, the line it says, and the control free again at the end")
+    let creator = source("VKTurnProxy/VKTurnProxy/WorkspaceCallCreator.swift")
+    check(inOrder(creator, ["func press() {",
+                            "guard operation.begin() else { return }",
+                            "creating = true",
+                            "status = WorkspaceCallCreation.creatingStatus",
+                            "Task { @MainActor in",
+                            "let outcome = await WorkspaceCallsAPI.createCall()",
+                            "status = WorkspaceCallCreation.store(outcome, in: .standard)",
+                            "operation.end()",
+                            "creating = false"])
+          && creator.components(separatedBy: "operation.begin()").count - 1 == 1
+          && creator.components(separatedBy: "WorkspaceCallsAPI.createCall()").count - 1 == 1
+          && creator.contains("static let shared = WorkspaceCallCreator()") && creator.contains("private init() {}"),
+          "🚨 the lock is taken at the press, before anything is awaited, in the app's one creator; the outcome is stored and the lock let go at the end")
+    check(!cv.contains("WorkspaceCallsAPI.createCall()") && !cv.contains("WorkspaceCallCreation.Operation")
+          && !cv.contains("wsCallCreating") && !cv.contains("@State private var wsCall")
+          && cv.contains("@ObservedObject private var wsCreator = WorkspaceCallCreator.shared"),
+          "🚨 the settings screen holds no state of the creation — a screen opened again is a new view; it observes the app's one creator")
     if let label = cv.range(of: "Label(\"Get WorkSpace call URL\", systemImage: \"person.badge.plus\")"),
+       let button = cv.range(of: "Button {\n                    wsCreator.press()\n                } label: {\n                    ", options: .backwards, range: cv.startIndex..<label.lowerBound),
        let end = cv.range(of: "            Section {", range: label.upperBound..<cv.endIndex) {
         let control = String(cv[label.upperBound..<end.lowerBound])
-        check(control.hasPrefix("\n                }\n                .disabled(wsCallCreating)\n")
-              && control.contains("if !wsCallStatus.isEmpty {\n                    Text(wsCallStatus)")
+        check(button.upperBound == label.lowerBound
+              && control.hasPrefix("\n                }\n                .disabled(wsCreator.creating)\n")
+              && control.contains("if !wsCreator.status.isEmpty {\n                    Text(wsCreator.status)")
               && !control.contains("VKCallCreationGate") && !control.contains("vkCookieInfo"),
-              "the control is off only while a creation is under way — no login gates it — and its outcome line is shown")
+              "the control presses the creator, is off only while a creation is under way — no login gates it — and shows the creator's line")
     } else {
-        check(false, "the \"Get WorkSpace call URL\" control is on the settings screen")
+        check(false, "the \"Get WorkSpace call URL\" control is on the settings screen and presses the creator")
     }
     check(cv.contains("guard let list = CallListRules.insertingFirst(created.joinLink, into: vkLinkLines) else {")
           && !cv.contains("([link] + vkLinkLines)"),

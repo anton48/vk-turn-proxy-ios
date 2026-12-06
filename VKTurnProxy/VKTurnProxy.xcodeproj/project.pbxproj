@@ -13,6 +13,7 @@
 		162CCBC282209653F9411135 /* UplinkSynth.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3E54813375C73B53E9094558 /* UplinkSynth.swift */; };
 		18138407E577A744F9D647C2 /* PublishChain.swift in Sources */ = {isa = PBXBuildFile; fileRef = 618AF5E8F98BA1F32614B29C /* PublishChain.swift */; };
 		1B2231DF1954F65A65A76DF6 /* WireGuardTURN.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = 99E2AC40D13D6F8DD598752A /* WireGuardTURN.xcframework */; };
+		1C71D5B4513C9C81AFB1B9B8 /* WorkspaceCallCreator.swift in Sources */ = {isa = PBXBuildFile; fileRef = F9DF751E7271E008728B30D5 /* WorkspaceCallCreator.swift */; };
 		2258C22D99B69A76D003E18E /* SpeedTestResultView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 659F62CE4BD2601F9F460E16 /* SpeedTestResultView.swift */; };
 		2263C90DC75E56A0D637B2B4 /* CredCache.swift in Sources */ = {isa = PBXBuildFile; fileRef = B72BF34DDA41B9171843CDA5 /* CredCache.swift */; };
 		23FB3FA154A0B74AE5DFB39C /* ConfigValidation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0ACB6146869BD6DC55039EC2 /* ConfigValidation.swift */; };
@@ -203,6 +204,7 @@
 		EB135B4462CB26B12E38DA9E /* SpeedTestRunConfig.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SpeedTestRunConfig.swift; sourceTree = "<group>"; };
 		EB18A0573ABD15BB23B9E7D7 /* VKCallsAPI.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VKCallsAPI.swift; sourceTree = "<group>"; };
 		F16CAECB3D91AC18F93D32C0 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		F9DF751E7271E008728B30D5 /* WorkspaceCallCreator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkspaceCallCreator.swift; sourceTree = "<group>"; };
 		FC7905B75584E8ECB5B29CDF /* ServerStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerStore.swift; sourceTree = "<group>"; };
 		FDE10D4B4A2BE32E0DD5E3D4 /* VKTurnProxyApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = VKTurnProxyApp.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -339,6 +341,7 @@
 				54B78245B4410AB09F5B6E47 /* VPNConfigFailure.swift */,
 				D50AB4E14F60429CED233BAF /* WireGuardConfText.swift */,
 				C7FE5DD2122FBB7C1E792D56 /* WorkspaceCallCreation.swift */,
+				F9DF751E7271E008728B30D5 /* WorkspaceCallCreator.swift */,
 				5C6120E97B6C3386A245E4B9 /* WorkspaceCallsAPI.swift */,
 			);
 			path = VKTurnProxy;
@@ -572,6 +575,7 @@
 				55808C77B750142FE667ECDE /* VPNConfigFailure.swift in Sources */,
 				73952EE6108E076CA46AC66B /* WireGuardConfText.swift in Sources */,
 				A566E29D34E066FD8868C324 /* WorkspaceCallCreation.swift in Sources */,
+				1C71D5B4513C9C81AFB1B9B8 /* WorkspaceCallCreator.swift in Sources */,
 				BB897DF7B8A904FEBCA4FAE6 /* WorkspaceCallsAPI.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

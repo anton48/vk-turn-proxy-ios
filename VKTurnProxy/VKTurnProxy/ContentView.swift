@@ -475,9 +475,10 @@ struct SettingsView: View {
     @State private var showVKAuthLogin = false
     @State private var showVKCallCreate = false
     @State private var vkCallStatus = ""
-    // "Get WorkSpace call URL": a creation under way, and its outcome line.
-    @State private var wsCallCreating = false
-    @State private var wsCallStatus = ""
+    // "Get WorkSpace call URL": the creation under way and its outcome line
+    // belong to an object that outlives this screen — a creation goes on
+    // after the screen is left, and a screen opened again is a new view.
+    @ObservedObject private var wsCreator = WorkspaceCallCreator.shared
     @State private var showDeleteCookiesConfirm = false
     @State private var vkCookieInfo: VKCookieStore.Stored? = nil
     @State private var alertMessage: String? = nil
@@ -538,20 +539,6 @@ struct SettingsView: View {
         case let .failure(err):
             vkCallStatus = err.userMessage
         }
-    }
-    /// Create a VK WorkSpace call as a guest — no account — and put its link
-    /// first, as `createVKCall` does. What the answer means, what becomes of
-    /// the list and what the line says are `WorkspaceCallCreation`'s; this
-    /// only carries them out.
-    @MainActor
-    private func createWorkspaceCall() async {
-        wsCallCreating = true
-        wsCallStatus = WorkspaceCallCreation.creatingStatus
-        let outcome = await WorkspaceCallsAPI.createCall()
-        let applied = WorkspaceCallCreation.apply(outcome, to: vkLinkLines, cookieAuth: vkAuthEnabled)
-        if let list = applied.list { vkLink = list }
-        wsCallStatus = applied.status
-        wsCallCreating = false
     }
     // Cookie-mode connection cap. Shared with the value connect() actually
     // applies (TunnelConfig.effectiveNumConnections) so the label can't drift
@@ -620,15 +607,16 @@ struct SettingsView: View {
                 // The same without an account: a VK WorkSpace call can be made
                 // by a GUEST. No login is its precondition, so nothing gates
                 // the control but a creation already under way — every press
-                // makes a call on VK's side.
+                // makes a call on VK's side. That lock is the app's, not this
+                // screen's (WorkspaceCallCreator).
                 Button {
-                    Task { await createWorkspaceCall() }
+                    wsCreator.press()
                 } label: {
                     Label("Get WorkSpace call URL", systemImage: "person.badge.plus")
                 }
-                .disabled(wsCallCreating)
-                if !wsCallStatus.isEmpty {
-                    Text(wsCallStatus)
+                .disabled(wsCreator.creating)
+                if !wsCreator.status.isEmpty {
+                    Text(wsCreator.status)
                         .font(.caption2)
                         .foregroundColor(.secondary)
                 }

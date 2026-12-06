@@ -1,8 +1,8 @@
 // WorkspaceCallCreation.swift
 //
 // The ONE rule for the "Get WorkSpace call URL" control: how the answer of the
-// creation is read, what a press does to the call list, and what the line
-// under the control says.
+// creation is read, what a press does to the call list, what the line under
+// the control says — and that only ONE creation runs at a time.
 //
 // A VK WorkSpace call can be created by a GUEST — no VK account, no login.
 // The app's Go library does it in the app's own process
@@ -34,6 +34,22 @@ enum WorkspaceCallCreation {
     struct Applied: Equatable {
         let list: String?
         let status: String
+    }
+
+    /// One creation at a time for the whole app: `begin` answers whether THIS
+    /// press owns it. Held by an object that outlives the screens
+    /// (`WorkspaceCallCreator`) — a screen's own state would let a second
+    /// press through as soon as the screen is opened again.
+    struct Operation {
+        private(set) var inFlight = false
+
+        mutating func begin() -> Bool {
+            if inFlight { return false }
+            inFlight = true
+            return true
+        }
+
+        mutating func end() { inFlight = false }
     }
 
     /// The line while a creation is under way.
@@ -75,7 +91,20 @@ enum WorkspaceCallCreation {
         case .captcha:
             return Applied(list: nil, status: "VK asked for a captcha before creating the call. Try again later or from another network.")
         case let .failed(why):
-            return Applied(list: nil, status: "The call was not created: \(why)")
+            // Not "the call was not created": a call may exist all the same —
+            // its link did not reach us, or the answer was lost on its way.
+            return Applied(list: nil, status: "No call link was obtained: \(why)")
         }
+    }
+
+    /// Carries an outcome out against the STORED call list and cookie switch —
+    /// read now, when the creation has ended, not when it was asked for — and
+    /// returns the line to show. A link made meanwhile by anything else stays
+    /// in the list under this one.
+    static func store(_ outcome: Outcome, in defaults: UserDefaults) -> String {
+        let lines = CallListRules.lines(defaults.string(forKey: CallListRules.vkLinkKey) ?? "")
+        let applied = apply(outcome, to: lines, cookieAuth: defaults.bool(forKey: CallListRules.vkAuthKey))
+        if let list = applied.list { defaults.set(list, forKey: CallListRules.vkLinkKey) }
+        return applied.status
     }
 }

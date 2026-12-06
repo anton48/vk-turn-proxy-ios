@@ -288,3 +288,94 @@ func TestWorkspaceMintAndCreateShareTheGuestSession(t *testing.T) {
 		}
 	}
 }
+
+// The creation's answer is LOST on its way: the request was taken — the call
+// may exist, with the creating guest in it — and nothing came back to say so.
+// The id of the call is the client's own, so the guest is taken out by it; the
+// creation still fails, in words.
+func TestWorkspaceCreateHangsUpWhenTheAnswerIsLost(t *testing.T) {
+	f := newFakeWorkspaceForCreate(t)
+	logged := captureLog(t)
+	f.cut[wsKeyCreate] = true
+
+	link, err := CreateWorkspaceCall()
+	if err == nil || link != "" {
+		t.Fatalf("a creation whose answer was lost gave a link of %d characters, err %v", len(link), err)
+	}
+	if !strings.Contains(err.Error(), "workspace create (vchat.startConversation)") {
+		t.Errorf("the failure does not name the creation: %v", err)
+	}
+	var sent []string
+	var hungUp []string
+	for _, r := range f.requests() {
+		switch r.key {
+		case wsKeyCreate:
+			sent = append(sent, r.form.Get("conversationId"))
+		case wsKeyHangup:
+			hungUp = append(hungUp, r.form.Get("conversationId"))
+		}
+	}
+	if len(sent) == 0 || sent[0] == "" {
+		t.Fatalf("no creation was sent (requests %v)", f.keys())
+	}
+	for _, id := range sent {
+		if id != sent[0] {
+			t.Error("a repeated creation named another conversation")
+		}
+	}
+	if len(hungUp) != 1 || hungUp[0] != sent[0] {
+		t.Errorf("the guest was not taken out of the call the creation named: %d hang-ups (requests %v)", len(hungUp), f.keys())
+	}
+	if keys := f.keys(); keys[len(keys)-1] != wsKeyHangup {
+		t.Errorf("the hang-up is not the last request (requests %v)", keys)
+	}
+	if !strings.Contains(logged(), "workspace: the creation's answer did not arrive — the call may exist") {
+		t.Error("the lost answer is not said")
+	}
+}
+
+// An answer that is no JSON (a gateway's error page) leaves the outcome as
+// unknown as a lost one: the guest is taken out by the client's own id.
+func TestWorkspaceCreateHangsUpWhenTheAnswerIsNotJSON(t *testing.T) {
+	f := newFakeWorkspaceForCreate(t)
+	f.status[wsKeyCreate] = 502
+	f.answers[wsKeyCreate] = "<html>Bad Gateway</html>"
+	_, err := CreateWorkspaceCall()
+	if err == nil || !strings.Contains(err.Error(), "the answer is not JSON (HTTP 502") {
+		t.Fatalf("a gateway's page at the creation: err %v", err)
+	}
+	reqs := f.requests()
+	last, create := reqs[len(reqs)-1], reqs[len(reqs)-2]
+	if last.key != wsKeyHangup || create.key != wsKeyCreate || last.form.Get("conversationId") != create.form.Get("conversationId") {
+		t.Errorf("the guest was not taken out by the id the creation sent (requests %v)", f.keys())
+	}
+}
+
+// A hang-up answered with an HTTP error is a FAILED hang-up, whatever JSON the
+// answer carries: on the creation the link stands, on a mint the credential
+// does, and the log does not call it answered without an error.
+func TestWorkspaceHangupAnsweredWithAnHTTPErrorIsAFailure(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		run  func() error
+	}{
+		{"the creation", func() error { _, err := CreateWorkspaceCall(); return err }},
+		{"a mint", func() error { _, err := GetVKCreds(wsLink, nil, "", "", 0, 0, "", ""); return err }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeWorkspaceForCreate(t)
+			logged := captureLog(t)
+			f.status[wsKeyHangup] = 503
+			f.answers[wsKeyHangup] = `{"message":"temporarily unavailable"}`
+			if err := c.run(); err != nil {
+				t.Fatalf("a failed hang-up failed the whole: %v", err)
+			}
+			if strings.Contains(logged(), "step6 OK") {
+				t.Error("a hang-up answered HTTP 503 is logged as answered without an error")
+			}
+			if !strings.Contains(logged(), "the hang-up failed — the guest stays in the call") || !strings.Contains(logged(), "HTTP 503") {
+				t.Errorf("the failed hang-up and its HTTP status are not said:\n%s", logged())
+			}
+		})
+	}
+}
