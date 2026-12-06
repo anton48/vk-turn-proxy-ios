@@ -296,7 +296,7 @@ func TestWorkspaceMintAndCreateShareTheGuestSession(t *testing.T) {
 func TestWorkspaceCreateHangsUpWhenTheAnswerIsLost(t *testing.T) {
 	f := newFakeWorkspaceForCreate(t)
 	logged := captureLog(t)
-	f.cut[wsKeyCreate] = true
+	f.cut[wsKeyCreate] = 2 // the first sending AND its repeat on a fresh connection
 
 	link, err := CreateWorkspaceCall()
 	if err == nil || link != "" {
@@ -377,5 +377,43 @@ func TestWorkspaceHangupAnsweredWithAnHTTPErrorIsAFailure(t *testing.T) {
 				t.Errorf("the failed hang-up and its HTTP status are not said:\n%s", logged())
 			}
 		})
+	}
+}
+
+// The first sending of the creation is TAKEN and its answer lost; the repeat
+// on a fresh connection — the same conversation id — is REFUSED by the service
+// (a call of that id exists already, say). The refusal answers the second
+// sending; the first may have made the call, so the guest is taken out by the
+// id both carried, and the creation fails with the service's refusal.
+func TestWorkspaceCreateHangsUpWhenTheRepeatIsRefused(t *testing.T) {
+	f := newFakeWorkspaceForCreate(t)
+	logged := captureLog(t)
+	f.cut[wsKeyCreate] = 1
+	f.answers[wsKeyCreate] = `{"error_code":1105,"error_msg":"conversation already exists"}`
+
+	link, err := CreateWorkspaceCall()
+	if err == nil || link != "" {
+		t.Fatalf("a refused repeat gave a link of %d characters, err %v", len(link), err)
+	}
+	if !strings.Contains(err.Error(), "workspace create (vchat.startConversation): okcdn error 1105") {
+		t.Errorf("the failure is not the service's refusal: %v", err)
+	}
+	var sent, hungUp []string
+	for _, r := range f.requests() {
+		switch r.key {
+		case wsKeyCreate:
+			sent = append(sent, r.form.Get("conversationId"))
+		case wsKeyHangup:
+			hungUp = append(hungUp, r.form.Get("conversationId"))
+		}
+	}
+	if len(sent) != 2 || sent[0] == "" || sent[0] != sent[1] {
+		t.Fatalf("the creation was not sent twice under one id (%d sendings; requests %v)", len(sent), f.keys())
+	}
+	if len(hungUp) != 1 || hungUp[0] != sent[0] {
+		t.Errorf("the guest was not taken out of the call the first sending may have made: %d hang-ups (requests %v)", len(hungUp), f.keys())
+	}
+	if !strings.Contains(logged(), "workspace: the creation was refused on its repeat — its first sending may have made the call") {
+		t.Error("the refused repeat behind a lost answer is not said")
 	}
 }

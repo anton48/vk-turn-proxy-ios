@@ -16,7 +16,9 @@ package proxy
 // The guest is taken out whenever the call MAY exist: after an answer that
 // names it, and after no readable answer at all — the request can have been
 // taken with its answer lost, and the call's id is the client's own. Only a
-// refusal by the service (an error object) means there is nothing to leave.
+// refusal by the service (an error object) of the request's FIRST sending
+// means there is nothing to leave: a refusal of its repeat on a fresh
+// connection says nothing of what the first sending did.
 //
 // The call outlives its creator's leave: a new guest joined one by its link
 // a quarter of an hour after its creator had left (measured on a stand the day
@@ -37,6 +39,7 @@ import (
 	neturl "net/url"
 	"strings"
 
+	tls_client "github.com/bogdanfinn/tls-client"
 	"github.com/google/uuid"
 )
 
@@ -71,7 +74,7 @@ func CreateWorkspaceCall() (string, error) {
 		"protocolVersion": {"6"},
 		"createJoinLink":  {"true"},
 	}
-	resp, err := workspacePost(workspaceOKEndpoint, "application/x-www-form-urlencoded", []byte(form.Encode()), g.ua)
+	resp, sendings, err := workspacePostCounted(workspaceOKEndpoint, "application/x-www-form-urlencoded", []byte(form.Encode()), g.ua)
 	if err != nil {
 		// No answer that can be read — and the request may have been TAKEN all
 		// the same: the call made, the creating guest in it. The call's id is
@@ -82,6 +85,15 @@ func CreateWorkspaceCall() (string, error) {
 		return "", fmt.Errorf("workspace %s: %w", step, err)
 	}
 	if err := okcdnAnswerError(resp, step); err != nil {
+		if sendings > 1 {
+			// The refusal answers the REPEAT. The first sending went out and
+			// its answer was lost — it may have made the call, and a repeat
+			// under the same id is then refused for that very reason. So the
+			// guest is taken out as after any lost answer; a refusal of the
+			// FIRST sending is the service saying that no call was made.
+			log.Printf("workspace: the creation was refused on its repeat — its first sending may have made the call; hanging up the conversation it named")
+			workspaceHangup(convID, g.sessionKey, g.ua)
+		}
 		return "", err
 	}
 
@@ -105,6 +117,20 @@ func CreateWorkspaceCall() (string, error) {
 	}
 	log.Printf("workspace: call created — a join code of %d characters", len(code))
 	return link, nil
+}
+
+// workspacePostCounted is workspacePost that also says how many times the
+// request was SENT: the once-on-a-fresh-connection rule repeats a request
+// whose first sending ended in the network's error — and that sending may
+// have reached the service all the same. For a request that makes something,
+// "sent twice" is a fact its caller must know.
+func workspacePostCounted(url, contentType string, body []byte, ua string) (map[string]interface{}, int, error) {
+	sendings := 0
+	resp, err := sessionPost("workspace", func(c tls_client.HttpClient) (map[string]interface{}, error) {
+		sendings++
+		return workspaceAttempt(c, url, contentType, body, ua)
+	})
+	return resp, sendings, err
 }
 
 // workspaceLinkOf turns the creation answer's join link — a bare join code,
