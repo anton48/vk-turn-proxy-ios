@@ -146,7 +146,7 @@ extension TunnelConfig {
             mtu: String(TunnelMTU.resolve(storedMTU)),
             mtuExplicit: storedMTU != TunnelMTU.automatic,
             vkLink: lines.first ?? vkLink,
-            cookieLinks: lines,
+            cookieLinks: CallListRules.cookieModeLines(lines), // cookie mode joins VK calls: a WorkSpace line is not one
             peerAddress: s.peerAddress,
             useDTLS: s.useDTLS,
             useWrap: s.useWrap,
@@ -518,8 +518,12 @@ class TunnelManager: ObservableObject {
                 SharedLogger.shared.log("[AppDebug] TunnelManager.connect: TURN relay override as written in the settings: \(config.turnServerOverrideText)")
             }
             let overrideHosts = TunnelConfig.turnOverrideHosts(config.turnServerOverrides) // the list's DNS names (#105)
+            // A WorkSpace link's guest join asks the WorkSpace API before the
+            // tunnel is up: resolved here beside VK's hosts, on the physical path.
+            let workspaceHosts = !config.useCookieAuth && CallListRules.isWorkspaceLink(config.vkLink)
+                ? [CallListRules.workspaceAPIHost] : []
             let vkHostIPs = await Task.detached(priority: .userInitiated) { [self] in
-                self.resolveVKHosts(extra: overrideHosts)
+                self.resolveVKHosts(extra: overrideHosts + workspaceHosts)
             }.value
             if attemptCancelled() { return }
             if !vkHostIPs.isEmpty {
@@ -556,7 +560,7 @@ class TunnelManager: ObservableObject {
             // extension to seed credPool slot 0, so the first conn comes up
             // immediately without another VK round-trip.
             // ----------------------------------------------------------------
-            let linkID = URL(string: config.vkLink)?.lastPathComponent ?? ""
+            let linkID = CallListRules.probeLinkID(config.vkLink)
             let hostIPsJSONStr: String = {
                 if !vkHostIPs.isEmpty,
                    let data = try? JSONSerialization.data(withJSONObject: vkHostIPs),
@@ -859,7 +863,7 @@ class TunnelManager: ObservableObject {
     }
 
     private func probeFreshCredWithoutUI(config: TunnelConfig) async -> UIlessProbe {
-        let linkID = URL(string: config.vkLink)?.lastPathComponent ?? ""
+        let linkID = CallListRules.probeLinkID(config.vkLink)
 
         if config.useCookieAuth {
             guard let cookieHeader = VKCookieStore.validCookieHeader() else {

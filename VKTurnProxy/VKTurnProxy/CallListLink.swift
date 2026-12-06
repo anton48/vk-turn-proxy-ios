@@ -41,6 +41,17 @@ struct CallListImport: Equatable {
     /// the confirmation says how many.
     let skipped: Int
     let vkAuth: Bool?
+    /// How many of `links` are VK WorkSpace links — joined as a guest, and
+    /// only outside cookie mode; the confirmation says so.
+    var workspace: Int = 0
+}
+
+/// Which service a call link belongs to — which way its credentials are got.
+enum CallLinkKind: Equatable {
+    /// A VK call: the signed-in account in cookie mode.
+    case vk
+    /// A VK WorkSpace (VK Teams) call: a guest join, no VK account.
+    case workspace
 }
 
 enum LinkPayloadKind: Equatable {
@@ -115,22 +126,39 @@ enum CallListRules {
     static let vkLinkKey = "vkLink"
     static let vkAuthKey = "VKAuth"
 
-    /// The call's token if `line` is a VK call link, nil if it is anything else.
+    /// The host of a VK WorkSpace call link — what makes a link that kind, here
+    /// and in Go (creds_workspace.go's workspaceCallsHost; swiftcheck compares
+    /// the two) — and the WorkSpace API its guest join talks to, resolved
+    /// beside VK's hosts before a connect.
+    static let workspaceCallsHost = "calls.myteam.mail.ru"
+    static let workspaceAPIHost = "u.myteam.vmailru.net"
+
+    /// The call's token if `line` is a call link of either kind, nil if it is
+    /// anything else.
+    static func callToken(_ line: String) -> String? { callLink(line)?.token }
+
+    /// The kind and the token if `line` is a call link, nil if it is anything
+    /// else.
     ///
     /// https only; `vk.com` / `vk.ru` with `/call/join/<token>`, or `vk.me` with
-    /// `/join/<token>` (an `m.` or `www.` in front allowed); no user, port,
+    /// `/join/<token>` (an `m.` or `www.` in front allowed), or the WorkSpace
+    /// calls host — as written, no prefix — with `/join/<code>`; no user, port,
     /// query or fragment; the token 16–128 characters of the URL-safe alphabet.
     /// The line comes from outside, so it is matched whole — the manual field's
     /// "has a last path component" is not the rule here. (No length or
     /// character guard of its own: the token's alphabet and length, checked on
     /// the path as written, already refuse whatever such a guard would.)
-    static func callToken(_ line: String) -> String? {
+    static func callLink(_ line: String) -> (kind: CallLinkKind, token: String)? {
         let t = line.trimmingCharacters(in: .whitespaces)
         guard let c = URLComponents(string: t),
               c.scheme?.lowercased() == "https",
               c.user == nil, c.password == nil, c.port == nil,
               c.query == nil, c.fragment == nil,
               var host = c.host?.lowercased() else { return nil }
+        // The kind is read off the host AS WRITTEN, before a prefix is dropped:
+        // `www.` in front of the WorkSpace host is another host (Go reads it
+        // so too) — it is VK's kind by this line and no VK host by the switch.
+        let kind: CallLinkKind = host == workspaceCallsHost ? .workspace : .vk
         for prefix in ["www.", "m."] where host.hasPrefix(prefix) {
             host = String(host.dropFirst(prefix.count))
             break
@@ -139,6 +167,7 @@ enum CallListRules {
         switch host {
         case "vk.com", "vk.ru": lead = "/call/join/"
         case "vk.me": lead = "/join/"
+        case workspaceCallsHost where kind == .workspace: lead = "/join/"
         default: return nil
         }
         // The path AS WRITTEN: `path` would hand back an escape already decoded,
@@ -148,7 +177,33 @@ enum CallListRules {
         let token = String(path.dropFirst(lead.count))
         guard (16...128).contains(token.count),
               token.unicodeScalars.allSatisfy({ isTokenScalar($0) }) else { return nil }
-        return token
+        return (kind, token)
+    }
+
+    /// Whether `link` leads to the WorkSpace calls host. The HOST alone decides,
+    /// leniently — this is asked of what a person typed into the field, and Go
+    /// (parseCallLink) reads the link itself by the same rule: any scheme or
+    /// none, any case, a port, a query; a link with a user part is nobody's.
+    static func isWorkspaceLink(_ link: String) -> Bool {
+        let t = link.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let c = URLComponents(string: t.contains("://") ? t : "https://" + t),
+              c.user == nil, c.password == nil else { return false }
+        return c.host?.lowercased() == workspaceCallsHost
+    }
+
+    /// What the pre-bootstrap probe hands Go for the first call link. A VK link
+    /// goes as its last path component, as it always did. A WorkSpace link goes
+    /// WHOLE: its code alone would be read as a VK call id, and Go's reader
+    /// tells the kind by the host.
+    static func probeLinkID(_ link: String) -> String {
+        if isWorkspaceLink(link) { return link.trimmingCharacters(in: .whitespacesAndNewlines) }
+        return URL(string: link)?.lastPathComponent ?? ""
+    }
+
+    /// The lines cookie mode joins with the signed-in account: VK's. A
+    /// WorkSpace line is not one — it is counted nowhere in that mode.
+    static func cookieModeLines(_ lines: [String]) -> [String] {
+        lines.filter { !isWorkspaceLink($0) }
     }
 
     private static func isTokenScalar(_ s: Unicode.Scalar) -> Bool {
@@ -173,18 +228,22 @@ enum CallListRules {
         var links: [String] = []
         var seen = Set<String>()
         var skipped = 0
+        var workspace = 0
         for line in lines(settings.vkLink) {
-            guard let token = callToken(line) else {
+            guard let link = callLink(line) else {
                 skipped += 1
                 continue
             }
-            if seen.insert(token).inserted {
+            // The kind is part of the name: a VK token and a WorkSpace code
+            // that happen to be spelled alike are two calls.
+            if seen.insert("\(link.kind):\(link.token)").inserted {
                 links.append(line)
+                if link.kind == .workspace { workspace += 1 }
             }
         }
         if links.isEmpty { throw LinkPayloadError.noCallLinks(skipped: skipped) }
         if links.count > maxLinks { throw LinkPayloadError.tooManyCallLinks(links.count) }
-        return CallListImport(links: links, skipped: skipped, vkAuth: settings.vkAuth)
+        return CallListImport(links: links, skipped: skipped, vkAuth: settings.vkAuth, workspace: workspace)
     }
 
     /// Decodes a payload whose envelope said "calls" and checks it.
@@ -219,7 +278,33 @@ enum CallListRules {
         if imp.vkAuth ?? currentVKAuth {
             text += " With that switch on, your signed-in VK account joins these calls — import call links only from someone you trust."
         }
+        if imp.workspace > 0 {
+            text += " " + workspaceNote(imp.workspace, of: n)
+        }
         return text
+    }
+
+    /// The caption under the call-link field when the list holds a WorkSpace
+    /// link: what happens to it in the mode the switch selects. nil when there
+    /// is nothing to say — no such line, or one that is not first with the
+    /// switch off (that mode uses the first line alone, as it always did).
+    static func fieldNote(lines: [String], cookieAuth: Bool) -> String? {
+        if cookieAuth {
+            let w = lines.count - cookieModeLines(lines).count
+            guard w > 0 else { return nil }
+            return "\(w) VK WorkSpace link\(w == 1 ? "" : "s") in the list \(w == 1 ? "is" : "are") not used in cookie mode."
+        }
+        guard let first = lines.first, isWorkspaceLink(first) else { return nil }
+        return "VK WorkSpace link: joined as a guest, with no VK account."
+    }
+
+    /// What is said of the WorkSpace links among `n`: how they are joined and
+    /// when they are used at all.
+    static func workspaceNote(_ w: Int, of n: Int) -> String {
+        let which = w == n
+            ? (n == 1 ? "It is a VK WorkSpace link" : "They are VK WorkSpace links")
+            : "\(w) of them \(w == 1 ? "is a VK WorkSpace link" : "are VK WorkSpace links")"
+        return which + ": joined as a guest, with no VK account — used when first in the list with the cookie switch OFF, and not used with it ON."
     }
 
     /// Writes the list — REPLACING the one there — and the switch if the link

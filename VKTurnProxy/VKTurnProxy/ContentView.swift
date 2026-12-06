@@ -540,7 +540,7 @@ struct SettingsView: View {
     // Cookie-mode connection cap. Shared with the value connect() actually
     // applies (TunnelConfig.effectiveNumConnections) so the label can't drift
     // from what the tunnel does — it did exactly that from build 163 to 181.
-    private var cookieConnCap: Int { TunnelConfig.cookieConnCap(callLinks: vkLinkLines.count) }
+    private var cookieConnCap: Int { TunnelConfig.cookieConnCap(callLinks: CallListRules.cookieModeLines(vkLinkLines).count) }
     var body: some View {
         Form {
             Section("VK Call Link") {
@@ -558,11 +558,14 @@ struct SettingsView: View {
                         .disableAutocorrection(true)
                 }
                 if vkAuthEnabled {
-                    let n = vkLinkLines.count
+                    let n = CallListRules.cookieModeLines(vkLinkLines).count
                     Text(n == 0
                          ? "Add at least one call link (one per line). Each adds 2 TURN relays (~20 connections); the first line is also anonymous mode."
                          : "\(n) link\(n == 1 ? "" : "s") → \(n * 2) TURN relays, up to \(cookieConnCap) connections. First line is also the anonymous-mode call.")
                         .font(.caption2).foregroundColor(.secondary)
+                }
+                if let note = CallListRules.fieldNote(lines: vkLinkLines, cookieAuth: vkAuthEnabled) {
+                    Text(note).font(.caption2).foregroundColor(.secondary)
                 }
                 hint(ConfigValidation.vkLink(vkLinkPrimary))
 

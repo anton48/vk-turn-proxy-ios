@@ -428,8 +428,10 @@ def build_link(settings):
 
 CALLS_TYPE = "calls"
 CALLS_MAX = 20
+# A VK call link, or a VK WorkSpace one (group 1 is set for that kind): the
+# app's own line rule.
 CALL_LINK = re.compile(
-    r"https://(?:www\.|m\.)?(?:vk\.(?:com|ru)/call/join/|vk\.me/join/)([A-Za-z0-9_-]{16,128})"
+    r"https://(?:(?:www\.|m\.)?(?:vk\.(?:com|ru)/call/join/|vk\.me/join/)|(calls\.myteam\.mail\.ru)/join/)([A-Za-z0-9_-]{16,128})"
 )
 
 
@@ -444,13 +446,16 @@ def build_calls_link(links, vk_auth=None):
         m = CALL_LINK.fullmatch(link)
         if m is None:
             bad.append(n)
-        elif m.group(1) not in seen:
-            seen.add(m.group(1))
+        elif (bool(m.group(1)), m.group(2)) not in seen:
+            # The kind is part of the name: a VK token and a WorkSpace code
+            # spelled alike are two calls.
+            seen.add((bool(m.group(1)), m.group(2)))
             kept.append(link)
     if bad:
         raise SystemExit(
             "ERROR: not a VK call link (https://vk.ru/call/join/<token>, "
-            "https://vk.com/call/join/<token> or https://vk.me/join/<token>): "
+            "https://vk.com/call/join/<token>, https://vk.me/join/<token> or "
+            "https://calls.myteam.mail.ru/join/<code>): "
             f"line(s) {', '.join(map(str, bad))}"
         )
     if not kept:

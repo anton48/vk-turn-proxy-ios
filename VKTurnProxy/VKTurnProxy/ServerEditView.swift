@@ -78,7 +78,7 @@ struct ServerEditView: View {
             .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty }
     }
-    private var cookieConnCap: Int { TunnelConfig.cookieConnCap(callLinks: vkLinkLines.count) }
+    private var cookieConnCap: Int { TunnelConfig.cookieConnCap(callLinks: CallListRules.cookieModeLines(vkLinkLines).count) }
     private var connectionsUpperBound: Int {
         vkAuthEnabled ? max(cookieConnCap, draft.numConnections) : max(TunnelConfig.anonConnCap, draft.numConnections)
     }

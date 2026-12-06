@@ -4877,7 +4877,7 @@ do {
     let tm = codeWithoutComments("VKTurnProxy/VKTurnProxy/TunnelManager.swift")
     check(tm.contains("static func turnOverrideHosts(_ servers: [String]) -> [String] {"),
           "TunnelConfig names the override's hostnames (not its IP literals) in one helper")
-    check(tm.contains("let overrideHosts = TunnelConfig.turnOverrideHosts(config.turnServerOverrides)") && tm.contains("self.resolveVKHosts(extra: overrideHosts)"),
+    check(tm.contains("let overrideHosts = TunnelConfig.turnOverrideHosts(config.turnServerOverrides)") && tm.contains("self.resolveVKHosts(extra: overrideHosts + workspaceHosts)"),
           "🚨 connect pre-resolves the override's hostnames beside the VK hosts — the map reaches Go as vk_host_ips")
     check(tm.contains("nonisolated private func resolveVKHosts(extra: [String]) -> [String: [String]] {"),
           "resolveVKHosts takes the extra hosts")
@@ -5191,7 +5191,7 @@ do {
     }
     let py = source("quick_link.py")
     check(py.contains("CALLS_TYPE = \"calls\"") && py.contains("\"type\": CALLS_TYPE,") && py.contains("CALLS_MAX = 20")
-          && py.contains("r\"https://(?:www\\.|m\\.)?(?:vk\\.(?:com|ru)/call/join/|vk\\.me/join/)([A-Za-z0-9_-]{16,128})\""),
+          && py.contains("r\"https://(?:(?:www\\.|m\\.)?(?:vk\\.(?:com|ru)/call/join/|vk\\.me/join/)|(calls\\.myteam\\.mail\\.ru)/join/)([A-Za-z0-9_-]{16,128})\""),
           "quick_link.py writes the app's type, the app's limit and the app's line rule")
 
     // — the wording —
@@ -5288,6 +5288,140 @@ do {
     check(prompt.contains("@State private var pending: ImportedLink?")
           && source("VKTurnProxy/VKTurnProxy/ContentView.swift").contains("@State private var pendingConnectionLink: ImportedLink? = nil"),
           "both presenters — the tapped link's and the pasted one's — hold either kind")
+}
+
+// ---------------------------------------------------------------------------
+// VK WorkSpace call links (2026-12-06).
+//
+// A second KIND of call link: `https://calls.myteam.mail.ru/join/<code>`,
+// joined as a guest with no VK account. Go mints for it by its own front
+// (pkg/proxy/creds_workspace.go) and tells the kind by the link's HOST, so
+// the app must hand Go the LINK — its code alone would be read as a VK call
+// id — and must keep such lines out of cookie mode. The rules are in
+// CallListLink.swift and are RUN here; the scans pin where they are plugged in.
+do {
+    let code = "WScode" + String(repeating: "0", count: 49) + "Z"      // 56 characters
+    let ws = "https://calls.myteam.mail.ru/join/\(code)"
+    let vk = "https://vk.ru/call/join/\(code)"
+
+    // — one line, strictly (what a calls-only link may carry) —
+    check(CallListRules.callLink(ws)?.kind == .workspace && CallListRules.callLink(ws)?.token == code
+          && CallListRules.callToken(ws) == code,
+          "a WorkSpace call link is a call link of its own kind, its code the token")
+    check(CallListRules.callLink(vk)?.kind == .vk && CallListRules.callLink("https://vk.me/join/\(code)")?.kind == .vk,
+          "a VK call link stays VK's kind")
+    check(CallListRules.callLink("HTTPS://CALLS.MyTeam.Mail.RU/join/\(code)")?.kind == .workspace,
+          "the WorkSpace host is matched without case")
+    let notWS: [(String, String)] = [
+        ("https://www.calls.myteam.mail.ru/join/\(code)", "a www. in front of the WorkSpace host"),
+        ("https://m.calls.myteam.mail.ru/join/\(code)", "an m. in front of the WorkSpace host"),
+        ("https://calls.myteam.mail.ru/call/join/\(code)", "VK's long path on the WorkSpace host"),
+        ("http://calls.myteam.mail.ru/join/\(code)", "http"),
+        ("https://calls.myteam.mail.ru:8443/join/\(code)", "a port"),
+        ("https://calls.myteam.mail.ru/join/\(code)?x=1", "a query"),
+        ("https://user@calls.myteam.mail.ru/join/\(code)", "a user"),
+        ("https://calls.myteam.mail.ru@example.org/join/\(code)", "the host as the user of another"),
+        ("https://calls.myteam.mail.ru.example.org/join/\(code)", "a host that only begins like it"),
+        ("https://xcalls.myteam.mail.ru/join/\(code)", "a host that only ends like it"),
+        ("https://myteam.mail.ru/join/\(code)", "the WorkSpace site's own host"),
+        ("https://calls.myteam.mail.ru/join/" + String(repeating: "a", count: 15), "a code of 15"),
+        ("https://calls.myteam.mail.ru/join/\(code)/more", "a longer path"),
+    ]
+    for (line, what) in notWS {
+        check(CallListRules.callLink(line) == nil, "not a WorkSpace call link: \(what)")
+    }
+
+    // — the list: the kind is part of a call's name, and WorkSpace lines are counted —
+    let both = try? CallListRules.accept(CallListSettings(vkLink: "\(vk)\n\(ws)\n\(ws)\njunk\n"))
+    check(both == CallListImport(links: [vk, ws], skipped: 1, vkAuth: nil, workspace: 1),
+          "a VK token and a WorkSpace code spelled alike are two calls; a WorkSpace link named twice is taken once and counted once")
+    check((try? CallListRules.accept(CallListSettings(vkLink: vk)))?.workspace == 0,
+          "a list of VK links counts no WorkSpace link")
+
+    // — the wording —
+    let note = ": joined as a guest, with no VK account — used when first in the list with the cookie switch OFF, and not used with it ON."
+    check(CallListRules.message(for: CallListImport(links: [ws], skipped: 0, vkAuth: nil, workspace: 1), currentList: "", currentVKAuth: false)
+          == "Replace the VK call links with the 1 from this link? This device has none now. No server is added or changed. It is a VK WorkSpace link" + note,
+          "the confirmation says what a lone WorkSpace link is")
+    check(CallListRules.workspaceNote(2, of: 2) == "They are VK WorkSpace links" + note
+          && CallListRules.workspaceNote(1, of: 3) == "1 of them is a VK WorkSpace link" + note
+          && CallListRules.workspaceNote(2, of: 3) == "2 of them are VK WorkSpace links" + note,
+          "the note counts the WorkSpace links among the rest")
+    check(!CallListRules.message(for: CallListImport(links: [vk], skipped: 0, vkAuth: nil), currentList: "", currentVKAuth: false).contains("WorkSpace")
+          && CallListRules.message(for: CallListImport(links: [vk, ws], skipped: 0, vkAuth: true, workspace: 1), currentList: "", currentVKAuth: false)
+              .hasSuffix("import call links only from someone you trust. 1 of them is a VK WorkSpace link" + note),
+          "no WorkSpace link, no note; with one, the note closes the confirmation")
+
+    // — the kind by the HOST alone, leniently: what Go's parseCallLink decides
+    //   for the same strings (pkg/proxy TestParseCallLink) —
+    let lenient: [(String, Bool)] = [
+        (ws, true), (ws + "/", true), (ws + "?utm=1#frag", true), ("  " + ws + "\n", true),
+        ("http://calls.myteam.mail.ru/join/\(code)", true), ("calls.myteam.mail.ru/join/\(code)", true),
+        ("https://CALLS.MyTeam.Mail.RU/join/\(code)", true), ("https://calls.myteam.mail.ru:443/join/\(code)", true),
+        ("https://calls.myteam.mail.ru/join/", true), ("https://calls.myteam.mail.ru/", true),
+        ("https://calls.myteam.mail.ru/call/join/\(code)", true), ("https://calls.myteam.mail.ru/join/a%2Fb", true),
+        ("https://calls.myteam.mail.ru/join/a.b", true),
+        ("https://vk.ru/call/join/hO-B7Xq?x=1", false), ("https://vk.com/call/join/abc/", false), ("https://vk.me/join/abc#f", false),
+        ("vk.com/call/join/abc", false), ("hO-B7Xq", false), ("", false),
+        ("https://example.net/join/\(code)", false), ("https://notcalls.myteam.mail.ru/join/\(code)", false),
+        ("https://calls.myteam.mail.ru.example.net/join/\(code)", false),
+        ("https://calls.myteam.mail.ru@example.net/join/\(code)", false), ("https://user@calls.myteam.mail.ru/join/\(code)", false),
+    ]
+    for (link, want) in lenient {
+        check(CallListRules.isWorkspaceLink(link) == want,
+              "the kind by the host — \(want ? "WorkSpace's" : "not WorkSpace's"): \(link.replacingOccurrences(of: code, with: "<code>").prefix(60))")
+    }
+
+    // — what the probe is handed —
+    check(CallListRules.probeLinkID(ws) == ws && CallListRules.probeLinkID("  \(ws)?x=1 \n") == "\(ws)?x=1"
+          && CallListRules.probeLinkID("calls.myteam.mail.ru/join/\(code)") == "calls.myteam.mail.ru/join/\(code)",
+          "a WorkSpace link goes to the probe WHOLE (trimmed) — its code alone would be read as a VK call id")
+    check(CallListRules.probeLinkID("https://vk.ru/call/join/abcDEF") == "abcDEF" && CallListRules.probeLinkID("https://vk.me/join/abcDEF") == "abcDEF"
+          && CallListRules.probeLinkID("") == "" && CallListRules.probeLinkID("https://user@calls.myteam.mail.ru/join/\(code)") == code,
+          "a VK link goes as its last path component, as it always did — and so does whatever is not WorkSpace's")
+
+    // — cookie mode's lines and the field's caption —
+    check(CallListRules.cookieModeLines([vk, ws, "https://vk.me/join/abc", "calls.myteam.mail.ru/join/x"]) == [vk, "https://vk.me/join/abc"]
+          && CallListRules.cookieModeLines([ws]).isEmpty,
+          "cookie mode's lines are VK's: a WorkSpace line is not one")
+    check(CallListRules.fieldNote(lines: [vk, ws], cookieAuth: true) == "1 VK WorkSpace link in the list is not used in cookie mode."
+          && CallListRules.fieldNote(lines: [ws, ws + "x", vk], cookieAuth: true) == "2 VK WorkSpace links in the list are not used in cookie mode."
+          && CallListRules.fieldNote(lines: [vk], cookieAuth: true) == nil,
+          "with the cookie switch on, the caption counts the WorkSpace lines that are not used")
+    check(CallListRules.fieldNote(lines: [ws, vk], cookieAuth: false) == "VK WorkSpace link: joined as a guest, with no VK account."
+          && CallListRules.fieldNote(lines: [vk, ws], cookieAuth: false) == nil
+          && CallListRules.fieldNote(lines: [], cookieAuth: false) == nil,
+          "with the switch off the FIRST line is the one used: the caption speaks only of a WorkSpace link there")
+
+    // — the same hosts as Go's —
+    let goWS = source("pkg/proxy/creds_workspace.go")
+    check(goWS.contains("workspaceCallsHost = \"\(CallListRules.workspaceCallsHost)\"")
+          && goWS.contains("workspaceAPIBase = \"https://\(CallListRules.workspaceAPIHost)/"),
+          "🚨 the WorkSpace calls host and API host are the ones Go's front names (creds_workspace.go)")
+
+    // — where it is plugged in —
+    let tm = source("VKTurnProxy/VKTurnProxy/TunnelManager.swift")
+    check(tm.components(separatedBy: "let linkID = CallListRules.probeLinkID(config.vkLink)").count - 1 == 2
+          && !tm.contains("URL(string: config.vkLink)?.lastPathComponent"),
+          "both probes — the connect's and the UI-less one — take the link id from the one rule, never from the last path component")
+    check(tm.contains("cookieLinks: CallListRules.cookieModeLines(lines),"),
+          "the lines handed to cookie mode, and counted for its connection cap, are VK's")
+    check(tm.contains("let workspaceHosts = !config.useCookieAuth && CallListRules.isWorkspaceLink(config.vkLink)\n                ? [CallListRules.workspaceAPIHost] : []")
+          && tm.contains("self.resolveVKHosts(extra: overrideHosts + workspaceHosts)"),
+          "the WorkSpace API host is resolved before the connect when the guest join will run — the first line WorkSpace's, the cookie switch off")
+    let settingsView = source("VKTurnProxy/VKTurnProxy/ContentView.swift")
+    let editView = source("VKTurnProxy/VKTurnProxy/ServerEditView.swift")
+    let cap = "TunnelConfig.cookieConnCap(callLinks: CallListRules.cookieModeLines(vkLinkLines).count)"
+    check(settingsView.contains(cap) && editView.contains(cap)
+          && !settingsView.contains("cookieConnCap(callLinks: vkLinkLines.count)") && !editView.contains("cookieConnCap(callLinks: vkLinkLines.count)")
+          && settingsView.contains("let n = CallListRules.cookieModeLines(vkLinkLines).count"),
+          "the cookie-mode cap and the count under the field are of VK lines on both screens")
+    check(settingsView.contains("if let note = CallListRules.fieldNote(lines: vkLinkLines, cookieAuth: vkAuthEnabled) {\n                    Text(note)"),
+          "the field shows the WorkSpace caption from the one rule")
+    let pyWS = source("quick_link.py")
+    check(pyWS.contains("(calls\\.myteam\\.mail\\.ru)/join/)([A-Za-z0-9_-]{16,128})\"")
+          && pyWS.contains("elif (bool(m.group(1)), m.group(2)) not in seen:") && pyWS.contains("seen.add((bool(m.group(1)), m.group(2)))"),
+          "quick_link.py -calls takes a WorkSpace link by the app's line rule and names a call by its kind and token")
 }
 
 print("")
