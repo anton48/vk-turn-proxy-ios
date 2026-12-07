@@ -63,6 +63,33 @@ else
     fail=1
 fi
 
+# 🚨 go.mod AND go.sum OF BOTH MODULES ARE TIDY, AND THIS IS WHERE IT IS ASKED.
+# `go mod tidy -diff` writes nothing and fails where a tidy would change a
+# line. The bridge's files had drifted for months and nobody could have known:
+# its tidy did not even run (the patched GOROOT under build/ lies inside that
+# module), and nothing asked. The bridge's Makefile builds read-only, so an
+# untidy go.mod there is also a library that will not build — said here, before
+# an archive says it.
+#
+# The bridge's check has a PRECONDITION, and names it when it fails: with
+# build/ present and no go.mod in it — a checkout whose last `make` is older
+# than the boundary file the Makefile writes — tidy fails on the Go tree's own
+# tests, which is no fault of the module's files.
+modules_tidy() {
+    local ok=0 m
+    if [ -d WireGuardBridge/build ] && [ ! -f WireGuardBridge/build/go.mod ]; then
+        echo "   WireGuardBridge/build has no go.mod — run 'make -C WireGuardBridge goroot' once: it writes the module boundary"
+        return 1
+    fi
+    for m in . WireGuardBridge; do
+        env -C "$m" go mod tidy -diff \
+            || { echo "   $m: go.mod / go.sum are not tidy — run 'go mod tidy' there"; ok=1; }
+    done
+    return $ok
+}
+run "go.mod and go.sum — tidy in the root module and in WireGuardBridge" \
+    modules_tidy
+
 run "root module — go test ${goflags[*]} ./..." \
     go test "${goflags[@]}" ./...
 

@@ -11,9 +11,10 @@ export CGO_ENABLED := 1
 export GOARCH := arm64
 
 GO_BUILD_FLAGS := -buildmode=c-archive -trimpath -tags ios
-export GONOSUMCHECK := *
-export GONOSUMDB := *
-export GOFLAGS := -mod=mod
+# No -mod=mod and no GONOSUMDB here, on purpose. The build reads go.mod and
+# go.sum and never writes them: where they need an update it stops and says so
+# (`go mod tidy` is the answer), and a module that is new to go.sum is checked
+# against the checksum database like anywhere else.
 GO_LDFLAGS := -s -w
 
 # Patched GOROOT: replaces mach_absolute_time with mach_continuous_time
@@ -28,8 +29,22 @@ all: xcframework
 $(BUILDDIR):
 	mkdir -p $(BUILDDIR)
 
+# build/ lies INSIDE this Go module, and the patched GOROOT in it is a tree of
+# Go packages. With no go.mod of its own it is part of the module: `go mod
+# tidy`, `go list ./...` and `go vet ./...` walk into it and fail on the Go
+# tests' relative imports — so this module's go.mod and go.sum went untidied.
+# A go.mod is a module boundary: the go command leaves what lies under it
+# alone. Nothing is built with it — the toolchain is found by GOROOT, not by
+# this file.
+BUILD_BOUNDARY := $(BUILDDIR)/go.mod
+
+$(BUILD_BOUNDARY): | $(BUILDDIR)
+	@printf '%s\n' \
+		'// Written by the Makefile: keeps build/ out of the WireGuardBridge module.' \
+		'module github.com/cacggghp/vk-turn-proxy/ios/WireGuardBridge/build' > $@
+
 # Create a patched copy of GOROOT with boottime monotonic clock
-goroot: $(BUILDDIR)
+goroot: $(BUILDDIR) $(BUILD_BOUNDARY)
 	@if [ ! -f "$(PATCHED_GOROOT)/.patched" ]; then \
 		echo "==> Creating patched GOROOT (boottime monotonic clock)..."; \
 		rm -rf "$(PATCHED_GOROOT)"; \
