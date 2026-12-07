@@ -10,11 +10,15 @@ IOS_MIN_VERSION := 15.0
 export CGO_ENABLED := 1
 export GOARCH := arm64
 
-GO_BUILD_FLAGS := -buildmode=c-archive -trimpath -tags ios
-# No -mod=mod and no GONOSUMDB here, on purpose. The build reads go.mod and
-# go.sum and never writes them: where they need an update it stops and says so
-# (`go mod tidy` is the answer), and a module that is new to go.sum is checked
-# against the checksum database like anywhere else.
+# The build reads go.mod and go.sum and NEVER writes them: where they need an
+# update it stops and says so (`go mod tidy` is the answer), and a module whose
+# sum is not in go.sum is refused, not fetched.
+#
+# -mod=readonly is spelled out ON THE COMMAND LINE, not left to the go
+# command's default: a GOFLAGS=-mod=mod in the caller's environment is a
+# default too, and it wins over the built-in one — the same build then updates
+# both files by itself and reports success. A flag given here wins over GOFLAGS.
+GO_BUILD_FLAGS := -buildmode=c-archive -trimpath -tags ios -mod=readonly
 GO_LDFLAGS := -s -w
 
 # Patched GOROOT: replaces mach_absolute_time with mach_continuous_time

@@ -32,7 +32,15 @@ run() {
     fi
 }
 
-goflags=(-count=1)
+# 🚨 THE GATE JUDGES go.mod AND go.sum, IT DOES NOT WRITE THEM. Every go command
+# below that loads a module graph carries -mod=readonly ON ITS COMMAND LINE. It
+# is the go command's default — and so is a GOFLAGS=-mod=mod in the caller's
+# environment, which wins over the built-in one: a `go test` then updates the
+# files it was asked to test against and passes. A flag given here wins over
+# GOFLAGS. (`go mod tidy -diff` writes nothing by itself.)
+readonly_mod=-mod=readonly
+
+goflags=(-count=1 "$readonly_mod")
 [ "$RACE" = "1" ] && goflags+=(-race)
 
 # 🚨 THE GATE RUNS THE SLOW TESTS TOO. A test that waits for a library's own
@@ -71,14 +79,19 @@ fi
 # untidy go.mod there is also a library that will not build — said here, before
 # an archive says it.
 #
-# The bridge's check has a PRECONDITION, and names it when it fails: with
-# build/ present and no go.mod in it — a checkout whose last `make` is older
-# than the boundary file the Makefile writes — tidy fails on the Go tree's own
-# tests, which is no fault of the module's files.
+# The bridge's check has a PRECONDITION, and names it when it fails: with a
+# patched GOROOT under build/ and no go.mod beside it — a checkout whose last
+# `make` is older than the boundary file the Makefile writes — tidy fails on
+# the Go tree's own tests, which is no fault of the module's files.
+#
+# The precondition is the Go TREE, not the directory: an empty build/, or one
+# that holds only a finished XCFramework, has nothing tidy can trip over and
+# goes through the ordinary check — to refuse it here would send its owner to
+# build a whole GOROOT for a check that already passes.
 modules_tidy() {
     local ok=0 m
-    if [ -d WireGuardBridge/build ] && [ ! -f WireGuardBridge/build/go.mod ]; then
-        echo "   WireGuardBridge/build has no go.mod — run 'make -C WireGuardBridge goroot' once: it writes the module boundary"
+    if [ -d WireGuardBridge/build/goroot/src ] && [ ! -f WireGuardBridge/build/go.mod ]; then
+        echo "   WireGuardBridge/build holds a patched GOROOT and no go.mod — run 'make -C WireGuardBridge goroot' once: it writes the module boundary"
         return 1
     fi
     for m in . WireGuardBridge; do
@@ -125,9 +138,9 @@ run "WireGuardBridge — separate module, the csqtt bridge lifecycle" \
 console_targets() {
     local ok=0 t
     for t in darwin/amd64 darwin/arm64 freebsd/amd64 linux/amd64 linux/arm64; do
-        CGO_ENABLED=0 GOOS=${t%/*} GOARCH=${t#*/} go build -trimpath -o /dev/null ./tools/vk-turn-proxy-console \
+        CGO_ENABLED=0 GOOS=${t%/*} GOARCH=${t#*/} go build "$readonly_mod" -trimpath -o /dev/null ./tools/vk-turn-proxy-console \
             || { echo "   build $t failed"; ok=1; }
-        CGO_ENABLED=0 GOOS=${t%/*} GOARCH=${t#*/} go vet ./tools/vk-turn-proxy-console \
+        CGO_ENABLED=0 GOOS=${t%/*} GOARCH=${t#*/} go vet "$readonly_mod" ./tools/vk-turn-proxy-console \
             || { echo "   vet $t failed"; ok=1; }
     done
     return $ok
