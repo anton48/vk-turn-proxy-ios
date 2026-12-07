@@ -9,7 +9,7 @@ require (
 	github.com/bogdanfinn/utls v1.7.7-barnius
 	github.com/cbeuw/connutil v1.0.1
 	github.com/google/uuid v1.6.0
-	github.com/klauspost/compress v1.18.2
+	github.com/klauspost/compress v1.20.5
 	github.com/pion/dtls/v3 v3.0.10
 	github.com/pion/logging v0.2.4
 	github.com/pion/rtp v1.10.1
