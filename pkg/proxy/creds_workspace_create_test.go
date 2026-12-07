@@ -315,8 +315,8 @@ func TestWorkspaceCreateHangsUpWhenTheAnswerIsLost(t *testing.T) {
 			hungUp = append(hungUp, r.form.Get("conversationId"))
 		}
 	}
-	if len(sent) == 0 || sent[0] == "" {
-		t.Fatalf("no creation was sent (requests %v)", f.keys())
+	if len(sent) != 2 || sent[0] == "" {
+		t.Fatalf("the creation was not sent twice — its first sending and the repeat (%d sendings; requests %v)", len(sent), f.keys())
 	}
 	for _, id := range sent {
 		if id != sent[0] {
