@@ -63,29 +63,30 @@ export VKTP_SLOW=${VKTP_SLOW-1}
 # public sumdb (this repo's go.sum has no showwin entry, again because of the
 # replace).
 #
-# 🚨 FETCHED FROM OUTSIDE THE MODULE, AND THAT IS CHECKED. Run in the repository
-# root, `go mod download` loads the root go.mod first and writes it back
-# cleaned up — a requirement listed twice loses its second line — BEFORE the
-# tidy step below reads the file: the gate then repairs what it is about to
-# judge, and passes. From a directory that lies in no module, with GOWORK=off,
-# the command has no go.mod to load or to write, and the module lands in the
-# same cache. «In no module» is asked of the go command itself (GOMOD), not
-# assumed of the temporary directory: that one is wherever the system puts it,
-# and inside a checkout (a TMPDIR there, where mktemp follows it) it would put
-# the download back under a go.mod.
+# 🚨 FETCHED FROM A MODULE OF ITS OWN. Run in the repository root, `go mod
+# download` loads the root go.mod first and writes it back cleaned up — a
+# requirement listed twice loses its second line — BEFORE the tidy step below
+# reads the file: the gate then repairs what it is about to judge, and passes.
+#
+# So the download runs in a temporary directory that holds a go.mod of its own
+# (GOWORK=off): the nearest go.mod above a go command is the module it works
+# in, and here that is the two-line file written a moment ago — whatever the
+# command loads or rewrites is that file. WHERE the directory lies does not
+# matter, and nothing is asked of it: with TMPDIR inside the checkout it is
+# still a module of its own (to refuse it there would fail a check that can
+# run). The fetched module lands in the one module cache.
 UPSTREAM=github.com/showwin/speedtest-go@v1.7.11
 fetch_upstream() {
-    local d gomod rc
+    local d rc
     d=$(mktemp -d) || { echo "   no temporary directory" >&2; return 1; }
+    # (an empty answer would make the `cd` below stay in the repository)
     [ -n "$d" ] && [ -d "$d" ] || { echo "   no temporary directory" >&2; return 1; }
-    gomod=$(cd "$d" && GOWORK=off go env GOMOD)
-    case "$gomod" in
-        /dev/null|NUL)
-            (cd "$d" && GOWORK=off go mod download "$UPSTREAM"); rc=$? ;;
-        *)
-            echo "   the temporary directory $d lies inside a Go module ($gomod) — a download from it could rewrite that go.mod; not run" >&2
-            rc=1 ;;
-    esac
+    if printf 'module gate.invalid/fetch\n' > "$d/go.mod"; then
+        (cd "$d" && GOWORK=off go mod download "$UPSTREAM"); rc=$?
+    else
+        echo "   could not write $d/go.mod" >&2; rc=1
+    fi
+    rm -f "$d/go.mod" "$d/go.sum"
     rmdir "$d" 2>/dev/null
     return $rc
 }
