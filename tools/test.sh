@@ -62,9 +62,35 @@ export VKTP_SLOW=${VKTP_SLOW-1}
 # the guard needs the original to compare against. Checksum-verified against the
 # public sumdb (this repo's go.sum has no showwin entry, again because of the
 # replace).
+#
+# 🚨 FETCHED FROM OUTSIDE THE MODULE, AND THAT IS CHECKED. Run in the repository
+# root, `go mod download` loads the root go.mod first and writes it back
+# cleaned up — a requirement listed twice loses its second line — BEFORE the
+# tidy step below reads the file: the gate then repairs what it is about to
+# judge, and passes. From a directory that lies in no module, with GOWORK=off,
+# the command has no go.mod to load or to write, and the module lands in the
+# same cache. «In no module» is asked of the go command itself (GOMOD), not
+# assumed of the temporary directory: that one is wherever the system puts it,
+# and inside a checkout (a TMPDIR there, where mktemp follows it) it would put
+# the download back under a go.mod.
 UPSTREAM=github.com/showwin/speedtest-go@v1.7.11
+fetch_upstream() {
+    local d gomod rc
+    d=$(mktemp -d) || { echo "   no temporary directory" >&2; return 1; }
+    [ -n "$d" ] && [ -d "$d" ] || { echo "   no temporary directory" >&2; return 1; }
+    gomod=$(cd "$d" && GOWORK=off go env GOMOD)
+    case "$gomod" in
+        /dev/null|NUL)
+            (cd "$d" && GOWORK=off go mod download "$UPSTREAM"); rc=$? ;;
+        *)
+            echo "   the temporary directory $d lies inside a Go module ($gomod) — a download from it could rewrite that go.mod; not run" >&2
+            rc=1 ;;
+    esac
+    rmdir "$d" 2>/dev/null
+    return $rc
+}
 echo "== fetching pristine $UPSTREAM for the fork's upstream-diff guard"
-if go mod download "$UPSTREAM"; then
+if fetch_upstream; then
     echo "   ready"
 else
     echo "   FAIL: could not fetch $UPSTREAM -- the fork's divergence guard cannot run" >&2

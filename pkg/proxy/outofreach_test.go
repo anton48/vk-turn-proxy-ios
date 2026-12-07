@@ -321,7 +321,11 @@ func joinLife(t *testing.T, l *allocLife) {
 // The three strings this build hears are pion's OWN — and an upgrade that rewords
 // them would silence it without a sound. Read in the module's source.
 func TestPionStillSaysWhatThisBuildListensFor(t *testing.T) {
-	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}}", "github.com/pion/turn/v5").Output()
+	// -mod=readonly ON THE COMMAND: this go command is started by a test, so it
+	// takes the caller's environment and not the flags the test itself was run
+	// with. Under a GOFLAGS=-mod=mod there, a bare `go list -m` writes go.mod
+	// back cleaned up — the gate would mend the file it is judging.
+	out, err := exec.Command("go", "list", "-mod=readonly", "-m", "-f", "{{.Dir}}", "github.com/pion/turn/v5").Output()
 	if err != nil {
 		t.Fatalf("go list: %v — the pin on pion's wording cannot be checked", err)
 	}
