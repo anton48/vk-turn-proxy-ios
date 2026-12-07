@@ -5568,6 +5568,28 @@ do {
                            "return WorkspaceCallCreation.outcome(bridgeAnswer: text)"])
           && api.contains("await Task.detached(priority: .userInitiated) {"),
           "the bridge call runs off the main thread, its C string is copied and freed, and the one rule reads it")
+    // — Go's log is set up before the creation, by the one rule a connect uses —
+    let goLog = source("VKTurnProxy/VKTurnProxy/GoRuntimeLog.swift")
+    let tmLog = source("VKTurnProxy/VKTurnProxy/TunnelManager.swift")
+    check(inOrder(goLog, ["static func prepare() {",
+                          "wgSetTimezoneOffset(Int32(TimeZone.current.secondsFromGMT()))",
+                          "if let path = SharedLogger.shared.logFilePath {",
+                          "wgSetLogFilePath(UnsafeMutablePointer(mutating: ptr))"])
+          && goLog.components(separatedBy: "wgSetTimezoneOffset(").count - 1 == 1
+          && goLog.components(separatedBy: "wgSetLogFilePath(").count - 1 == 1,
+          "the app's Go log setup sets the time zone, then the log file — once each, in one rule")
+    check(inOrder(api, ["await Task.detached(priority: .userInitiated) {",
+                        "GoRuntimeLog.prepare()",
+                        "guard let answer = wgCreateWorkspaceCall() else {"])
+          && api.components(separatedBy: "GoRuntimeLog.prepare()").count - 1 == 1,
+          "🚨 a creation sets Go's time zone and log file BEFORE it asks Go for anything — no connect may have run in this launch")
+    check(inOrder(tmLog, ["private func runConnectAttempt(config: TunnelConfig) async {",
+                          "GoRuntimeLog.prepare()",
+                          "let manager = try await getOrCreateManager()"])
+          && !tmLog.contains("wgSetTimezoneOffset(") && !tmLog.contains("wgSetLogFilePath(")
+          && !api.contains("wgSetTimezoneOffset(") && !api.contains("wgSetLogFilePath("),
+          "a connect goes through the same rule first, and neither caller keeps a copy of its two calls")
+
     let header = source("WireGuardBridge/include/wireguard_turn.h")
     let bridge = source("WireGuardBridge/bridge.go")
     check(header.contains("const char *wgCreateWorkspaceCall(void);")

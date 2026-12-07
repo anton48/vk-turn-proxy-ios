@@ -12,6 +12,10 @@ enum WorkspaceCallsAPI {
     /// answer is read by the one rule, `WorkspaceCallCreation.outcome`.
     static func createCall() async -> WorkspaceCallCreation.Outcome {
         await Task.detached(priority: .userInitiated) {
+            // No connect may have run in this launch yet: without this the
+            // creation's lines are stamped in UTC and stay out of the log
+            // file until one does.
+            GoRuntimeLog.prepare()
             guard let answer = wgCreateWorkspaceCall() else {
                 return WorkspaceCallCreation.outcome(bridgeAnswer: nil)
             }

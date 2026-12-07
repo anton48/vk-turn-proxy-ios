@@ -23,6 +23,7 @@
 		345D04790140FC9B1A31AC79 /* SpeedTestView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45D5497E7CB6997DF2AEBA06 /* SpeedTestView.swift */; };
 		34A869BAE79B9DB63568AC30 /* ServerEditView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 16894D17BB018EECDC8F01FF /* ServerEditView.swift */; };
 		3A39EA7CCA17B5386327D0EA /* VKTurnProxyWidgetBundle.swift in Sources */ = {isa = PBXBuildFile; fileRef = B9126F72D30AE6D3503CC167 /* VKTurnProxyWidgetBundle.swift */; };
+		3A3DE24CA5D091397EE831CF /* GoRuntimeLog.swift in Sources */ = {isa = PBXBuildFile; fileRef = 02A85CC0691F0EC353BAD59D /* GoRuntimeLog.swift */; };
 		3A638CAC10B3F4B84965F83F /* LiveActivityIntents.swift in Sources */ = {isa = PBXBuildFile; fileRef = CFF216A96C8B2716DA861C50 /* LiveActivityIntents.swift */; };
 		3D58582FE4875B99820DE058 /* SpeedTestPath.swift in Sources */ = {isa = PBXBuildFile; fileRef = 642EE859E329B8CA42D7FEB6 /* SpeedTestPath.swift */; };
 		3F33AE79B74735B536FE1D31 /* SharedLogger.swift in Sources */ = {isa = PBXBuildFile; fileRef = A648919F90B0D8CBE826BC6E /* SharedLogger.swift */; };
@@ -127,6 +128,7 @@
 
 /* Begin PBXFileReference section */
 		00AF3235469FAE0005F97B29 /* BridgeHeader.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = BridgeHeader.h; sourceTree = "<group>"; };
+		02A85CC0691F0EC353BAD59D /* GoRuntimeLog.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GoRuntimeLog.swift; sourceTree = "<group>"; };
 		0637E9F13ED224A520932604 /* TunnelBackend.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TunnelBackend.swift; sourceTree = "<group>"; };
 		0725E9EC1D6D9B4E406EB36B /* AppEntitlements.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppEntitlements.swift; sourceTree = "<group>"; };
 		0A5D9D1DEEA757D3BF48825B /* InternetRTTReading.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InternetRTTReading.swift; sourceTree = "<group>"; };
@@ -298,6 +300,7 @@
 				0E39A2C99999A2CD35D462DF /* DirectOutcome.swift */,
 				1282B32632D21838CCD72924 /* DirectRouteSync.swift */,
 				146B18C17C1A93DCF5F73315 /* DisconnectReason.swift */,
+				02A85CC0691F0EC353BAD59D /* GoRuntimeLog.swift */,
 				3979E0E80EBC90588B51D4A5 /* Info.plist */,
 				0A5D9D1DEEA757D3BF48825B /* InternetRTTReading.swift */,
 				6D9ADA67065E63261009BBE2 /* KeyboardDismisser.swift */,
@@ -534,6 +537,7 @@
 				EB460C0EF55043B900C0A58A /* DirectOutcome.swift in Sources */,
 				50AF389CBE3BAA5A56C452A6 /* DirectRouteSync.swift in Sources */,
 				5A51F39BC5B490E741582E37 /* DisconnectReason.swift in Sources */,
+				3A3DE24CA5D091397EE831CF /* GoRuntimeLog.swift in Sources */,
 				26B8F561161C551CA5FB8A9B /* InternetRTTReading.swift in Sources */,
 				E0F6CA7385F3718A0A9CD3FC /* KeyboardDismisser.swift in Sources */,
 				C272EDFB69425D4F95736DE9 /* LiveActivityController.swift in Sources */,

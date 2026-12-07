@@ -472,25 +472,10 @@ class TunnelManager: ObservableObject {
     /// startVPNTunnel(); the settle sleep there throws on it.
     private func runConnectAttempt(config: TunnelConfig) async {
 
-        // Set Go timezone BEFORE wgSetLogFilePath so the logger's first
-        // line ("wgSetLogFilePath: ...") gets a local-time timestamp.
-        // Without this, the first ~17 seconds of a session's logs are in
-        // UTC because wgSetLogFilePath logs immediately and timezone gets
-        // set later by the extension's startTunnel callback.
-        wgSetTimezoneOffset(Int32(TimeZone.current.secondsFromGMT()))
-
-        // Redirect Go log output (from wgProbeVKCreds and downstream) to the
-        // shared SharedLogger file. The Go runtime in the main-app process is
-        // SEPARATE from the one in the Network Extension, and the extension's
-        // wgSetLogFilePath call only configures its own runtime. Without this,
-        // pre-bootstrap Go logs (vk:, pow:, slider: etc.) go to stderr and
-        // disappear. Both processes append to the same file via the AppGroup
-        // path — fine for diagnostic logs.
-        if let path = SharedLogger.shared.logFilePath {
-            path.withCString { ptr in
-                wgSetLogFilePath(UnsafeMutablePointer(mutating: ptr))
-            }
-        }
+        // Go's time zone and log file for this process, before anything of
+        // the attempt lets Go log (the probe first). One rule, shared with
+        // the other caller of the library outside a tunnel: GoRuntimeLog.
+        GoRuntimeLog.prepare()
 
         do {
             let manager = try await getOrCreateManager()
