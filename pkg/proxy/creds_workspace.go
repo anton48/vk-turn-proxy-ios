@@ -452,8 +452,9 @@ func (e *workspaceShort) serviceWords() string { return e.theirs }
 // nothing that is kept or sent.
 //
 // 🚨 The split is the front's guarantee: the TEXT of its errors (Error, %v) is
-// made of our words and the transport's — a step, a service's numeric code,
-// what an answer lacked, a dial's failure — and NEVER of what a service said:
+// made of OUR words — a step, a service's numeric code, what an answer lacked,
+// the kind of a network failure — and NEVER of what a service said or of the
+// HTTP client's own sentence (which can name a URL the service redirected to):
 // a refusal's message has quoted the session key back, and an error's text is
 // written to the log by every caller that meets one (the pool, the grower, the
 // app's probe), most of which this file has never heard of. A writer need not
@@ -469,19 +470,106 @@ func WorkspaceFailureDetail(err error) string {
 	return err.Error()
 }
 
-// workspaceUndecodable is an answer that ARRIVED and whose body is not what
-// its Content-Encoding says — a decoder's refusal of its format or checksum.
-// The service's (or a gateway's), not the network's: there is nothing in the
-// connection to check. err is the decoder library's own word.
+// workspaceTransportFailure is a transportError of this front with its TEXT
+// kept apart, as a service's words are. The HTTP client's text is not ours
+// either: behind a redirect its url.Error names the URL the SERVICE sent the
+// request on to, query and all — and an error's text is what the pool and the
+// app's probe write to the log. So Error is the kind in our words ("network
+// error (no such host)"), and the client's whole sentence follows it only in
+// WorkspaceFailureDetail.
+//
+// The mark itself is inside, unchanged: errors.As still finds the
+// transportError, and the rule that decides a second sending reads ITS text.
+type workspaceTransportFailure struct{ te *transportError }
+
+func workspaceTransport(err error) error {
+	return &workspaceTransportFailure{te: &transportError{err}}
+}
+
+func (e *workspaceTransportFailure) Error() string {
+	if kind := workspaceNetworkKind(e.te); kind != "" {
+		return "network error (" + kind + ")"
+	}
+	return "network error"
+}
+func (e *workspaceTransportFailure) Unwrap() error        { return e.te }
+func (e *workspaceTransportFailure) serviceWords() string { return ": " + e.te.Error() }
+
+// workspaceUndecodable is an answer whose body could not be decoded: a
+// decoder's refusal of its format or checksum — of bytes that ARRIVED, the
+// service's (or a gateway's) doing, nothing in the connection to check — or,
+// with short set, a body that ended too soon where a decoder stands or may
+// stand over it, of which no more is known (workspaceBody). err is the decoder
+// library's own word.
 type workspaceUndecodable struct {
 	status int
 	err    error
+	short  bool // the body ended too soon under a decoder (or what may be one) — by the service's doing or the connection's, which is not known
 }
 
 func (e *workspaceUndecodable) Error() string {
+	if e.short {
+		return fmt.Sprintf("the answer's body ended too soon (HTTP %d): %v", e.status, e.err)
+	}
 	return fmt.Sprintf("the answer could not be decoded (HTTP %d): %v", e.status, e.err)
 }
 func (e *workspaceUndecodable) Unwrap() error { return e.err }
+
+// workspaceBody reads an answer's body and tells a failure of the TRANSPORT —
+// the answer died on its way — from a body that cannot be decoded.
+//
+// 🚨 One failure cannot be told, and is NOT taken for the network's. Under a
+// decoder, "unexpected EOF" is what a packed stream that ends short gives —
+// whether the CONNECTION ended it, or the service sent every byte it declared
+// of a stream that was short to begin with. It is one value, and where it
+// arose is not to be had: the client library puts its decoder over the body
+// and offers no way under it. Taken for a cut connection, the second case sent
+// a creation twice under one id and told the user to check the network. So it
+// is said as what was SEEN — the body ended too soon — and is no reason for a
+// second sending. The price is known: a connection really cut in the middle of
+// such a body is not sent again either; the caller's next attempt, or the
+// user's next press, is.
+//
+// Every other failure of the read under a decoder is told as before: a
+// decoder's refusal by its own values (isBodyDecodeError), the rest — a reset,
+// a timeout — the transport's. A body KNOWN to have no decoder over it fails
+// as the transport's whatever the failure, an early end too.
+func workspaceBody(resp *fhttp.Response) ([]byte, error) {
+	raw, err := io.ReadAll(resp.Body)
+	packed := workspaceBodyIsPacked(resp)
+	switch {
+	case err == nil:
+		return raw, nil
+	case packed && errors.Is(err, io.ErrUnexpectedEOF):
+		return nil, &workspaceUndecodable{status: resp.StatusCode, err: err, short: true}
+	case packed && isBodyDecodeError(err):
+		return nil, &workspaceUndecodable{status: resp.StatusCode, err: err}
+	}
+	return nil, workspaceTransport(err)
+}
+
+// workspaceBodyIsPacked reports whether a decoder of the client library's
+// stands over the answer's body — or MAY, where that cannot be known.
+//
+// Over HTTP/2 (the WorkSpace API) it is known: the library decides by the
+// answer's Content-Encoding and leaves the header in place — the four codings
+// DecompressBodyByType knows, spelled as it spells them. 🚫 NOT by
+// Response.Uncompressed there: the library sets it on EVERY HTTP/2 answer,
+// packed or not.
+//
+// Over HTTP/1 (the call API, as it answers this client — seen live) it is NOT:
+// the library hands every answer of a request that offered gzip to its
+// decoding, DELETES the Content-Encoding header and sets the flag, packed or
+// not. So the flag there says only that a decoder may stand over the body, and
+// "may" is taken as it stands: an early end of such a body is not known to be
+// the connection's.
+func workspaceBodyIsPacked(resp *fhttp.Response) bool {
+	switch resp.Header.Get("Content-Encoding") {
+	case "gzip", "br", "deflate", "zstd":
+		return true
+	}
+	return resp.ProtoMajor == 1 && resp.Uncompressed
+}
 
 // isBodyDecodeError tells a decoder's refusal of a body from a failure to READ
 // it. The five decoders the client library puts over a body: gzip, zlib and
@@ -554,6 +642,8 @@ func workspaceFailureForLog(err error) string {
 		return fmt.Sprintf("%s: %s %d", refusal.step, refusal.service, refusal.code)
 	case errors.As(err, &notJSON):
 		return fmt.Sprintf("%s: an answer that is not JSON (HTTP %d)", step, notJSON.status)
+	case errors.As(err, &garbled) && garbled.short:
+		return fmt.Sprintf("%s: an answer whose body ended too soon (HTTP %d)", step, garbled.status)
 	case errors.As(err, &garbled):
 		return fmt.Sprintf("%s: an answer that could not be decoded (HTTP %d)", step, garbled.status)
 	case errors.As(err, &short):
@@ -671,6 +761,17 @@ func workspacePostStatus(url, contentType string, body []byte, ua string) (map[s
 	return resp, status, err
 }
 
+// workspaceAcceptEncoding is what this front's requests offer to be answered
+// in. 🚫 NOT "deflate", which the web client offers too: the client library
+// cannot read a deflate answer over HTTP/2 at all. Its transport looks at the
+// first two bytes of such a body to tell zlib from raw deflate — inside the
+// connection's read loop, the one goroutine that would deliver those bytes —
+// and the request hangs until the client's timeout, on a correct body as on
+// any other (fhttp v0.6.8, http2 handleResponse → DecompressBody →
+// identifyDeflate; measured). The other codings are wrapped lazily and read.
+// TestTheLibraryStillCannotReadDeflateOverHTTP2 says when that is mended.
+const workspaceAcceptEncoding = "gzip, br, zstd"
+
 // workspaceAttempt is one request on one client, with the web client's
 // Origin and Referer.
 func workspaceAttempt(client tls_client.HttpClient, url, contentType string, body []byte, ua string) (map[string]interface{}, error) {
@@ -687,7 +788,7 @@ func workspaceAttemptStatus(client tls_client.HttpClient, url, contentType strin
 	}
 	req.Header.Set("User-Agent", ua)
 	req.Header.Set("Accept", "*/*")
-	req.Header.Set("Accept-Encoding", "gzip, deflate, br, zstd")
+	req.Header.Set("Accept-Encoding", workspaceAcceptEncoding)
 	req.Header.Set("Accept-Language", "en-GB,en;q=0.9")
 	req.Header.Set("Content-Type", contentType)
 	req.Header.Set("Origin", workspaceOrigin)
@@ -695,17 +796,17 @@ func workspaceAttemptStatus(client tls_client.HttpClient, url, contentType strin
 
 	httpResp, err := client.Do(req)
 	if err != nil {
-		return nil, 0, &transportError{err} // the transport's own word, marked as such
+		return nil, 0, workspaceTransport(err) // the transport's own word, marked as such
 	}
 	defer func() { _ = httpResp.Body.Close() }()
 
-	raw, err := io.ReadAll(httpResp.Body)
+	raw, err := workspaceBody(httpResp)
 	if err != nil {
-		if isBodyDecodeError(err) {
-			// The answer arrived; its body is not what its header says.
-			return nil, httpResp.StatusCode, &workspaceUndecodable{status: httpResp.StatusCode, err: err}
+		var garbled *workspaceUndecodable
+		if errors.As(err, &garbled) {
+			return nil, httpResp.StatusCode, err // the answer arrived; its body is not what its header says
 		}
-		return nil, 0, &transportError{err} // the answer died on its way: the transport's too
+		return nil, 0, err // the answer died on its way: the transport's too
 	}
 	var resp map[string]interface{}
 	if err := json.Unmarshal(raw, &resp); err != nil {

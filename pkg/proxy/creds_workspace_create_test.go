@@ -436,8 +436,12 @@ func TestWorkspaceCreateWithNoNetworkIsToldAsTheNetworksAndSaid(t *testing.T) {
 	if !errors.As(err, &network) {
 		t.Fatalf("the failure is not told as the network's own: %T %v", err, err)
 	}
-	if network.Kind == "" || network.Kind != workspaceNetworkKind(network.Err) {
-		t.Errorf("the kind is %q, the failure's own kind is %q", network.Kind, workspaceNetworkKind(network.Err))
+	var te *transportError
+	if !errors.As(err, &te) {
+		t.Fatalf("the transport's own error is not inside the failure: %v", err)
+	}
+	if network.Kind == "" || network.Kind != workspaceNetworkKind(te) {
+		t.Errorf("the kind is %q, the kind of the transport's own error is %q", network.Kind, workspaceNetworkKind(te))
 	}
 	if !strings.Contains(err.Error(), "workspace step1 (auth/guest)") || err.Error() != network.Err.Error() {
 		t.Errorf("the failure's own text was changed: %q, inside %q", err.Error(), network.Err.Error())

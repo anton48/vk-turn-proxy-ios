@@ -1,6 +1,9 @@
 package proxy
 
 import (
+	"bytes"
+	"compress/gzip"
+	"compress/zlib"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,10 +12,14 @@ import (
 	neturl "net/url"
 	"os"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/andybalholm/brotli"
+	"github.com/klauspost/compress/zstd"
 )
 
 // The fixture's values: every secret of the chain carries the word FIXTURE,
@@ -43,6 +50,7 @@ type wsRequest struct {
 	ctype, origin, referer, ua string
 	form                       neturl.Values
 	json                       map[string]interface{}
+	accept                     string // Accept-Encoding
 }
 
 // fakeWorkspace stands in for BOTH hosts of the chain — the WorkSpace API and
@@ -57,11 +65,14 @@ type fakeWorkspace struct {
 	status  map[string]int           // a request of this key is answered with this HTTP status (200 when unset)
 	cut     map[string]int           // the next N requests of this key are RECEIVED and their answers die on the way
 	coding  map[string]string        // a request of this key is answered with this Content-Encoding over the body AS IT IS — a body that is not what its header says
+	onward  map[string]string        // a request of this key is answered 307 with this Location: the service sends the request on
+	packed  map[string]string        // a request of this key is answered with its body REALLY packed in this coding (gzip, deflate, br, zstd), the header set
+	trim    map[string]int           // … and with this many of the packed body's LAST bytes left out — the declared length is that of what is sent: every byte arrives, the stream inside is short
 }
 
 func newFakeWorkspace(t *testing.T) *fakeWorkspace {
 	t.Helper()
-	f := &fakeWorkspace{status: map[string]int{}, cut: map[string]int{}, coding: map[string]string{}, answers: map[string]string{
+	f := &fakeWorkspace{status: map[string]int{}, cut: map[string]int{}, coding: map[string]string{}, onward: map[string]string{}, packed: map[string]string{}, trim: map[string]int{}, answers: map[string]string{
 		wsKeyGuest:   `{"status":{"code":20000},"results":{"token":"` + wsGuestToken + `","sn":"` + wsSN + `","ts":1700000123}}`,
 		wsKeySession: `{"response":{"statusCode":200,"data":{"aimsid":"` + wsAimsid + `"}}}`,
 		wsKeyToken:   `{"status":{"code":20000},"results":{"token":"` + wsCallToken + `","apiServer":"https://calls.okcdn.ru"}}`,
@@ -78,6 +89,7 @@ func newFakeWorkspace(t *testing.T) *fakeWorkspace {
 			origin:  r.Header.Get("Origin"),
 			referer: r.Header.Get("Referer"),
 			ua:      r.Header.Get("User-Agent"),
+			accept:  r.Header.Get("Accept-Encoding"),
 		}
 		if strings.HasPrefix(req.ctype, "application/json") {
 			_ = json.Unmarshal(raw, &req.json)
@@ -91,7 +103,8 @@ func newFakeWorkspace(t *testing.T) *fakeWorkspace {
 		f.reqs = append(f.reqs, req)
 		answer, ok := f.answers[req.key]
 		held := f.hold[req.key]
-		status, cut, coding := f.status[req.key], f.cut[req.key] > 0, f.coding[req.key]
+		status, cut, coding, onward := f.status[req.key], f.cut[req.key] > 0, f.coding[req.key], f.onward[req.key]
+		packed, trim := f.packed[req.key], f.trim[req.key]
 		if cut {
 			f.cut[req.key]--
 		}
@@ -99,9 +112,27 @@ func newFakeWorkspace(t *testing.T) *fakeWorkspace {
 		if held != nil {
 			<-held
 		}
+		if onward != "" {
+			w.Header().Set("Location", onward)
+			w.WriteHeader(http.StatusTemporaryRedirect)
+			return
+		}
+		if cut && packed != "" {
+			// A really packed answer that dies half-way: the declared length
+			// is the whole body's.
+			body := packBody(packed, []byte(answer))
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", packed)
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			_, _ = w.Write(body[:len(body)/2])
+			return
+		}
 		if cut {
 			// The request was taken; the answer promises more than is sent.
 			w.Header().Set("Content-Type", "application/json")
+			if coding != "" {
+				w.Header().Set("Content-Encoding", coding)
+			}
 			w.Header().Set("Content-Length", "4096")
 			_, _ = w.Write([]byte(`{"id":"`))
 			return
@@ -113,6 +144,17 @@ func newFakeWorkspace(t *testing.T) *fakeWorkspace {
 		w.Header().Set("Content-Type", "application/json")
 		if coding != "" {
 			w.Header().Set("Content-Encoding", coding)
+		}
+		if packed != "" {
+			body := packBody(packed, []byte(answer))
+			body = body[:len(body)-trim]
+			w.Header().Set("Content-Encoding", packed)
+			w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+			if status != 0 {
+				w.WriteHeader(status)
+			}
+			_, _ = w.Write(body)
+			return
 		}
 		if status != 0 {
 			w.WriteHeader(status)
@@ -637,4 +679,25 @@ func TestWorkspaceConstantsAreTheClientsOwn(t *testing.T) {
 	if strings.Contains(string(src), `application_key=`+workspaceOKAppKey) {
 		t.Error("the WorkSpace application_key is the one the VK Calls path sends — the two fronts must name their own")
 	}
+}
+
+// packBody packs b as a server would for the coding.
+func packBody(coding string, b []byte) []byte {
+	var out bytes.Buffer
+	var w io.WriteCloser
+	switch coding {
+	case "gzip":
+		w = gzip.NewWriter(&out)
+	case "deflate":
+		w = zlib.NewWriter(&out)
+	case "br":
+		w = brotli.NewWriter(&out)
+	case "zstd":
+		w, _ = zstd.NewWriter(&out)
+	default:
+		panic("packBody: " + coding)
+	}
+	_, _ = w.Write(b)
+	_ = w.Close()
+	return out.Bytes()
 }

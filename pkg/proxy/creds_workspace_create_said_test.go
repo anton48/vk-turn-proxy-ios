@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"compress/flate"
 	"compress/gzip"
 	"compress/zlib"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strings"
 	"syscall"
 	"testing"
@@ -476,5 +478,277 @@ func TestWorkspaceFailureForLog(t *testing.T) {
 		if got != c.want || strings.Contains(got, secret) {
 			t.Errorf("%v is said in the log as %q, want %q", c.err, got, c.want)
 		}
+	}
+}
+
+// The HTTP client's own sentence is not ours either. A service that sends a
+// request ON (a redirect) and a transport that then fails leave a url.Error
+// naming the URL the service chose — its query included. That sentence was
+// the error's text, and the pool and the app's probe write an error's text.
+// It is behind the failure now, with the service's words; the text says the
+// kind.
+func TestWorkspaceTransportFailureTextNamesNoURL(t *testing.T) {
+	const marker = "MARKER-IN-A-URL-THE-SERVICE-CHOSE-mmmm"
+	const there = "elsewhere.example.net/landing"
+	f := newFakeWorkspace(t)
+	logged := captureLog(t)
+	onward := "https://" + there + "?session_key=" + marker
+	f.onward[wsKeyJoin] = onward
+	for _, key := range []string{there, there + "#vchat.joinConversationByLink"} {
+		f.onward[key] = onward // … and on, and on: the client gives up, and its error names where it stood
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var fetched error
+	cp := newCredPool(ctx, 2, time.Minute, "", func(bool, int) (string, *TURNCreds, error) {
+		c, err := GetVKCreds(wsLink, nil, "", "", 0, 0, "", "")
+		if err != nil {
+			fetched = err
+			return "", nil, err
+		}
+		return c.Address, c, nil
+	})
+	if _, _, _, err := cp.get(0, false); err == nil {
+		t.Fatal("the fixture does not do what it is for — the mint did not fail")
+	}
+	var te *transportError
+	if !errors.As(fetched, &te) || !strings.Contains(te.Error(), marker) {
+		t.Fatalf("the fixture does not do what it is for — no transport failure that names the URL: %T %v", fetched, WorkspaceFailureDetail(fetched))
+	}
+	if strings.Contains(fetched.Error(), marker) || strings.Contains(fetched.Error(), "elsewhere.example.net") {
+		t.Errorf("the error's own text names the URL: %v", fetched)
+	}
+	if !strings.HasPrefix(fetched.Error(), "workspace step5 (vchat.joinConversationByLink): network error") {
+		t.Errorf("the error's text does not say its step and kind: %v", fetched)
+	}
+	if detail := WorkspaceFailureDetail(fetched); !strings.Contains(detail, marker) || !strings.HasPrefix(detail, fetched.Error()+": ") {
+		t.Errorf("the whole reason is not behind the failure for the one who asks: %q", detail)
+	}
+	if said := logged(); strings.Contains(said, marker) {
+		t.Errorf("the URL reached the log — the pool's line or the retry rule's:\n%s", said)
+	}
+}
+
+// A packed body that ends too soon is said as what was SEEN, and is no reason
+// for a second sending. The service sends every byte it declared, of a packed
+// stream whose own end is missing: the decoder's word is "unexpected EOF", the
+// very value a cut connection gives. Taken for the network's it sent a second
+// startConversation under the same id and told the user to check the
+// connection.
+func TestWorkspacePackedBodyThatEndsTooSoonIsNotSentAgain(t *testing.T) {
+	for _, coding := range []string{"gzip", "br", "zstd"} {
+		for _, how := range []struct {
+			name string
+			set  func(*fakeWorkspace)
+		}{
+			{"every declared byte sent, the stream short", func(f *fakeWorkspace) { f.trim[wsKeyCreate] = 4 }},
+			// 🚨 The price of not knowing where the end came from, and it is
+			// paid here: a connection really cut in the middle of a packed
+			// body is not sent again either.
+			{"cut on its way", func(f *fakeWorkspace) { f.cut[wsKeyCreate] = 2 }},
+		} {
+			t.Run(coding+", "+how.name, func(t *testing.T) {
+				f := newFakeWorkspaceForCreate(t)
+				logged := captureLog(t)
+				f.packed[wsKeyCreate] = coding
+				how.set(f)
+
+				_, err := CreateWorkspaceCall()
+				if err == nil {
+					t.Fatal("the fixture does not do what it is for — a packed body without its end was read")
+				}
+				var garbled *workspaceUndecodable
+				var te *transportError
+				var network *WorkspaceNetworkError
+				if !errors.As(err, &garbled) || !garbled.short || errors.As(err, &te) || errors.As(err, &network) {
+					t.Fatalf("a packed body that ended too soon is not told as that: %T %v", err, WorkspaceFailureDetail(err))
+				}
+				sent, hungUp := 0, 0
+				for _, k := range f.keys() {
+					switch k {
+					case wsKeyCreate:
+						sent++
+					case wsKeyHangup:
+						hungUp++
+					}
+				}
+				if sent != 1 {
+					t.Errorf("the creation was sent %d times, want once", sent)
+				}
+				if hungUp != 1 {
+					t.Errorf("%d hang-ups, want one — the creation may have been taken", hungUp)
+				}
+				if !strings.Contains(err.Error(), "workspace create (vchat.startConversation): the answer's body ended too soon (HTTP 200): ") {
+					t.Errorf("the failure does not say what was seen: %v", err)
+				}
+				if said := logged(); !strings.Contains(said, "create (vchat.startConversation): an answer whose body ended too soon (HTTP 200)\n") || strings.Contains(said, "network") {
+					t.Errorf("the log does not say what was seen, or speaks of the network:\n%s", said)
+				}
+			})
+		}
+	}
+}
+
+// What workspaceBody makes of a failed read, case by case — the refused arms
+// of the rule above among them: with no decoder over the body an early end IS
+// the transport's, and under a decoder every other failure of the transport
+// still is.
+func TestWorkspaceBody(t *testing.T) {
+	plain := []byte(`{"some":"json"}`)
+	packed := packBody("gzip", plain)
+	failing := func(head []byte, err error) io.ReadCloser {
+		return io.NopCloser(io.MultiReader(bytes.NewReader(head), errReader{err}))
+	}
+	// As the library hands them over HTTP/2: the flag set on every answer,
+	// the Content-Encoding header left where a decoder was put.
+	under := func(body io.ReadCloser) *fhttp.Response {
+		return &fhttp.Response{StatusCode: 200, ProtoMajor: 2, Uncompressed: true,
+			Header: fhttp.Header{"Content-Encoding": {"gzip"}}, Body: fhttp.DecompressBodyByType(body, "gzip")}
+	}
+	bare := func(body io.ReadCloser) *fhttp.Response {
+		return &fhttp.Response{StatusCode: 200, ProtoMajor: 2, Uncompressed: true, Header: fhttp.Header{}, Body: body}
+	}
+	// Over HTTP/1 — the call API, as it answers this client — the header is
+	// gone and the flag set on EVERY answer of a request that offered gzip:
+	// whether a decoder stands over the body is not known.
+	h1 := func(offered bool, body io.ReadCloser) *fhttp.Response {
+		return &fhttp.Response{StatusCode: 200, ProtoMajor: 1, Uncompressed: offered, Header: fhttp.Header{}, Body: body}
+	}
+	timeout := &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}
+	for _, c := range []struct {
+		name string
+		resp *fhttp.Response
+		want string // "ok", "transport", "short", "garbled"
+	}{
+		{"a packed body, whole", under(io.NopCloser(bytes.NewReader(packed))), "ok"},
+		{"a bare body, whole", bare(io.NopCloser(bytes.NewReader(plain))), "ok"},
+		{"a packed body whose stream is short", under(io.NopCloser(bytes.NewReader(packed[:len(packed)-4]))), "short"},
+		{"a packed body cut by the transport", under(failing(packed[:len(packed)/2], io.ErrUnexpectedEOF)), "short"},
+		{"a packed body, the connection reset under it", under(failing(packed[:len(packed)/2], syscall.ECONNRESET)), "transport"},
+		{"a packed body, a timeout under it", under(failing(packed[:len(packed)/2], timeout)), "transport"},
+		{"a body under a decoder that is no gzip", under(io.NopCloser(bytes.NewReader(plain))), "garbled"},
+		{"a bare body cut by the transport", bare(failing(plain[:5], io.ErrUnexpectedEOF)), "transport"},
+		{"a bare body, the connection reset", bare(failing(plain[:5], syscall.ECONNRESET)), "transport"},
+		{"an answer in a coding the library does not decode, cut", &fhttp.Response{StatusCode: 200, ProtoMajor: 2, Uncompressed: true,
+			Header: fhttp.Header{"Content-Encoding": {"identity"}}, Body: failing(plain[:5], io.ErrUnexpectedEOF)}, "transport"},
+		{"HTTP/1, a packed body whose stream is short", h1(true, fhttp.DecompressBodyByType(io.NopCloser(bytes.NewReader(packed[:len(packed)-4])), "gzip")), "short"},
+		// 🚨 The price over HTTP/1, wider than over HTTP/2: an answer that was
+		// NOT packed and was cut is not told from one that was — and is not
+		// sent again either.
+		{"HTTP/1, a body that was not packed, cut — the request had offered gzip", h1(true, failing(plain[:5], io.ErrUnexpectedEOF)), "short"},
+		{"HTTP/1, a body cut, the request had offered no coding", h1(false, failing(plain[:5], io.ErrUnexpectedEOF)), "transport"},
+		{"HTTP/1, the connection reset under the body", h1(true, failing(plain[:5], syscall.ECONNRESET)), "transport"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			raw, err := workspaceBody(c.resp)
+			var garbled *workspaceUndecodable
+			var te *transportError
+			got := "ok"
+			switch {
+			case errors.As(err, &te):
+				got = "transport"
+			case errors.As(err, &garbled) && garbled.short:
+				got = "short"
+			case errors.As(err, &garbled):
+				got = "garbled"
+			case err != nil:
+				got = "another error"
+			}
+			if got != c.want || (got == "ok" && !bytes.Equal(raw, plain)) {
+				t.Errorf("read as %q (%v), want %q", got, err, c.want)
+			}
+		})
+	}
+}
+
+type errReader struct{ err error }
+
+func (r errReader) Read([]byte) (int, error) { return 0, r.err }
+
+// Answers that really are packed are read, in every coding this front's
+// requests offer.
+func TestWorkspacePackedAnswersAreRead(t *testing.T) {
+	for _, coding := range []string{"gzip", "br", "zstd"} {
+		t.Run(coding, func(t *testing.T) {
+			f := newFakeWorkspaceForCreate(t)
+			for _, k := range []string{wsKeyGuest, wsKeySession, wsKeyToken, wsKeyLogin, wsKeyCreate, wsKeyHangup, wsKeyJoin} {
+				f.packed[k] = coding
+			}
+			if link, err := CreateWorkspaceCall(); err != nil || link == "" {
+				t.Fatalf("a creation through packed answers: link of %d characters, %v", len(link), err)
+			}
+			if _, err := GetVKCreds(wsLink, nil, "", "", 0, 0, "", ""); err != nil {
+				t.Fatalf("a mint through packed answers: %v", err)
+			}
+		})
+	}
+}
+
+// The rule that decides a second sending still NAMES the failure it met, in
+// its own log line, off the transport's text — which this front no longer
+// shows on the outside of its errors.
+func TestWorkspaceRetryRuleNamesTheKindOffTheTransportsOwnText(t *testing.T) {
+	inner := errors.New(`Post "https://x.invalid/a": read tcp 192.0.2.2:5->192.0.2.1:443: read: connection reset by peer`)
+	err := workspaceStep("step1 (auth/guest)", workspaceTransport(inner))
+	if strings.Contains(err.Error(), "x.invalid") || err.Error() != "workspace step1 (auth/guest): network error (connection reset)" {
+		t.Fatalf("the error's text: %q", err.Error())
+	}
+	if got := networkErrorKind(err); got != "connection reset by peer" {
+		t.Errorf("the retry rule names the failure %q, want the kind of the transport's own text", got)
+	}
+	if !isNetworkClassError(err) {
+		t.Error("the retry rule does not see the transport's failure under this front's words")
+	}
+}
+
+// Every request of this front offers the codings the client library can read,
+// and no other: a mint's six and a creation's six.
+func TestWorkspaceRequestsOfferNoCodingTheLibraryCannotRead(t *testing.T) {
+	f := newFakeWorkspaceForCreate(t)
+	if _, err := GetVKCreds(wsLink, nil, "", "", 0, 0, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := CreateWorkspaceCall(); err != nil {
+		t.Fatal(err)
+	}
+	reqs := f.requests()
+	if len(reqs) != 12 {
+		t.Fatalf("%d requests, want a mint's six and a creation's six: %v", len(reqs), f.keys())
+	}
+	for _, r := range reqs {
+		if r.accept != "gzip, br, zstd" {
+			t.Errorf("%s offers %q", r.key, r.accept)
+		}
+	}
+}
+
+// WHY "deflate" is not offered: the client library cannot read a deflate
+// answer over HTTP/2 — the request ends in the client's timeout on a correct
+// body. This pins the library's defect, not a wish: when a new version reads
+// such an answer, it goes red and the header may offer deflate again.
+func TestTheLibraryStillCannotReadDeflateOverHTTP2(t *testing.T) {
+	f := newFakeWorkspace(t)
+	ask := func(coding string) (*fhttp.Response, []byte, error) {
+		f.packed[wsKeyGuest] = coding
+		req, err := fhttp.NewRequest("POST", workspaceAPIBase+"rapi/auth/guest", bytes.NewReader([]byte("{}")))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := GetSessionClient().Do(req)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer func() { _ = resp.Body.Close() }()
+		raw, err := io.ReadAll(resp.Body)
+		return resp, raw, err
+	}
+	// The control: the same answer in gzip is read, over HTTP/2.
+	resp, raw, err := ask("gzip")
+	if err != nil || string(raw) != f.answers[wsKeyGuest] || resp.ProtoMajor != 2 {
+		t.Fatalf("the fixture does not do what it is for — the control answer: %d bytes, %v, HTTP/%d", len(raw), err, resp.ProtoMajor)
+	}
+	if _, raw, err := ask("deflate"); err == nil {
+		t.Errorf("the library read a deflate answer over HTTP/2 (%d bytes) — workspaceAcceptEncoding may offer deflate again", len(raw))
 	}
 }

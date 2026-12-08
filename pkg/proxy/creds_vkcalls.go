@@ -419,6 +419,12 @@ func isNetworkClassError(err error) bool {
 // (the error carries the request URL and the call link).
 func networkErrorKind(err error) string {
 	s := err.Error()
+	// The transport's own text where the error carries it: a front may word
+	// its errors differently on the outside (the WorkSpace front does).
+	var te *transportError
+	if errors.As(err, &te) {
+		s = te.Error()
+	}
 	for _, k := range networkErrorKinds {
 		if strings.Contains(s, k) {
 			return k
