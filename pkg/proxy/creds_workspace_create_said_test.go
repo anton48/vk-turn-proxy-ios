@@ -1,6 +1,9 @@
 package proxy
 
 import (
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"context"
 	"errors"
 	"fmt"
@@ -13,17 +16,18 @@ import (
 
 	fhttp "github.com/bogdanfinn/fhttp"
 	tls_client "github.com/bogdanfinn/tls-client"
+	"github.com/klauspost/compress/zstd"
 	"golang.org/x/net/proxy"
 )
 
 // What a failed creation SAYS — in the log, and to the app about the network.
 
-// A refusal's text is the SERVICE's: it may quote what was sent to it, the
+// A refusal's words are the SERVICE's: they may quote what was sent to it, the
 // session key included (the call API answered a stand with the key in its
 // error_msg). The log is what a user exports and sends — so a failed creation
 // is said there by its step, the kind of failure and the service's numeric
-// code, never by the error's text. The error itself, which the app shows on
-// the user's own screen, keeps its words.
+// code; and the error's own TEXT holds none of the service's words either —
+// they are kept apart, for the screen of the user whose request it was.
 func TestWorkspaceCreateRefusalTextStaysOutOfTheLog(t *testing.T) {
 	const secret = "SECRET-QUOTED-BY-THE-SERVICE-kkkk"
 	cases := []struct {
@@ -40,7 +44,7 @@ func TestWorkspaceCreateRefusalTextStaysOutOfTheLog(t *testing.T) {
 			"step1 (auth/guest): status 40000"},
 		{"an answer without what was asked for", wsKeyLogin,
 			`{"uid":"1","` + secret + `":"x"}`,
-			"step4 (auth.anonymLogin): another failure — its text is kept out of the log"},
+			"step4 (auth.anonymLogin): no session_key in the answer"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -52,8 +56,11 @@ func TestWorkspaceCreateRefusalTextStaysOutOfTheLog(t *testing.T) {
 			if err == nil {
 				t.Fatal("a refused creation gave a link")
 			}
-			if !strings.Contains(err.Error(), secret) {
-				t.Fatalf("the fixture does not do what it is for — the error does not carry the service's text: %v", err)
+			if !strings.Contains(WorkspaceFailureDetail(err), secret) {
+				t.Fatalf("the fixture does not do what it is for — the service's words are not behind the failure: %v", WorkspaceFailureDetail(err))
+			}
+			if strings.Contains(err.Error(), secret) {
+				t.Errorf("the service's words are in the error's own text — every writer of it would carry them: %v", err)
 			}
 			said := logged()
 			if strings.Contains(said, secret) {
@@ -208,7 +215,7 @@ func TestWorkspaceCreateCaptchaIsSaidByItsStep(t *testing.T) {
 // back, and its line is written at every mint as well as at a creation.
 func TestWorkspaceHangupFailureTextStaysOutOfTheLog(t *testing.T) {
 	const secret = "SECRET-QUOTED-BY-THE-SERVICE-kkkk"
-	const said = "workspace: the hang-up failed — the guest stays in the call: step6 (vchat.hangupConversation): "
+	const said = "workspace: the hang-up failed — the guest's departure was not confirmed: step6 (vchat.hangupConversation): "
 	runs := []struct {
 		name string
 		make func(*testing.T) *fakeWorkspace
@@ -245,6 +252,229 @@ func TestWorkspaceHangupFailureTextStaysOutOfTheLog(t *testing.T) {
 					t.Errorf("the failed hang-up is not said once as %q; the log:\n%s", a.said, text)
 				}
 			})
+		}
+	}
+}
+
+// THE CLASS, closed where the errors are made: whatever a service says in an
+// answer of any step — a refusal's message, a reason, the names of its fields,
+// a status it prints, a host it names — is in NO error's text and in NO line
+// of the log, at a mint and at a creation. An error's text is written by
+// callers this front has never heard of (the pool, the grower, the app's
+// probe); they cannot write what the text does not hold. The service's words
+// stay behind the failure for the one who asks for them by name.
+func TestWorkspaceErrorTextHoldsNoneOfTheServicesWords(t *testing.T) {
+	const secret = "secret-quoted-by-the-service-kkkk"
+	mint := func() error { _, err := GetVKCreds(wsLink, nil, "", "", 0, 0, "", ""); return err }
+	create := func() error { _, err := CreateWorkspaceCall(); return err }
+	okcdnRefusal := `{"error_code":102,"error_msg":"PARAM_SESSION_KEY : ` + secret + `"}`
+	okcdnFields := `{"` + secret + `":"x"}`
+	cases := []struct {
+		name, key, answer string
+		run               func() error
+		fails             bool // the run fails (a hang-up's failure fails nothing)
+	}{
+		{"the guest refused, a reason", wsKeyGuest, `{"status":{"code":40000,"reason":"` + secret + `"}}`, mint, true},
+		{"the guest's answer without a status", wsKeyGuest, `{"` + secret + `":1}`, mint, true},
+		{"the guest's answer without a token", wsKeyGuest, `{"status":{"code":20000},"results":{"` + secret + `":1}}`, mint, true},
+		{"no session, a status printed", wsKeySession, `{"response":{"statusCode":"` + secret + `","data":{}}}`, mint, true},
+		{"no session, fields named", wsKeySession, `{"response":{"statusCode":401,"` + secret + `":{}}}`, mint, true},
+		{"the call token refused", wsKeyToken, `{"status":{"code":40000,"reason":"` + secret + `"}}`, mint, true},
+		{"no call token", wsKeyToken, `{"status":{"code":20000},"results":{"` + secret + `":1}}`, mint, true},
+		{"another call API server named", wsKeyToken, `{"status":{"code":20000},"results":{"token":"t","apiServer":"https://` + secret + `.example.net"}}`, mint, true},
+		{"the login refused", wsKeyLogin, okcdnRefusal, mint, true},
+		{"the login's answer without a key", wsKeyLogin, okcdnFields, mint, true},
+		{"the join refused", wsKeyJoin, okcdnRefusal, mint, true},
+		{"the join's answer without a credential", wsKeyJoin, okcdnFields, mint, true},
+		{"the creation refused", wsKeyCreate, okcdnRefusal, create, true},
+		{"the creation's answer without a link", wsKeyCreate, okcdnFields, create, true},
+		{"the creation's link of another host", wsKeyCreate, createAnswer("https://" + secret + ".example.org/join/abc"), create, true},
+		{"a mint's hang-up refused", wsKeyHangup, okcdnRefusal, mint, false},
+		{"a creation's hang-up refused", wsKeyHangup, okcdnRefusal, create, false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newFakeWorkspaceForCreate(t)
+			logged := captureLog(t)
+			f.answers[c.key] = c.answer
+			err := c.run()
+			if (err != nil) != c.fails {
+				t.Fatalf("the run failed: %v, want %v (%v)", err != nil, c.fails, err)
+			}
+			if said := strings.ToLower(logged()); strings.Contains(said, secret) {
+				t.Errorf("the service's words reached the log:\n%s", logged())
+			}
+			if err == nil {
+				return
+			}
+			if strings.Contains(strings.ToLower(err.Error()), secret) {
+				t.Errorf("the service's words are in the error's own text: %v", err)
+			}
+			detail := WorkspaceFailureDetail(err)
+			if !strings.Contains(strings.ToLower(detail), secret) || !strings.HasPrefix(detail, err.Error()) {
+				t.Errorf("the fixture does not do what it is for, or the detail is not ours-then-theirs:\n text   %q\n detail %q", err.Error(), detail)
+			}
+		})
+	}
+}
+
+// The path the finding came by: the POOL writes a failed fetch with the
+// error's text — a join refused with the session key quoted reached the log
+// whole. It still says what failed, in the front's words.
+func TestThePoolsLineOfAFailedWorkspaceMintHoldsNoneOfTheServicesWords(t *testing.T) {
+	const secret = "SECRET-QUOTED-BY-THE-SERVICE-kkkk"
+	f := newFakeWorkspace(t)
+	logged := captureLog(t)
+	f.answers[wsKeyJoin] = `{"error_code":102,"error_msg":"PARAM_SESSION_KEY : ` + secret + `"}`
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cp := newCredPool(ctx, 2, time.Minute, "", func(bool, int) (string, *TURNCreds, error) {
+		c, err := GetVKCreds(wsLink, nil, "", "", 0, 0, "", "")
+		if err != nil {
+			return "", nil, err
+		}
+		return c.Address, c, nil
+	})
+	if _, _, _, err := cp.get(0, false); err == nil {
+		t.Fatal("the fixture does not do what it is for — the pool's fetch did not fail")
+	}
+	said := logged()
+	if strings.Contains(said, secret) {
+		t.Errorf("the service's words reached the pool's log:\n%s", said)
+	}
+	if !strings.Contains(said, "credpool: conn 0 fetch into slot") || !strings.Contains(said, "workspace step5 (vchat.joinConversationByLink): okcdn error 102") {
+		t.Errorf("the pool does not say what failed; the log:\n%s", said)
+	}
+}
+
+// An answer that ARRIVED with a body that is not what its Content-Encoding
+// says is the service's fault, not the network's: the app was telling the user
+// to check the connection for "gzip: invalid header". The real decoders, the
+// real client.
+func TestWorkspaceAnswerThatCannotBeDecodedIsNotTheNetworks(t *testing.T) {
+	for _, coding := range []string{"gzip", "br", "zstd"} {
+		t.Run(coding, func(t *testing.T) {
+			f := newFakeWorkspaceForCreate(t)
+			logged := captureLog(t)
+			f.coding[wsKeyGuest] = coding // the fake's JSON as it is, under this header
+
+			_, err := CreateWorkspaceCall()
+			if err == nil {
+				t.Fatal("the fixture does not do what it is for — a body that is not what its header says was read")
+			}
+			var garbled *workspaceUndecodable
+			if !errors.As(err, &garbled) || garbled.status != 200 {
+				t.Fatalf("the failure is not told as an answer that could not be decoded: %T %v", err, err)
+			}
+			var te *transportError
+			var network *WorkspaceNetworkError
+			if errors.As(err, &te) || errors.As(err, &network) {
+				t.Errorf("an answer that arrived is told as the network's failure: %v", err)
+			}
+			if !strings.Contains(err.Error(), "workspace step1 (auth/guest): the answer could not be decoded (HTTP 200): ") {
+				t.Errorf("the failure does not say what it is: %v", err)
+			}
+			want := "workspace: no call link was obtained — step1 (auth/guest): an answer that could not be decoded (HTTP 200)\n"
+			if said := logged(); strings.Count(said, want) != 1 {
+				t.Errorf("the failure is not said once as %q; the log:\n%s", strings.TrimSpace(want), said)
+			}
+		})
+	}
+}
+
+// At the creation itself such an answer leaves the outcome unknown like any
+// answer that could not be read: the guest is taken out by the client's id.
+func TestWorkspaceCreateHangsUpWhenTheAnswerCannotBeDecoded(t *testing.T) {
+	f := newFakeWorkspaceForCreate(t)
+	f.coding[wsKeyCreate] = "gzip"
+	if _, err := CreateWorkspaceCall(); err == nil {
+		t.Fatal("a creation whose answer could not be decoded gave a link")
+	}
+	if keys := f.keys(); keys[len(keys)-1] != wsKeyHangup {
+		t.Errorf("the guest was not taken out of a call that may exist (requests %v)", keys)
+	}
+}
+
+// A decoder's refusal by ITS values and type; a failure to read the body is
+// none — a body cut short, a reset — nor is a text that only speaks of one.
+func TestIsBodyDecodeError(t *testing.T) {
+	for _, err := range []error{
+		gzip.ErrHeader, gzip.ErrChecksum, zlib.ErrHeader, zlib.ErrChecksum, zlib.ErrDictionary,
+		flate.CorruptInputError(7), flate.InternalError("x"),
+		zstd.ErrMagicMismatch, zstd.ErrCRCMismatch, zstd.ErrWindowSizeExceeded,
+		fmt.Errorf("reading the body: %w", gzip.ErrChecksum),
+		errors.New("brotli: PADDING_2"), fmt.Errorf("reading the body: %w", errors.New("brotli: excessive input")),
+	} {
+		if !isBodyDecodeError(err) {
+			t.Errorf("%T %q is not told as a decoder's refusal", err, err)
+		}
+	}
+	for _, err := range []error{
+		nil, io.EOF, io.ErrUnexpectedEOF, syscall.ECONNRESET,
+		&net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET},
+		errors.New("read tcp 192.0.2.2:5->192.0.2.1:443: read: connection reset by peer"),
+		errors.New("a page that says gzip: invalid header"),
+		errors.New("the upstream said brotli: PADDING_2"),
+		zstd.ErrDecoderClosed, // the reader's misuse, not the body's
+	} {
+		if isBodyDecodeError(err) {
+			t.Errorf("%v is told as a decoder's refusal", err)
+		}
+	}
+}
+
+// A hang-up whose ANSWERS were lost says no more than is known: both sendings
+// were received — the first may have taken the guest out — and nothing
+// confirmed it. Not "the guest stays in the call".
+func TestWorkspaceHangupWhoseAnswersWereLostSaysNoMoreThanIsKnown(t *testing.T) {
+	f := newFakeWorkspaceForCreate(t)
+	logged := captureLog(t)
+	f.cut[wsKeyHangup] = 2
+	if _, err := CreateWorkspaceCall(); err != nil {
+		t.Fatalf("a failed hang-up failed the creation: %v", err)
+	}
+	received := 0
+	for _, k := range f.keys() {
+		if k == wsKeyHangup {
+			received++
+		}
+	}
+	if received != 2 {
+		t.Fatalf("the fixture does not do what it is for — the service received %d hang-ups, want the sending and its repeat", received)
+	}
+	said := logged()
+	if strings.Contains(said, "stays in the call") {
+		t.Errorf("the log claims the guest stayed:\n%s", said)
+	}
+	if strings.Count(said, "workspace: the hang-up failed — the guest's departure was not confirmed: step6 (vchat.hangupConversation): network error") != 1 {
+		t.Errorf("the lost hang-up is not said once as unconfirmed; the log:\n%s", said)
+	}
+}
+
+// The log's words for a failure, case by case — and for a failure this front
+// does not know the kind of: its text is KEPT OUT, whatever it is. The default
+// is the guard; an error that reaches it may be anybody's.
+func TestWorkspaceFailureForLog(t *testing.T) {
+	const secret = "SECRET-IN-AN-ERROR-OF-NO-KNOWN-KIND"
+	const step = "step9 (a.step)"
+	for _, c := range []struct {
+		err  error
+		want string
+	}{
+		{errors.New(secret), "an unnamed step: another failure — its text is kept out of the log"},
+		{workspaceStep(step, errors.New(secret)), step + ": another failure — its text is kept out of the log"},
+		{fmt.Errorf("on its way: %w", workspaceStep(step, fmt.Errorf("deeper: %w", errors.New(secret)))), step + ": another failure — its text is kept out of the log"},
+		{&workspaceRefusal{step: step, service: "okcdn error", code: 7, theirs: ": " + secret}, step + ": okcdn error 7"},
+		{workspaceStep(step, &workspaceShort{ours: "no key in the answer", theirs: " (" + secret + ")"}), step + ": no key in the answer"},
+		{workspaceStep(step, &workspaceNotJSON{status: 502, bytes: 9}), step + ": an answer that is not JSON (HTTP 502)"},
+		{workspaceStep(step, &workspaceUndecodable{status: 200, err: gzip.ErrHeader}), step + ": an answer that could not be decoded (HTTP 200)"},
+		{&workspaceCaptchaError{step: step}, step + ": a captcha asked"},
+		{workspaceStep(step, &transportError{errors.New("dial tcp: lookup x.invalid: no such host " + secret)}), step + ": network error (no such host)"},
+		{workspaceStep(step, &transportError{errors.New("something this list has never met " + secret)}), step + ": network error"},
+	} {
+		got := workspaceFailureForLog(c.err)
+		if got != c.want || strings.Contains(got, secret) {
+			t.Errorf("%v is said in the log as %q, want %q", c.err, got, c.want)
 		}
 	}
 }

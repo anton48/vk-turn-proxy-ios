@@ -56,11 +56,12 @@ type fakeWorkspace struct {
 	hold    map[string]chan struct{} // a request of this key is answered only when its channel is closed
 	status  map[string]int           // a request of this key is answered with this HTTP status (200 when unset)
 	cut     map[string]int           // the next N requests of this key are RECEIVED and their answers die on the way
+	coding  map[string]string        // a request of this key is answered with this Content-Encoding over the body AS IT IS — a body that is not what its header says
 }
 
 func newFakeWorkspace(t *testing.T) *fakeWorkspace {
 	t.Helper()
-	f := &fakeWorkspace{status: map[string]int{}, cut: map[string]int{}, answers: map[string]string{
+	f := &fakeWorkspace{status: map[string]int{}, cut: map[string]int{}, coding: map[string]string{}, answers: map[string]string{
 		wsKeyGuest:   `{"status":{"code":20000},"results":{"token":"` + wsGuestToken + `","sn":"` + wsSN + `","ts":1700000123}}`,
 		wsKeySession: `{"response":{"statusCode":200,"data":{"aimsid":"` + wsAimsid + `"}}}`,
 		wsKeyToken:   `{"status":{"code":20000},"results":{"token":"` + wsCallToken + `","apiServer":"https://calls.okcdn.ru"}}`,
@@ -90,7 +91,7 @@ func newFakeWorkspace(t *testing.T) *fakeWorkspace {
 		f.reqs = append(f.reqs, req)
 		answer, ok := f.answers[req.key]
 		held := f.hold[req.key]
-		status, cut := f.status[req.key], f.cut[req.key] > 0
+		status, cut, coding := f.status[req.key], f.cut[req.key] > 0, f.coding[req.key]
 		if cut {
 			f.cut[req.key]--
 		}
@@ -110,6 +111,9 @@ func newFakeWorkspace(t *testing.T) *fakeWorkspace {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if coding != "" {
+			w.Header().Set("Content-Encoding", coding)
+		}
 		if status != 0 {
 			w.WriteHeader(status)
 		}
@@ -326,8 +330,10 @@ func TestWorkspaceRefusals(t *testing.T) {
 			if err == nil || creds != nil {
 				t.Fatalf("accepted: %+v", creds != nil)
 			}
-			if !strings.Contains(err.Error(), c.wantErr) {
-				t.Errorf("the refusal %q does not say %q", err, c.wantErr)
+			// What the user's own screen may show — ours with the service's
+			// words behind them — says why.
+			if detail := WorkspaceFailureDetail(err); !strings.Contains(detail, c.wantErr) {
+				t.Errorf("the refusal %q does not say %q", detail, c.wantErr)
 			}
 			if got := len(f.requests()); got != c.wantRequests {
 				t.Errorf("%d requests were made, want %d — the chain did not stop at the wrong answer: %v", got, c.wantRequests, f.keys())
@@ -337,8 +343,8 @@ func TestWorkspaceRefusals(t *testing.T) {
 					t.Errorf("a request went to %q", r.key)
 				}
 			}
-			if strings.Contains(err.Error(), "FIXTURE") || strings.Contains(logged(), "FIXTURE") {
-				t.Errorf("a token of the chain is in the refusal or the log:\n%v\n%s", err, logged())
+			if strings.Contains(WorkspaceFailureDetail(err), "FIXTURE") || strings.Contains(logged(), "FIXTURE") {
+				t.Errorf("a token of the chain is in the refusal — as the screen may show it — or in the log:\n%v\n%s", WorkspaceFailureDetail(err), logged())
 			}
 			var legacy *CaptchaRequiredError
 			if errors.As(err, &legacy) {
@@ -395,9 +401,9 @@ func TestWorkspacePostRetriesOnceOnAFreshConnection(t *testing.T) {
 // credential, which the relay accepts whether or not the guest left.
 func TestWorkspaceHangupFailureIsSaidAndTheMintStands(t *testing.T) {
 	cases := []struct{ name, answer, wantLog string }{
-		{"refused by okcdn", `{"error_code":102,"error_msg":"PARAM_SESSION_EXPIRED"}`, "the hang-up failed — the guest stays in the call: step6 (vchat.hangupConversation): okcdn error 102\n"},
-		{"a captcha asked", `{"error_code":14,"error_msg":"Captcha needed"}`, "the hang-up failed — the guest stays in the call: step6 (vchat.hangupConversation): a captcha asked\n"},
-		{"not JSON", `<html>` + wsSessionKey + `</html>`, "the hang-up failed — the guest stays in the call: step6 (vchat.hangupConversation): an answer that is not JSON (HTTP 200)\n"},
+		{"refused by okcdn", `{"error_code":102,"error_msg":"PARAM_SESSION_EXPIRED"}`, "the hang-up failed — the guest's departure was not confirmed: step6 (vchat.hangupConversation): okcdn error 102\n"},
+		{"a captcha asked", `{"error_code":14,"error_msg":"Captcha needed"}`, "the hang-up failed — the guest's departure was not confirmed: step6 (vchat.hangupConversation): a captcha asked\n"},
+		{"not JSON", `<html>` + wsSessionKey + `</html>`, "the hang-up failed — the guest's departure was not confirmed: step6 (vchat.hangupConversation): an answer that is not JSON (HTTP 200)\n"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

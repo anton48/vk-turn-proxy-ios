@@ -173,11 +173,12 @@ func TestWorkspaceCreateRefusals(t *testing.T) {
 			if err == nil || link != "" {
 				t.Fatalf("no refusal: a link of %d characters, err %v", len(link), err)
 			}
-			if !strings.Contains(err.Error(), c.wantErr) {
-				t.Errorf("the refusal does not say why:\n got %v\nwant … %s …", err, c.wantErr)
+			detail := WorkspaceFailureDetail(err)
+			if !strings.Contains(detail, c.wantErr) {
+				t.Errorf("the refusal does not say why:\n got %v\nwant … %s …", detail, c.wantErr)
 			}
-			if strings.Contains(err.Error(), "FIXTURE") {
-				t.Errorf("the refusal quotes a value of the answer: %v", err)
+			if strings.Contains(detail, "FIXTURE") {
+				t.Errorf("the refusal quotes a value of the answer: %v", detail)
 			}
 			keys := f.keys()
 			if hung := keys[len(keys)-1] == wsKeyHangup; hung != c.wantHangup {
@@ -233,7 +234,7 @@ func TestWorkspaceCreateHangupFailureIsSaidAndTheLinkStands(t *testing.T) {
 	if err != nil || link == "" {
 		t.Fatalf("the creation failed on its hang-up: %v", err)
 	}
-	if !strings.Contains(logged(), "the hang-up failed — the guest stays in the call") {
+	if !strings.Contains(logged(), "the hang-up failed — the guest's departure was not confirmed") {
 		t.Error("the failed hang-up is not said")
 	}
 }
@@ -373,7 +374,7 @@ func TestWorkspaceHangupAnsweredWithAnHTTPErrorIsAFailure(t *testing.T) {
 			if strings.Contains(logged(), "step6 OK") {
 				t.Error("a hang-up answered HTTP 503 is logged as answered without an error")
 			}
-			if !strings.Contains(logged(), "the hang-up failed — the guest stays in the call") || !strings.Contains(logged(), "HTTP 503") {
+			if !strings.Contains(logged(), "the hang-up failed — the guest's departure was not confirmed") || !strings.Contains(logged(), "HTTP 503") {
 				t.Errorf("the failed hang-up and its HTTP status are not said:\n%s", logged())
 			}
 		})

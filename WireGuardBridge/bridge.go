@@ -1118,6 +1118,23 @@ func wgGetAuthError() *C.char {
 	return C.CString(proxy.CookieAuthFatalError())
 }
 
+// probeFailure is the probe's answer for a failure that is neither a captcha
+// nor a call that is gone. "message" is for the user's own screen — a
+// WorkSpace failure with the service's own words behind ours; "log" is what
+// the app writes to the log file: the error's text, which holds none of them
+// (proxy.WorkspaceFailureDetail says why). For the other fronts the two are
+// the same text. Plain Go, so that a test reaches it.
+func probeFailure(resp map[string]interface{}, err error) {
+	resp["status"] = "error"
+	resp["message"] = proxy.WorkspaceFailureDetail(err)
+	resp["log"] = err.Error()
+	// Let Swift distinguish a dead/expired cookie (→ show a clear re-login
+	// message) from other probe errors.
+	if errors.Is(err, proxy.ErrCookieRejected) {
+		resp["cookie_rejected"] = true
+	}
+}
+
 // wgProbeVKCreds runs one round of GetVKCreds from the main app's process,
 // outside any tunnel session. Used by the pre-bootstrap captcha flow to
 // pre-solve VK captcha before startVPNTunnel — Step 4's deferred-tunnel-
@@ -1142,7 +1159,7 @@ func wgGetAuthError() *C.char {
 //	 "turn_address":"host:port","turn_username":"...","turn_password":"..."}
 //	{"status":"captcha","captcha_url":"...","sid":"...","ts":...,
 //	 "attempt":...,"token1":"...","client_id":"...","is_rate_limit":false}
-//	{"status":"error","message":"..."}
+//	{"status":"error","message":"...","log":"..."}
 //
 //export wgProbeVKCreds
 func wgProbeVKCreds(linkID, vkHostIPsJSON, savedSID, savedKey, savedToken1, savedClientID *C.char, savedTs, savedAttempt C.double) *C.char {
@@ -1185,13 +1202,7 @@ func wgProbeVKCreds(linkID, vkHostIPsJSON, savedSID, savedKey, savedToken1, save
 			resp["call_unavailable"] = true
 			resp["code"] = cuerr.Code
 		} else {
-			resp["status"] = "error"
-			resp["message"] = err.Error()
-			// Let Swift distinguish a dead/expired cookie (→ show a clear
-			// re-login message) from other probe errors.
-			if errors.Is(err, proxy.ErrCookieRejected) {
-				resp["cookie_rejected"] = true
-			}
+			probeFailure(resp, err)
 		}
 	} else {
 		resp["status"] = "ok"
@@ -1226,8 +1237,8 @@ func wgProbeVKCreds(linkID, vkHostIPsJSON, savedSID, savedKey, savedToken1, save
 //
 // Every failure carries "log" beside its message: the step and the kind of the
 // failure in OUR words (proxy.WorkspaceFailureForLog). The message is for the
-// user's own screen and may quote the service; what the app writes to the log
-// file is "log".
+// user's own screen and has the service's own words behind ours
+// (proxy.WorkspaceFailureDetail); what the app writes to the log file is "log".
 func workspaceCallAnswer(create func() (string, error)) string {
 	resp := map[string]interface{}{}
 	link, err := create()
@@ -1238,18 +1249,18 @@ func workspaceCallAnswer(create func() (string, error)) string {
 		resp["link"] = link
 	case errors.Is(err, proxy.ErrWorkspaceCaptcha):
 		resp["status"] = "captcha"
-		resp["message"] = err.Error()
+		resp["message"] = proxy.WorkspaceFailureDetail(err)
 		resp["log"] = proxy.WorkspaceFailureForLog(err)
 	case errors.As(err, &network):
 		// By the error's TYPE, as a captcha is — the words of a refusal may
 		// speak of the network too.
 		resp["status"] = "network"
 		resp["kind"] = network.Kind
-		resp["message"] = err.Error()
+		resp["message"] = proxy.WorkspaceFailureDetail(err)
 		resp["log"] = proxy.WorkspaceFailureForLog(err)
 	default:
 		resp["status"] = "error"
-		resp["message"] = err.Error()
+		resp["message"] = proxy.WorkspaceFailureDetail(err)
 		resp["log"] = proxy.WorkspaceFailureForLog(err)
 	}
 	out, mErr := json.Marshal(resp)

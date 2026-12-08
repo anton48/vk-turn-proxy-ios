@@ -636,8 +636,8 @@ class TunnelManager: ObservableObject {
                     SharedLogger.shared.log("[AppDebug] VKAuth: call unavailable (code=\(code)): \(msg)")
                     errorMessage = "VK returns error: \(msg)"
                     return
-                case .error(let msg):
-                    SharedLogger.shared.log("[AppDebug] VKAuth: probe error: \(msg)")
+                case .error(let msg, let logged):
+                    SharedLogger.shared.log("[AppDebug] VKAuth: probe error: \(logged)")
                     errorMessage = "Не удалось подключиться: \(msg)"
                     return
                 }
@@ -740,8 +740,8 @@ class TunnelManager: ObservableObject {
                     SharedLogger.shared.log("[AppDebug] pre-bootstrap: call unavailable (code=\(code)): \(msg)")
                     errorMessage = "VK returns error: \(msg)"
                     return
-                case .error(let msg):
-                    SharedLogger.shared.log("[AppDebug] pre-bootstrap: error: \(msg)")
+                case .error(let msg, let logged):
+                    SharedLogger.shared.log("[AppDebug] pre-bootstrap: error: \(logged)")
                     errorMessage = "Не удалось подключиться: \(msg)"
                     return
                 }
@@ -3124,7 +3124,11 @@ class TunnelManager: ObservableObject {
         case captcha(url: String, sid: String, ts: Double, attempt: Double, token1: String, clientID: String, isRateLimit: Bool)
         case cookieRejected(message: String)
         case callUnavailable(code: Int, message: String)
-        case error(message: String)
+        /// `message` is for the user's own screen; `log` is what may be
+        /// written to the log file. 🚫 Never the other way round: a message
+        /// can carry a service's own words (a WorkSpace refusal has quoted
+        /// the session key back), and the log file is what users send us.
+        case error(message: String, log: String)
     }
 
     /// Calls Go-side wgProbeVKCreds. Returns parsed result. Synchronous,
@@ -3166,14 +3170,15 @@ class TunnelManager: ObservableObject {
                 }
             }
             guard let cResult = cResult else {
-                return ProbeResult.error(message: "wgProbeVKCreds returned NULL")
+                return ProbeResult.error(message: "wgProbeVKCreds returned NULL", log: "wgProbeVKCreds returned NULL")
             }
             let jsonStr = String(cString: cResult)
             free(UnsafeMutableRawPointer(mutating: cResult))
 
             guard let data = jsonStr.data(using: .utf8),
                   let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                return ProbeResult.error(message: "wgProbeVKCreds invalid JSON: \(jsonStr.prefix(200))")
+                return ProbeResult.error(message: "wgProbeVKCreds invalid JSON: \(jsonStr.prefix(200))",
+                                         log: "wgProbeVKCreds invalid JSON (\(jsonStr.count) characters)")
             }
             let status = dict["status"] as? String ?? ""
             switch status {
@@ -3202,7 +3207,9 @@ class TunnelManager: ObservableObject {
                 if (dict["call_unavailable"] as? Bool) == true {
                     return .callUnavailable(code: dict["code"] as? Int ?? 0, message: msg)
                 }
-                return .error(message: msg)
+                // The bridge's words for the log; without them nothing of the
+                // message is written, only that there was one.
+                return .error(message: msg, log: dict["log"] as? String ?? "a probe error with no words for the log")
             }
         }.value
     }

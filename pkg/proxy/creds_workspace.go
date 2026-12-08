@@ -37,6 +37,9 @@ package proxy
 
 import (
 	"bytes"
+	"compress/flate"
+	"compress/gzip"
+	"compress/zlib"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -50,6 +53,7 @@ import (
 	fhttp "github.com/bogdanfinn/fhttp"
 	tls_client "github.com/bogdanfinn/tls-client"
 	"github.com/google/uuid"
+	"github.com/klauspost/compress/zstd"
 )
 
 const (
@@ -198,7 +202,7 @@ func getVKCredsViaWorkspace(code string) (*TURNCreds, error) {
 	user, _ := extractStrFromResp(resp5, "turn_server", "username")
 	pass, _ := extractStrFromResp(resp5, "turn_server", "credential")
 	if user == "" || pass == "" {
-		return nil, workspaceStep("step5 (vchat.joinConversationByLink)", fmt.Errorf("no TURN username or credential in the answer (its fields: %v)", workspaceFields(resp5)))
+		return nil, workspaceStep("step5 (vchat.joinConversationByLink)", &workspaceShort{ours: "no TURN username or credential in the answer", theirs: fmt.Sprintf(" (its fields: %v)", workspaceFields(resp5))})
 	}
 	addresses := parseTURNAddressesFromResp(resp5)
 	if len(addresses) == 0 {
@@ -249,7 +253,7 @@ func workspaceGuestSession(name, scope string) (*workspaceGuest, error) {
 	sn, _ := extractStrFromResp(resp1, "results", "sn")
 	ts := workspaceScalar(resp1, "results", "ts")
 	if guestToken == "" || sn == "" || ts == "" {
-		return nil, workspaceStep("step1 (auth/guest)", fmt.Errorf("the answer lacks a token, an sn or a ts (its fields: %v)", workspaceFields(resp1, "results")))
+		return nil, workspaceStep("step1 (auth/guest)", &workspaceShort{ours: "the answer lacks a token, an sn or a ts", theirs: fmt.Sprintf(" (its fields: %v)", workspaceFields(resp1, "results"))})
 	}
 	log.Printf("workspace: step1 OK, guest token (%d chars)", len(guestToken))
 
@@ -273,7 +277,7 @@ func workspaceGuestSession(name, scope string) (*workspaceGuest, error) {
 	}
 	aimsid, _ := extractStrFromResp(resp2, "response", "data", "aimsid")
 	if aimsid == "" {
-		return nil, workspaceStep("step2 (startSession)", fmt.Errorf("no aimsid in the answer (status %s; its fields: %v)", workspaceScalar(resp2, "response", "statusCode"), workspaceFields(resp2, "response")))
+		return nil, workspaceStep("step2 (startSession)", &workspaceShort{ours: "no aimsid in the answer", theirs: fmt.Sprintf(" (status %s; its fields: %v)", workspaceScalar(resp2, "response", "statusCode"), workspaceFields(resp2, "response"))})
 	}
 	log.Printf("workspace: step2 OK, aimsid (%d chars)", len(aimsid))
 
@@ -291,12 +295,12 @@ func workspaceGuestSession(name, scope string) (*workspaceGuest, error) {
 	}
 	callToken, _ := extractStrFromResp(resp3, "results", "token")
 	if callToken == "" {
-		return nil, workspaceStep("step3 (getAuthToken)", fmt.Errorf("no call token in the answer (its fields: %v)", workspaceFields(resp3, "results")))
+		return nil, workspaceStep("step3 (getAuthToken)", &workspaceShort{ours: "no call token in the answer", theirs: fmt.Sprintf(" (its fields: %v)", workspaceFields(resp3, "results"))})
 	}
 	apiServer, _ := extractStrFromResp(resp3, "results", "apiServer")
 	if strings.TrimRight(apiServer, "/") != workspaceOKAPIServer {
 		// Its host alone: an answer chose it, and a URL may carry anything.
-		return nil, workspaceStep("step3 (getAuthToken)", fmt.Errorf("the call API server is not %s (the answer names host %q) — not going on", workspaceOKAPIServer, hostOf(apiServer)))
+		return nil, workspaceStep("step3 (getAuthToken)", &workspaceShort{ours: "the call API server is not " + workspaceOKAPIServer, theirs: fmt.Sprintf(" (the answer names host %q) — not going on", hostOf(apiServer))})
 	}
 	log.Printf("workspace: step3 OK, call token (%d chars)", len(callToken))
 
@@ -320,7 +324,7 @@ func workspaceGuestSession(name, scope string) (*workspaceGuest, error) {
 	}
 	sessionKey, _ := extractStrFromResp(resp4, "session_key")
 	if sessionKey == "" {
-		return nil, workspaceStep("step4 (auth.anonymLogin)", fmt.Errorf("no session_key in the answer (its fields: %v)", workspaceFields(resp4)))
+		return nil, workspaceStep("step4 (auth.anonymLogin)", &workspaceShort{ours: "no session_key in the answer", theirs: fmt.Sprintf(" (its fields: %v)", workspaceFields(resp4))})
 	}
 	log.Printf("workspace: step4 OK, session_key (%d chars)", len(sessionKey))
 	return &workspaceGuest{callToken: callToken, sessionKey: sessionKey, ua: ua}, nil
@@ -361,13 +365,14 @@ func workspaceHangup(callID, sessionKey, ua string) {
 	if err == nil && status >= 300 {
 		// A hang-up has no field to succeed by — its success is the absence of
 		// an error, and an HTTP error is one whatever JSON rides in its body.
-		err = &workspaceRefusal{step: step, service: "HTTP", code: status,
-			text: fmt.Sprintf("workspace %s: HTTP %d (the answer's fields: %v)", step, status, workspaceFields(resp))}
+		err = &workspaceRefusal{step: step, service: "HTTP", code: status, theirs: fmt.Sprintf(" (the answer's fields: %v)", workspaceFields(resp))}
 	}
 	// 🚫 Said by its step and kind, never by its text: this request carries
 	// the session key, and a refusal's message has quoted it back.
+	// 🚫 And not as "the guest stays in the call": a hang-up whose ANSWER was
+	// lost may have been taken — what is known is that nothing confirmed it.
 	if err != nil {
-		log.Printf("workspace: the hang-up failed — the guest stays in the call: %s", workspaceFailureForLog(workspaceStep(step, err)))
+		log.Printf("workspace: the hang-up failed — the guest's departure was not confirmed: %s", workspaceFailureForLog(workspaceStep(step, err)))
 		return
 	}
 	log.Printf("workspace: step6 OK — the hang-up was answered without an error")
@@ -425,10 +430,94 @@ type workspaceRefusal struct {
 	step    string
 	service string
 	code    int
-	text    string
+	theirs  string // the service's words as they follow ours on a screen: ": <message>", " <reason>", " (the answer's fields: …)"
 }
 
-func (e *workspaceRefusal) Error() string { return e.text }
+func (e *workspaceRefusal) Error() string {
+	return fmt.Sprintf("workspace %s: %s %d", e.step, e.service, e.code)
+}
+func (e *workspaceRefusal) serviceWords() string { return e.theirs }
+
+// workspaceShort is an answer WITHOUT what was asked of it, said in our words
+// ("no session_key in the answer"); what of the answer itself explains it —
+// the names of its fields, a status, a host it names — is the service's and
+// is kept apart.
+type workspaceShort struct{ ours, theirs string }
+
+func (e *workspaceShort) Error() string        { return e.ours }
+func (e *workspaceShort) serviceWords() string { return e.theirs }
+
+// WorkspaceFailureDetail is a failure of this front WITH the service's own
+// words behind ours — for a SCREEN of the user whose request it was, and for
+// nothing that is kept or sent.
+//
+// 🚨 The split is the front's guarantee: the TEXT of its errors (Error, %v) is
+// made of our words and the transport's — a step, a service's numeric code,
+// what an answer lacked, a dial's failure — and NEVER of what a service said:
+// a refusal's message has quoted the session key back, and an error's text is
+// written to the log by every caller that meets one (the pool, the grower, the
+// app's probe), most of which this file has never heard of. A writer need not
+// know; it cannot write what the text does not hold.
+func WorkspaceFailureDetail(err error) string {
+	if err == nil {
+		return ""
+	}
+	var w interface{ serviceWords() string }
+	if errors.As(err, &w) {
+		return err.Error() + w.serviceWords()
+	}
+	return err.Error()
+}
+
+// workspaceUndecodable is an answer that ARRIVED and whose body is not what
+// its Content-Encoding says — a decoder's refusal of its format or checksum.
+// The service's (or a gateway's), not the network's: there is nothing in the
+// connection to check. err is the decoder library's own word.
+type workspaceUndecodable struct {
+	status int
+	err    error
+}
+
+func (e *workspaceUndecodable) Error() string {
+	return fmt.Sprintf("the answer could not be decoded (HTTP %d): %v", e.status, e.err)
+}
+func (e *workspaceUndecodable) Unwrap() error { return e.err }
+
+// isBodyDecodeError tells a decoder's refusal of a body from a failure to READ
+// it. The five decoders the client library puts over a body: gzip, zlib and
+// flate say so by their own values; zstd by its exported ones; brotli keeps its
+// type to itself and is told by the prefix of ITS text — the library's words,
+// which quote nothing of the input. A body cut short is none of these: that is
+// io.ErrUnexpectedEOF, the transport's.
+func isBodyDecodeError(err error) bool {
+	var (
+		corrupt  flate.CorruptInputError
+		internal flate.InternalError
+	)
+	switch {
+	case err == nil:
+		return false
+	case errors.Is(err, gzip.ErrHeader), errors.Is(err, gzip.ErrChecksum),
+		errors.Is(err, zlib.ErrHeader), errors.Is(err, zlib.ErrChecksum), errors.Is(err, zlib.ErrDictionary):
+		return true
+	case errors.As(err, &corrupt), errors.As(err, &internal):
+		return true
+	}
+	for _, z := range []error{
+		zstd.ErrMagicMismatch, zstd.ErrCRCMismatch, zstd.ErrBlockTooSmall, zstd.ErrCompressedSizeTooBig,
+		zstd.ErrDecoderSizeExceeded, zstd.ErrFrameSizeExceeded, zstd.ErrFrameSizeMismatch, zstd.ErrReservedBlockType,
+		zstd.ErrUnexpectedBlockSize, zstd.ErrUnknownDictionary, zstd.ErrWindowSizeExceeded, zstd.ErrWindowSizeTooSmall,
+	} {
+		if errors.Is(err, z) {
+			return true
+		}
+	}
+	inner := err
+	for next := errors.Unwrap(inner); next != nil; next = errors.Unwrap(inner) {
+		inner = next
+	}
+	return strings.HasPrefix(inner.Error(), "brotli: ")
+}
 
 // workspaceNotJSON is an answer that could not be read as JSON — a gateway's
 // page, as a rule: its HTTP status and its length, nothing of its body.
@@ -448,6 +537,8 @@ func workspaceFailureForLog(err error) string {
 		captcha *workspaceCaptchaError
 		refusal *workspaceRefusal
 		notJSON *workspaceNotJSON
+		garbled *workspaceUndecodable
+		short   *workspaceShort
 		te      *transportError
 	)
 	if errors.As(err, &at) {
@@ -463,6 +554,10 @@ func workspaceFailureForLog(err error) string {
 		return fmt.Sprintf("%s: %s %d", refusal.step, refusal.service, refusal.code)
 	case errors.As(err, &notJSON):
 		return fmt.Sprintf("%s: an answer that is not JSON (HTTP %d)", step, notJSON.status)
+	case errors.As(err, &garbled):
+		return fmt.Sprintf("%s: an answer that could not be decoded (HTTP %d)", step, garbled.status)
+	case errors.As(err, &short):
+		return step + ": " + short.ours
 	case errors.As(err, &te):
 		if kind := workspaceNetworkKind(te); kind != "" {
 			return step + ": network error (" + kind + ")"
@@ -485,10 +580,9 @@ func workspaceStatus(resp map[string]interface{}, step string) error {
 	}
 	reason, _ := st["reason"].(string)
 	if !ok {
-		return workspaceStep(step, fmt.Errorf("no status code in the answer (its fields: %v)", workspaceFields(resp)))
+		return workspaceStep(step, &workspaceShort{ours: "no status code in the answer", theirs: fmt.Sprintf(" (its fields: %v)", workspaceFields(resp))})
 	}
-	return &workspaceRefusal{step: step, service: "status", code: int(code),
-		text: fmt.Sprintf("workspace %s: status %d %s", step, int(code), truncate(reason, 120))}
+	return &workspaceRefusal{step: step, service: "status", code: int(code), theirs: " " + truncate(reason, 120)}
 }
 
 // okcdnAnswerError turns an okcdn error object into an error: the code and
@@ -505,8 +599,7 @@ func okcdnAnswerError(resp map[string]interface{}, step string) error {
 		return &workspaceCaptchaError{step: step}
 	}
 	msg, _ := resp["error_msg"].(string)
-	return &workspaceRefusal{step: step, service: "okcdn error", code: int(code),
-		text: fmt.Sprintf("workspace %s: okcdn error %d: %s", step, int(code), truncate(msg, 120))}
+	return &workspaceRefusal{step: step, service: "okcdn error", code: int(code), theirs: ": " + truncate(msg, 120)}
 }
 
 // workspaceScalar reads a string or a number at the path as the text a form
@@ -608,6 +701,10 @@ func workspaceAttemptStatus(client tls_client.HttpClient, url, contentType strin
 
 	raw, err := io.ReadAll(httpResp.Body)
 	if err != nil {
+		if isBodyDecodeError(err) {
+			// The answer arrived; its body is not what its header says.
+			return nil, httpResp.StatusCode, &workspaceUndecodable{status: httpResp.StatusCode, err: err}
+		}
 		return nil, 0, &transportError{err} // the answer died on its way: the transport's too
 	}
 	var resp map[string]interface{}

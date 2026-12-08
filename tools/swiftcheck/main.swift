@@ -5684,7 +5684,8 @@ do {
           && rule.contains("switch dict[\"status\"] as? String {\n        case \"ok\":") && rule.contains("dict[\"link\"] as? String")
           && rule.contains("case \"captcha\":") && rule.contains("dict[\"message\"] as? String")
           && bridge.contains("case errors.As(err, &network):")
-          && bridge.contains("resp[\"status\"] = \"network\"\n\t\tresp[\"kind\"] = network.Kind\n\t\tresp[\"message\"] = err.Error()")
+          && bridge.contains("resp[\"status\"] = \"network\"\n\t\tresp[\"kind\"] = network.Kind\n\t\tresp[\"message\"] = proxy.WorkspaceFailureDetail(err)")
+          && bridge.components(separatedBy: "resp[\"message\"] = proxy.WorkspaceFailureDetail(err)\n\t\tresp[\"log\"] = proxy.WorkspaceFailureForLog(err)").count - 1 == 3
           && bridge.contains("var network *proxy.WorkspaceNetworkError")
           && rule.contains("case \"network\":") && rule.contains("dict[\"kind\"] as? String")
           && bridge.components(separatedBy: "resp[\"log\"] = proxy.WorkspaceFailureForLog(err)").count - 1 == 3
@@ -5699,6 +5700,26 @@ do {
     } else {
         check(false, "the rule has its one logLine(_:_:)")
     }
+
+    // — the probe before a connect: its failure's message is for the screen, its "log" for the log —
+    // A mint through a WorkSpace link fails with the service's own words behind
+    // ours in the message; the log file gets the bridge's "log", never the message.
+    let tm = source("VKTurnProxy/VKTurnProxy/TunnelManager.swift")
+    check(bridge.contains("func probeFailure(resp map[string]interface{}, err error) {\n\tresp[\"status\"] = \"error\"\n\tresp[\"message\"] = proxy.WorkspaceFailureDetail(err)\n\tresp[\"log\"] = err.Error()\n")
+          && bridge.contains("\t\t} else {\n\t\t\tprobeFailure(resp, err)\n\t\t}"),
+          "🚨 the probe answers a failed mint with a message for the screen and, apart from it, the error's own text for the log")
+    check(tm.contains("case error(message: String, log: String)")
+          && tm.contains("return .error(message: msg, log: dict[\"log\"] as? String ?? \"a probe error with no words for the log\")")
+          && tm.components(separatedBy: ".error(message: msg").count - 1 == 1,
+          "🚨 the app reads the probe's words for the log from \"log\" — and writes nothing of the message when there are none")
+    check(tm.contains("case .error(let msg, let logged):\n                    SharedLogger.shared.log(\"[AppDebug] VKAuth: probe error: \\(logged)\")\n                    errorMessage = \"Не удалось подключиться: \\(msg)\"")
+          && tm.contains("case .error(let msg, let logged):\n                    SharedLogger.shared.log(\"[AppDebug] pre-bootstrap: error: \\(logged)\")\n                    errorMessage = \"Не удалось подключиться: \\(msg)\"")
+          && tm.components(separatedBy: "case .error(let msg").count - 1 == 2
+          && !tm.contains("probe error: \\(msg)") && !tm.contains("pre-bootstrap: error: \\(msg)"),
+          "🚨 both places that meet a failed probe SHOW the message and LOG the words for the log — never the message")
+    check(tm.contains("log: \"wgProbeVKCreds invalid JSON (\\(jsonStr.count) characters)\")")
+          && tm.contains("ProbeResult.error(message: \"wgProbeVKCreds returned NULL\", log: \"wgProbeVKCreds returned NULL\")"),
+          "an answer of the bridge that is no JSON is said in the log by its length, not by its text")
 }
 
 print("")

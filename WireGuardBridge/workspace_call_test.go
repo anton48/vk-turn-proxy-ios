@@ -64,3 +64,21 @@ func TestWorkspaceCallAnswer(t *testing.T) {
 		})
 	}
 }
+
+// The probe's answer for a failed mint: "message" for the screen, "log" for
+// the log file — for an error of another front the two are its text; a dead
+// cookie is flagged.
+func TestProbeFailure(t *testing.T) {
+	plain := errors.New("vkcalls: something refused")
+	got := map[string]interface{}{}
+	probeFailure(got, plain)
+	if want := (map[string]interface{}{"status": "error", "message": plain.Error(), "log": plain.Error()}); !reflect.DeepEqual(got, want) {
+		t.Errorf("answer %v, want %v", got, want)
+	}
+	cookie := fmt.Errorf("the session was refused: %w", proxy.ErrCookieRejected)
+	got = map[string]interface{}{}
+	probeFailure(got, cookie)
+	if got["cookie_rejected"] != true || got["log"] != cookie.Error() || got["message"] != proxy.WorkspaceFailureDetail(cookie) {
+		t.Errorf("a dead cookie is answered %v", got)
+	}
+}

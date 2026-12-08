@@ -188,7 +188,7 @@ func createWorkspaceCall() (string, error) {
 
 	raw, _ := extractStrFromResp(resp, "join_link")
 	if raw == "" {
-		return "", workspaceStep(step, fmt.Errorf("no join link in the answer (its fields: %v)", workspaceFields(resp)))
+		return "", workspaceStep(step, &workspaceShort{ours: "no join link in the answer", theirs: fmt.Sprintf(" (its fields: %v)", workspaceFields(resp))})
 	}
 	link, code, err := workspaceLinkOf(raw)
 	if err != nil {
@@ -226,7 +226,8 @@ func workspaceLinkOf(raw string) (link, code string, err error) {
 	}
 	kind, code := parseCallLink(candidate)
 	if kind != callLinkWorkspace || code == "" || (bare && code != s) {
-		return "", "", fmt.Errorf("the answer's join link is not one this client reads as a WorkSpace call link (%d characters, host %q)", len(s), hostOf(candidate))
+		return "", "", &workspaceShort{ours: "the answer's join link is not one this client reads as a WorkSpace call link",
+			theirs: fmt.Sprintf(" (%d characters, host %q)", len(s), hostOf(candidate))}
 	}
 	return "https://" + workspaceCallsHost + "/join/" + code, code, nil
 }
