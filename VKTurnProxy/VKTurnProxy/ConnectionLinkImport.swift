@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 /// The root-level consumer for `vkturnproxy://` / `wdtt://` / `freeturn://` /
 /// `csqtt://` links, and the one place the confirmation wording and the apply
@@ -24,6 +25,8 @@ struct ConnectionLinkImporter: View {
     @State private var resultTitle = ""
     @State private var resultMessage: String?
     @State private var showResult = false
+    /// One look-again is under way — see `lookAgainLater()`.
+    @State private var lookAgainPending = false
 
     var body: some View {
         // An invisible, inert layer: it exists to host the alerts and to be the
@@ -37,12 +40,14 @@ struct ConnectionLinkImporter: View {
         // layer from swallowing taps on the scroll view's empty space.
         // *(Review-raised twice: 3d7b9953, 63f25071.)*
         //
-        // 🚫 NOT moved to the `WindowGroup` beside `KeyboardDismisser`, which was
-        // the other half of that suggestion: presenting over a PUSHED screen,
-        // over a cold launch, and chained confirm → result are all measured
-        // working from here (simulator, 2026-08-22), and moving verified
-        // structure on a theory buys nothing. ⚠️ The residual is simulator vs
-        // DEVICE, which neither placement addresses.
+        // 🚨 MOUNTED AT THE `WindowGroup`, beside `KeyboardDismisser` — never
+        // on a page of the navigation. A view presents its alert only while it
+        // is ON SCREEN: on the navigation's root page this layer disappeared
+        // with the page whenever a screen was pushed; the queue's `onChange`
+        // still ran, the link was taken and `showConfirm` raised — and nothing
+        // was shown until the user came back to the main screen (measured in
+        // the simulator and seen on a phone, 2026-12-08). At the window it is
+        // on screen for as long as the app's scene is.
         Color.clear
             .allowsHitTesting(false)
             .alert("Import Connection Link?", isPresented: $showConfirm, presenting: pending) { link in
@@ -126,6 +131,12 @@ struct ConnectionLinkImporter: View {
         // tapped in a row are all acted on in order instead of all but the last
         // being overwritten in silence. *(User-caught, 63f25071 follow-up.)*
         guard !showConfirm, !showResult else { return }
+        // 🚨 AND NOT OVER SOMEBODY ELSE'S SHEET OR ALERT. From the window this
+        // layer can present over ANY screen — and a presentation raised from
+        // here while a sheet of a screen below is up CLOSES that sheet first
+        // (a VK login half-way through, measured). The link stays parked, as
+        // it does under this view's own alerts, and is looked at again.
+        guard !Self.anotherPresentationIsUp() else { lookAgainLater(); return }
         // 🚨 THIS VIEW'S @State DOES NOT OUTLIVE ITS IDENTITY, AND THE INBOX
         // DOES. If a previous importer was torn down mid-transaction — the
         // NavigationView host re-rendering does exactly that — the inbox is
@@ -150,6 +161,31 @@ struct ConnectionLinkImporter: View {
             showResult = true
         }
     }
+}
+
+extension ConnectionLinkImporter {
+    /// A sheet or an alert is up in one of the app's windows. Asked only after
+    /// the guard on this view's own two alerts, so what it finds is another's.
+    static func anotherPresentationIsUp() -> Bool {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .flatMap { $0.windows }
+            .contains { $0.rootViewController?.presentedViewController != nil }
+    }
+
+    /// Nothing tells this view that another view's sheet has closed, so a link
+    /// parked under one is looked at again after a moment — ONE look at a
+    /// time, and only while there is a link to show.
+    private func lookAgainLater() {
+        guard !lookAgainPending, !inbox.queued.isEmpty else { return }
+        lookAgainPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.lookAgainDelay) {
+            lookAgainPending = false
+            consume()
+        }
+    }
+
+    static let lookAgainDelay: TimeInterval = 0.5
 }
 
 /// The confirmation wording, the alert titles and the apply step, in one place

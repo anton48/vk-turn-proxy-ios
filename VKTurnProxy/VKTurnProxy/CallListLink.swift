@@ -286,7 +286,12 @@ enum CallListRules {
             text += " Turns \"Use VK account (cookie) auth\" \(v ? "ON" : "OFF")."
         }
         if imp.vkAuth ?? currentVKAuth {
-            text += " With that switch on, your signed-in VK account joins these calls — import call links only from someone you trust."
+            // The switch is NAMED in whichever sentence speaks of it: «that
+            // switch» stands only right behind the «Turns …» sentence, which
+            // is said only when the link changes the switch. With the switch
+            // already on, nothing above has named it.
+            let lead = currentVKAuth ? "\"Use VK account (cookie) auth\" is on:" : "With that switch on,"
+            text += " \(lead) your signed-in VK account joins these calls — import call links only from someone you trust."
         }
         if imp.workspace > 0 {
             text += " " + workspaceNote(imp.workspace, of: n)

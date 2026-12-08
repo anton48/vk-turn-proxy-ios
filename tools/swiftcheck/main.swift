@@ -3280,6 +3280,66 @@ do {
           && content.contains("ConnectionLinkPrompt.importedTitle"),
           "…the paste path goes through the shared apply AND the shared title — sharing only "
           + "the wording is what let the apply step drift")
+
+    // WHERE the importer is mounted (2026-12-08). On the navigation's root page
+    // it went off screen with the page whenever a screen was pushed: the link
+    // was taken, the flag raised, and no alert was presented until the user
+    // came back — a link tapped with Settings open "did nothing".
+    let app = codeWithoutComments("VKTurnProxy/VKTurnProxy/VKTurnProxyApp.swift")
+    check(countIn(app, ".background(ConnectionLinkImporter())") == 1
+          && inOrder(app, ["WindowGroup {", "ContentView()", ".onOpenURL { url in", ".background(ConnectionLinkImporter())"]),
+          "🚨 the consumer of tapped links is mounted ONCE, at the WINDOW, beside the hook that "
+          + "parks them — there it is on screen whatever screen is pushed")
+    check(!content.contains("ConnectionLinkImporter"),
+          "🚨 …and on NO page of the navigation: a page that is off screen presents no alert, "
+          + "so the prompt of a link tapped with Settings open waited for the main screen")
+
+    // From the window it CAN present over anything — so it must not: raised
+    // while a sheet of a screen below is up, its alert closes that sheet.
+    let theWait = "guard !Self.anotherPresentationIsUp() else { lookAgainLater(); return }"
+    if let consume = bodyOf("private func consume() {") {
+        check(countIn(consume, theWait) == 1
+              && inOrder(consume, [theGuard, theWait, "inbox.recoverIfAbandoned()", theTake]),
+              "🚨 a link is not taken while somebody else's sheet or alert is up — it stays "
+              + "parked, untouched, and is looked at again; asked BEHIND the guard on this "
+              + "view's own alerts, so what the window shows then is another's")
+    } else {
+        check(false, "could not find consume() — the wait check would be vacuous")
+    }
+    if let up = bodyOf("static func anotherPresentationIsUp() -> Bool {") {
+        check(inOrder(up, ["UIApplication.shared.connectedScenes", "as? UIWindowScene", ".windows",
+                           ".contains { $0.rootViewController?.presentedViewController != nil }"]),
+              "…asked of the app's own windows: is anything presented from a root controller")
+    } else {
+        check(false, "could not find anotherPresentationIsUp()")
+    }
+    if let again = bodyOf("private func lookAgainLater() {") {
+        check(countIn(again, "consume()") == 1
+              && inOrder(again, ["guard !lookAgainPending, !inbox.queued.isEmpty else { return }",
+                                 "lookAgainPending = true",
+                                 "DispatchQueue.main.asyncAfter(deadline: .now() + Self.lookAgainDelay) {",
+                                 "lookAgainPending = false", "consume()"]),
+              "🚨 a parked link is looked at again after a moment — ONE look at a time, only "
+              + "while a link is queued, and the mark is cleared BEFORE the look so that a link "
+              + "still parked arms the next one")
+    } else {
+        check(false, "could not find lookAgainLater()")
+    }
+
+    // The VK login sheet of Settings is offered by the switch's own setter — the
+    // USER's flip. A watch on the stored value fired for an import's write too,
+    // while the import's receipt alert was going up: both were lost.
+    let toggle: String = {
+        guard let a = content.range(of: "Toggle(\"Use VK account (cookie) auth\", isOn: Binding("),
+              let z = content.range(of: "}))", range: a.upperBound..<content.endIndex) else { return "" }
+        return String(content[a.lowerBound..<z.upperBound])
+    }()
+    check(inOrder(toggle, ["get: { vkAuthEnabled }", "set: { on in", "vkAuthEnabled = on",
+                           "if on && !VKCookieStore.isValid() {", "showVKAuthLogin = true"]),
+          "🚨 turning the cookie switch on BY HAND offers the VK login when none is saved")
+    check(!content.contains(".onChange(of: vkAuthEnabled)") && countIn(content, "showVKAuthLogin = true") == 2,
+          "🚨 …and nothing else does but the \"Log in to VK…\" row: an import that turns the "
+          + "switch on raises its own receipt, and two presentations raised at once show neither")
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -5223,6 +5283,17 @@ do {
     check(!msg(nil, false).contains("Turns") && !msg(nil, false).contains(trust)
           && !msg(false, false).contains("Turns") && !msg(false, false).contains(trust),
           "with cookie auth staying off neither is said")
+    // «that switch» needs the sentence that names the switch right in front of
+    // it — and that sentence is said only when the link CHANGES the switch.
+    let that = "With that switch on, " + trust
+    let named = "\"Use VK account (cookie) auth\" is on: " + trust
+    check(msg(true, false).contains("Turns \"Use VK account (cookie) auth\" ON. " + that) && !msg(true, false).contains(" is on:"),
+          "behind the sentence that turns the switch on, «that switch» is the one just named")
+    check(msg(nil, true).contains(named) && msg(true, true).contains(named)
+          && !msg(nil, true).contains("that switch") && !msg(true, true).contains("that switch"),
+          "🚨 with the switch already on nothing above has named it — the account sentence names it itself")
+    check(source("VKTurnProxy/VKTurnProxy/ContentView.swift").contains("Toggle(\"Use VK account (cookie) auth\", isOn:"),
+          "…by the very label the switch carries in Settings")
     check(CallListRules.receipt(new: 2, old: 5) == "VK call links replaced: 2 now (5 before). No server was added or changed. Reconnect to use them.",
           "the receipt gives both counts and says a reconnect is needed")
 

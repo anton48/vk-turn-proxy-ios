@@ -68,6 +68,15 @@ struct VKTurnProxyApp: App {
                 // doesn't reach the empty space inside Form/List, so this is
                 // attached once here for every screen instead.
                 .background(KeyboardDismisser())
+                // The consumer of the links parked above, with its two alerts.
+                // 🚨 HERE, AT THE WINDOW, AND NOT ON A PAGE OF THE NAVIGATION:
+                // SwiftUI presents no alert from a view that is off screen, and
+                // the navigation's root page is off screen whenever a screen is
+                // pushed over it — the prompt of a link tapped with Settings
+                // open waited for the user to leave Settings. Outside
+                // `ContentView` it is also out of reach of that view's
+                // re-renders. → ConnectionLinkImport.swift.
+                .background(ConnectionLinkImporter())
         }
     }
 }

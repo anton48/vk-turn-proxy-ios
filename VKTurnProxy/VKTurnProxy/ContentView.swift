@@ -112,10 +112,11 @@ struct ContentView: View {
                     tunnel.onVKLoginResult(result)
                 }
             }
-            // The root consumer for tapped vkturnproxy:// links. A separate
-            // view so that its inbox observation cannot re-render this body.
-            // → ConnectionLinkImport.swift.
-            .background(ConnectionLinkImporter())
+            // 🚫 The consumer of tapped links is NOT mounted on this page, nor
+            // on any other page of the navigation: a page that is not on screen
+            // presents no alert, so a link tapped while Settings was open got no
+            // prompt until the user came back here. It sits beside this view in
+            // the `WindowGroup` → VKTurnProxyApp.swift, ConnectionLinkImport.swift.
         }
     }
 
@@ -659,7 +660,24 @@ struct SettingsView: View {
             // VK Account Auth (non-anonymous cookie path). Default OFF. When ON,
             // GetVKCreds uses ONLY the logged-in cookie (no anonymous fallback).
             Section {
-                Toggle("Use VK account (cookie) auth", isOn: $vkAuthEnabled)
+                // 🚨 The login is offered when the USER turns the switch on —
+                // hooked HERE, at the switch, not on the stored value. A link's
+                // import writes the same value while its receipt alert goes up,
+                // and two presentations raised in one update show NEITHER: the
+                // receipt was lost and no login came up (simulator, 2026-12-08).
+                // Whoever else turns the switch on leaves the login to the row
+                // below and to Connect.
+                //
+                // Non-destructive: the stored Connections value is NOT clamped
+                // here — the cap is applied to the EFFECTIVE count at connect.
+                Toggle("Use VK account (cookie) auth", isOn: Binding(
+                    get: { vkAuthEnabled },
+                    set: { on in
+                        vkAuthEnabled = on
+                        if on && !VKCookieStore.isValid() {
+                            showVKAuthLogin = true
+                        }
+                    }))
 
                 if vkAuthEnabled {
                     HStack {
@@ -874,15 +892,9 @@ struct SettingsView: View {
         } message: {
             Text("Removes the stored VK session cookies. You'll need to log in again to use VK account auth.")
         }
-        // Keep the session-status row fresh; auto-present login on first enable.
+        // Keep the session-status row fresh. (The login on first enable is
+        // offered by the switch's own setter above.)
         .onAppear { refreshVKCookieInfo() }
-        .onChange(of: vkAuthEnabled) { enabled in
-            // Non-destructive: do NOT clamp the stored Connections value — the cap
-            // is applied to the EFFECTIVE conn count at connect (see ContentView).
-            if enabled && !VKCookieStore.isValid() {
-                showVKAuthLogin = true
-            }
-        }
         // Result alert — shared across export/import/reset success and
         // error paths since the message is what differs, not the
         // presentation. Dismiss is just OK.
