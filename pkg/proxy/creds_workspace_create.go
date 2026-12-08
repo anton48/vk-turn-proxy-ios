@@ -47,8 +47,42 @@ import (
 // its link (https://calls.myteam.mail.ru/join/<code>). No login and no cookie
 // is involved; the cookie switch does not concern it. Nothing of a token, and
 // nothing of the join code but its length, reaches the log or an error. A
-// captcha asked on the way is ErrWorkspaceCaptcha (errors.Is).
+// captcha asked on the way is ErrWorkspaceCaptcha (errors.Is); a failure of the
+// network's own — no answer of the service was read — is a
+// *WorkspaceNetworkError (errors.As).
+//
+// Every failed exit is SAID in the log, here and once. A creation that never
+// reached its call used to return its error to the app and leave no line: a
+// press with no network ended the log at the client's rotation, as if it were
+// still under way.
 func CreateWorkspaceCall() (string, error) {
+	link, err := createWorkspaceCall()
+	if err == nil {
+		return link, nil
+	}
+	if isNetworkClassError(err) {
+		err = &WorkspaceNetworkError{Kind: networkErrorKind(err), Err: err}
+	}
+	log.Printf("workspace: no call link was obtained — %v", err)
+	return "", err
+}
+
+// WorkspaceNetworkError is a creation that failed at the NETWORK's level: no
+// name, no route, a reset, a timeout — whatever the transport itself returned
+// with no answer of the service read. The app says such a failure in words of
+// its own, with Kind in them; Error is the failure's own text, unchanged.
+//
+// 🚫 Decided by isNetworkClassError — by where the error was BORN, never by its
+// words: a refusal of the service that only QUOTES "no such host" is not one.
+type WorkspaceNetworkError struct {
+	Kind string // a few words for a person: "no such host", "i/o timeout"
+	Err  error
+}
+
+func (e *WorkspaceNetworkError) Error() string { return e.Err.Error() }
+func (e *WorkspaceNetworkError) Unwrap() error { return e.Err }
+
+func createWorkspaceCall() (string, error) {
 	const step = "create (vchat.startConversation)"
 	name := generateName()
 	log.Printf("workspace: creating a call — guest name: %s", name)

@@ -13,18 +13,26 @@ import (
 )
 
 // What the app reads from wgCreateWorkspaceCall: a link under "ok", a captcha
-// told as one (by its type, never by its words), everything else an error in
-// the error's own words.
+// and the network's own failure each told as one (by its type, never by its
+// words), everything else an error in the error's own words.
 func TestWorkspaceCallAnswer(t *testing.T) {
 	// A captcha as the WorkSpace front says one: something that IS the
 	// front's sentinel, whatever its words.
 	captcha := fmt.Errorf("workspace create (vchat.startConversation): %w", proxy.ErrWorkspaceCaptcha)
+	// The network's own failure as the creation says one, wrapped once more on
+	// its way as any error may be.
+	noHost := fmt.Errorf("on its way: %w", &proxy.WorkspaceNetworkError{Kind: "no such host",
+		Err: errors.New(`workspace step1 (auth/guest): Post "https://api.example.invalid/x": dial tcp: lookup api.example.invalid: no such host`)})
 	cases := []struct {
 		name string
 		link string
 		err  error
 		want map[string]interface{}
 	}{
+		{"the network's own failure", "", noHost,
+			map[string]interface{}{"status": "network", "kind": "no such host", "message": noHost.Error()}},
+		{"words that only speak of the network", "", errors.New("workspace step1 (auth/guest): status 50000 no such host upstream"),
+			map[string]interface{}{"status": "error", "message": "workspace step1 (auth/guest): status 50000 no such host upstream"}},
 		{"a link", "https://calls.myteam.mail.ru/join/AbCdEf-0123_xyzXYZ", nil,
 			map[string]interface{}{"status": "ok", "link": "https://calls.myteam.mail.ru/join/AbCdEf-0123_xyzXYZ"}},
 		{"a captcha", "", captcha,

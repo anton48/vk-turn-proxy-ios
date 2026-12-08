@@ -1219,16 +1219,26 @@ func wgProbeVKCreds(linkID, vkHostIPsJSON, savedSID, savedKey, savedToken1, save
 //
 //	{"status":"ok","link":"https://calls.myteam.mail.ru/join/<code>"}
 //	{"status":"captcha","message":"…"}   the service asked for a captcha
+//	{"status":"network","kind":"…","message":"…"}
+//	                                     the network's own failure — no answer was read;
+//	                                     kind is a few words for a person
 //	{"status":"error","message":"…"}     anything else, in the error's own words
 func workspaceCallAnswer(create func() (string, error)) string {
 	resp := map[string]interface{}{}
 	link, err := create()
+	var network *proxy.WorkspaceNetworkError
 	switch {
 	case err == nil:
 		resp["status"] = "ok"
 		resp["link"] = link
 	case errors.Is(err, proxy.ErrWorkspaceCaptcha):
 		resp["status"] = "captcha"
+		resp["message"] = err.Error()
+	case errors.As(err, &network):
+		// By the error's TYPE, as a captcha is — the words of a refusal may
+		// speak of the network too.
+		resp["status"] = "network"
+		resp["kind"] = network.Kind
 		resp["message"] = err.Error()
 	default:
 		resp["status"] = "error"

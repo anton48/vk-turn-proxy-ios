@@ -417,3 +417,74 @@ func TestWorkspaceCreateHangsUpWhenTheRepeatIsRefused(t *testing.T) {
 		t.Error("the refused repeat behind a lost answer is not said")
 	}
 }
+
+// A creation that never reaches its call — the network gave no answer to the
+// guest's very first request — is the NETWORK's failure, told by its type with
+// a kind a person can read, and it is SAID in the log: the app's press with no
+// network used to end the log at the client's rotation and nothing more.
+func TestWorkspaceCreateWithNoNetworkIsToldAsTheNetworksAndSaid(t *testing.T) {
+	f := newFakeWorkspaceForCreate(t)
+	logged := captureLog(t)
+	f.cut[wsKeyGuest] = 2 // the first sending and its repeat: no answer is ever read
+
+	link, err := CreateWorkspaceCall()
+	if err == nil || link != "" {
+		t.Fatalf("a creation with no network gave a link of %d characters, err %v", len(link), err)
+	}
+	var network *WorkspaceNetworkError
+	if !errors.As(err, &network) {
+		t.Fatalf("the failure is not told as the network's own: %T %v", err, err)
+	}
+	if network.Kind == "" || network.Kind != networkErrorKind(network.Err) {
+		t.Errorf("the kind is %q, the failure's own kind is %q", network.Kind, networkErrorKind(network.Err))
+	}
+	if !strings.Contains(err.Error(), "workspace step1 (auth/guest)") || err.Error() != network.Err.Error() {
+		t.Errorf("the failure's own text was changed: %q, inside %q", err.Error(), network.Err.Error())
+	}
+	if !isNetworkClassError(err) {
+		t.Error("the mark hides the transport's own error from the rule that reads it")
+	}
+	for _, k := range f.keys() {
+		if k != wsKeyGuest {
+			t.Errorf("a request went out behind a first step that got no answer: %v", f.keys())
+			break
+		}
+	}
+	said := logged()
+	if strings.Count(said, "workspace: no call link was obtained — ") != 1 || !strings.Contains(said, "workspace: no call link was obtained — "+err.Error()) {
+		t.Errorf("the failure is not said once, in its own words; the log:\n%s", said)
+	}
+}
+
+// A refusal of the service is not the network's failure, whatever its words —
+// here an answer of step 1 that QUOTES a network error — and it is said in the
+// log all the same. A captcha keeps its own type.
+func TestWorkspaceCreateRefusalThatQuotesTheNetworkIsNotTheNetworks(t *testing.T) {
+	f := newFakeWorkspaceForCreate(t)
+	logged := captureLog(t)
+	f.answers[wsKeyGuest] = `{"status":{"code":50000,"reason":"dial tcp: lookup upstream: no such host; connection reset by peer"}}`
+
+	_, err := CreateWorkspaceCall()
+	if err == nil {
+		t.Fatal("a refused first step gave a link")
+	}
+	var network *WorkspaceNetworkError
+	if errors.As(err, &network) {
+		t.Errorf("a refusal that quotes the network is told as the network's own: %v", err)
+	}
+	if got := strings.Count(logged(), "workspace: no call link was obtained — "+err.Error()); got != 1 {
+		t.Errorf("the refusal is said %d times in the log, want once", got)
+	}
+}
+
+// A created call says nothing of a failure.
+func TestWorkspaceCreateThatSucceedsSaysNoFailure(t *testing.T) {
+	newFakeWorkspaceForCreate(t)
+	logged := captureLog(t)
+	if _, err := CreateWorkspaceCall(); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(logged(), "no call link was obtained") {
+		t.Error("a created call is said as a failure")
+	}
+}

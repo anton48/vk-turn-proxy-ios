@@ -618,7 +618,7 @@ struct SettingsView: View {
                 if !wsCreator.status.isEmpty {
                     Text(wsCreator.status)
                         .font(.caption2)
-                        .foregroundColor(.secondary)
+                        .foregroundColor(wsCreator.statusIsWarning ? .orange : .secondary)
                 }
                 Text("Creates a new VK WorkSpace call as a guest — no VK account is used — and puts its link at the top of the field above. With “Use VK account (cookie) auth” off, the next connect joins that call as a guest.")
                     .font(.caption2)

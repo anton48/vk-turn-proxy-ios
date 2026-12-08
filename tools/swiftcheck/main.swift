@@ -5463,6 +5463,13 @@ do {
           "an ok answer with no link is refused")
     check(WorkspaceCallCreation.outcome(bridgeAnswer: answer(["status": "captcha", "message": "workspace create: a captcha is asked"])) == .captcha,
           "a captcha answer is a captcha, whatever its words")
+    let raw = "workspace step1 (auth/guest): Post \"https://api.example.invalid/x\": dial tcp: lookup api.example.invalid: no such host"
+    check(WorkspaceCallCreation.outcome(bridgeAnswer: answer(["status": "network", "kind": " no such host ", "message": " \(raw)\n"]))
+            == .network(kind: "no such host", detail: raw)
+          && WorkspaceCallCreation.outcome(bridgeAnswer: answer(["status": "network"])) == .network(kind: "", detail: ""),
+          "🚨 the network's own failure is read as that — its kind and the library's text, each trimmed")
+    check(WorkspaceCallCreation.outcome(bridgeAnswer: answer(["status": "error", "message": raw])) == .failed(raw),
+          "an error whose WORDS speak of the network is an error: the status says whose failure it is")
     check(WorkspaceCallCreation.outcome(bridgeAnswer: answer(["status": "error", "message": " workspace step1 (auth/guest): status 40000 \n"]))
             == .failed("workspace step1 (auth/guest): status 40000")
           && WorkspaceCallCreation.outcome(bridgeAnswer: answer(["status": "error"])) == .failed("no reason was given")
@@ -5497,7 +5504,35 @@ do {
           && WorkspaceCallCreation.apply(.failed("why"), to: [vk], cookieAuth: false)
             == WorkspaceCallCreation.Applied(list: nil, status: "No call link was obtained: why"),
           "a captcha and a failure change no list and say what happened — a failure as a link not obtained, never as a call not created")
+    let noNetwork = WorkspaceCallCreation.apply(.network(kind: "no such host", detail: raw), to: [vk], cookieAuth: false)
+    check(noNetwork == WorkspaceCallCreation.Applied(list: nil, status: "No call link was obtained: a network error (no such host). Check the connection and try again.\n" + raw)
+          && WorkspaceCallCreation.apply(.network(kind: "", detail: ""), to: [vk], cookieAuth: true)
+            == WorkspaceCallCreation.Applied(list: nil, status: "No call link was obtained: a network error. Check the connection and try again."),
+          "🚨 the network's failure is said in words first — the kind in them, the library's text on a line behind — and changes no list")
     check(WorkspaceCallCreation.creatingStatus == "Creating a VK WorkSpace call…", "the line while a creation is under way")
+
+    // — a press that added no link does not look like one that did —
+    check(!WorkspaceCallCreation.apply(created, to: [vk], cookieAuth: false).isWarning
+          && !WorkspaceCallCreation.apply(created, to: [vk], cookieAuth: true).isWarning,
+          "the line of a created call is no warning, with the cookie switch off or on")
+    for (what, outcome) in [("a captcha", WorkspaceCallCreation.Outcome.captcha), ("a failure", .failed("why")),
+                            ("the network's failure", .network(kind: "no such host", detail: raw)),
+                            ("a link that is in the list already", .created(link: vk))] {
+        check(WorkspaceCallCreation.apply(outcome, to: [vk], cookieAuth: false).isWarning,
+              "🚨 a press that added no link is a WARNING, not the quiet line of a created call: \(what)")
+    }
+
+    // — the press and its outcome are lines of the log —
+    let made = WorkspaceCallCreation.apply(created, to: [vk], cookieAuth: false)
+    check(WorkspaceCallCreation.pressLogLine == "[UI] user pressed Get WorkSpace call URL", "a press that begins a creation has its line of the log")
+    check(WorkspaceCallCreation.logLine(made) == "[UI] Get WorkSpace call URL: Call created and added as the first link. The next connect joins it as a guest."
+          && !WorkspaceCallCreation.logLine(made).contains(code) && !WorkspaceCallCreation.logLine(made).contains("calls.myteam"),
+          "🚨 a created call is a line of the log that carries nothing of its link")
+    check(WorkspaceCallCreation.logLine(noNetwork)
+            == "[UI] Get WorkSpace call URL: No call link was obtained: a network error (no such host). Check the connection and try again. — " + raw
+          && !WorkspaceCallCreation.logLine(noNetwork).contains("\n")
+          && WorkspaceCallCreation.logLine(WorkspaceCallCreation.Applied(list: nil, status: "a\r\nb\n\nc")) == "[UI] Get WorkSpace call URL: a — b — c",
+          "🚨 a failure is a line of the log in the screen's own words — ONE line, whatever line breaks the words carry")
 
     // — where it is plugged in —
     // — one creation at a time, and its outcome against the STORED list —
@@ -5509,20 +5544,24 @@ do {
     let d = freshDefaults("swiftcheck.workspace.call")
     d.set(vk, forKey: CallListRules.vkLinkKey)
     let ws2 = "https://calls.myteam.mail.ru/join/\(code)-second"
-    check(WorkspaceCallCreation.store(created, in: d) == "Call created and added as the first link. The next connect joins it as a guest."
+    let stored = WorkspaceCallCreation.store(created, in: d)
+    check(stored.status == "Call created and added as the first link. The next connect joins it as a guest." && !stored.isWarning
           && d.string(forKey: CallListRules.vkLinkKey) == ws + "\n" + vk,
           "an outcome is carried out against the stored list: the made link first, with the switch off")
-    check(WorkspaceCallCreation.store(.created(link: ws2), in: d) == "Call created and added as the first link. The next connect joins it as a guest."
+    check(WorkspaceCallCreation.store(.created(link: ws2), in: d).status == "Call created and added as the first link. The next connect joins it as a guest."
           && d.string(forKey: CallListRules.vkLinkKey) == ws2 + "\n" + ws + "\n" + vk,
           "🚨 a second outcome reads the list as it is THEN: the link stored meanwhile stays, under the new one")
     d.set(true, forKey: CallListRules.vkAuthKey)
-    check(WorkspaceCallCreation.store(.created(link: ws2 + "x"), in: d) == "Call created and added as the first link. It is not used while “Use VK account (cookie) auth” is on.",
+    check(WorkspaceCallCreation.store(.created(link: ws2 + "x"), in: d).status == "Call created and added as the first link. It is not used while “Use VK account (cookie) auth” is on.",
           "the cookie switch is read from the store at that moment too")
     let before = d.string(forKey: CallListRules.vkLinkKey)
-    check(WorkspaceCallCreation.store(.failed("why"), in: d) == "No call link was obtained: why"
-          && WorkspaceCallCreation.store(.captcha, in: d) == "VK asked for a captcha before creating the call. Try again later or from another network."
+    let failedStored = WorkspaceCallCreation.store(.failed("why"), in: d)
+    let networkStored = WorkspaceCallCreation.store(.network(kind: "no such host", detail: raw), in: d)
+    check(failedStored.status == "No call link was obtained: why" && failedStored.isWarning
+          && WorkspaceCallCreation.store(.captcha, in: d).status == "VK asked for a captcha before creating the call. Try again later or from another network."
+          && networkStored == noNetwork && networkStored.isWarning
           && d.string(forKey: CallListRules.vkLinkKey) == before,
-          "a failure and a captcha leave the stored list as it was")
+          "a failure, the network's failure and a captcha leave the stored list as it was, and what comes back says they are warnings")
 
     // — where it is plugged in —
     let cv = source("VKTurnProxy/VKTurnProxy/ContentView.swift")
@@ -5531,15 +5570,25 @@ do {
                             "guard operation.begin() else { return }",
                             "creating = true",
                             "status = WorkspaceCallCreation.creatingStatus",
+                            "statusIsWarning = false",
+                            "say(WorkspaceCallCreation.pressLogLine)",
                             "Task { @MainActor in",
                             "let outcome = await WorkspaceCallsAPI.createCall()",
-                            "status = WorkspaceCallCreation.store(outcome, in: .standard)",
+                            "let applied = WorkspaceCallCreation.store(outcome, in: .standard)",
+                            "status = applied.status",
+                            "statusIsWarning = applied.isWarning",
+                            "say(WorkspaceCallCreation.logLine(applied))",
                             "operation.end()",
                             "creating = false"])
           && creator.components(separatedBy: "operation.begin()").count - 1 == 1
           && creator.components(separatedBy: "WorkspaceCallsAPI.createCall()").count - 1 == 1
           && creator.contains("static let shared = WorkspaceCallCreator()") && creator.contains("private init() {}"),
           "🚨 the lock is taken at the press, before anything is awaited, in the app's one creator; the outcome is stored and the lock let go at the end")
+    check(creator.contains("@Published private(set) var statusIsWarning = false")
+          && creator.contains("    private func say(_ line: String) {\n        NSLog(\"%@\", line)\n        SharedLogger.shared.log(line)\n    }")
+          && creator.components(separatedBy: "say(").count - 1 == 3
+          && creator.components(separatedBy: "statusIsWarning = ").count - 1 == 3,
+          "🚨 the creator publishes whether its line is a warning — cleared at a press, set from the outcome — and writes the press and the outcome to the log file")
     check(!cv.contains("WorkspaceCallsAPI.createCall()") && !cv.contains("WorkspaceCallCreation.Operation")
           && !cv.contains("wsCallCreating") && !cv.contains("@State private var wsCall")
           && cv.contains("@ObservedObject private var wsCreator = WorkspaceCallCreator.shared"),
@@ -5551,8 +5600,9 @@ do {
         check(button.upperBound == label.lowerBound
               && control.hasPrefix("\n                }\n                .disabled(wsCreator.creating)\n")
               && control.contains("if !wsCreator.status.isEmpty {\n                    Text(wsCreator.status)")
+              && control.contains("Text(wsCreator.status)\n                        .font(.caption2)\n                        .foregroundColor(wsCreator.statusIsWarning ? .orange : .secondary)\n")
               && !control.contains("VKCallCreationGate") && !control.contains("vkCookieInfo"),
-              "the control presses the creator, is off only while a creation is under way — no login gates it — and shows the creator's line")
+              "the control presses the creator, is off only while a creation is under way — no login gates it — and shows the creator's line, orange when it is a warning")
     } else {
         check(false, "the \"Get WorkSpace call URL\" control is on the settings screen and presses the creator")
     }
@@ -5598,8 +5648,12 @@ do {
     let rule = source("VKTurnProxy/VKTurnProxy/WorkspaceCallCreation.swift")
     check(bridge.contains("resp[\"status\"] = \"ok\"\n\t\tresp[\"link\"] = link") && bridge.contains("case errors.Is(err, proxy.ErrWorkspaceCaptcha):\n\t\tresp[\"status\"] = \"captcha\"")
           && rule.contains("switch dict[\"status\"] as? String {\n        case \"ok\":") && rule.contains("dict[\"link\"] as? String")
-          && rule.contains("case \"captcha\":") && rule.contains("dict[\"message\"] as? String"),
-          "🚨 the two sides exchange the same words: status ok / captcha, link, message")
+          && rule.contains("case \"captcha\":") && rule.contains("dict[\"message\"] as? String")
+          && bridge.contains("case errors.As(err, &network):")
+          && bridge.contains("resp[\"status\"] = \"network\"\n\t\tresp[\"kind\"] = network.Kind\n\t\tresp[\"message\"] = err.Error()")
+          && bridge.contains("var network *proxy.WorkspaceNetworkError")
+          && rule.contains("case \"network\":") && rule.contains("dict[\"kind\"] as? String"),
+          "🚨 the two sides exchange the same words: status ok / captcha / network, link, kind, message — the network's failure told by its TYPE")
 }
 
 print("")

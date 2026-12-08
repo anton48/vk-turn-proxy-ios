@@ -22,6 +22,10 @@ final class WorkspaceCallCreator: ObservableObject {
     @Published private(set) var creating = false
     /// The line under the control: the creation under way, then its outcome.
     @Published private(set) var status = ""
+    /// That line is a WARNING — the press added no link (no network, a
+    /// captcha, a refusal). Drawn like the line of a created call it was not
+    /// seen at all.
+    @Published private(set) var statusIsWarning = false
 
     private var operation = WorkspaceCallCreation.Operation()
 
@@ -34,11 +38,24 @@ final class WorkspaceCallCreator: ObservableObject {
         guard operation.begin() else { return }
         creating = true
         status = WorkspaceCallCreation.creatingStatus
+        statusIsWarning = false
+        say(WorkspaceCallCreation.pressLogLine)
         Task { @MainActor in
             let outcome = await WorkspaceCallsAPI.createCall()
-            status = WorkspaceCallCreation.store(outcome, in: .standard)
+            let applied = WorkspaceCallCreation.store(outcome, in: .standard)
+            status = applied.status
+            statusIsWarning = applied.isWarning
+            say(WorkspaceCallCreation.logLine(applied))
             operation.end()
             creating = false
         }
+    }
+
+    /// The press and what it came to are lines of the log: the screen that
+    /// showed the outcome may be gone, and a log that ends at Go's last line
+    /// does not tell a failure that returned from a creation still under way.
+    private func say(_ line: String) {
+        NSLog("%@", line)
+        SharedLogger.shared.log(line)
     }
 }
