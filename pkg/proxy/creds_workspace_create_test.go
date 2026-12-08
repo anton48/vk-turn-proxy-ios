@@ -435,8 +435,8 @@ func TestWorkspaceCreateWithNoNetworkIsToldAsTheNetworksAndSaid(t *testing.T) {
 	if !errors.As(err, &network) {
 		t.Fatalf("the failure is not told as the network's own: %T %v", err, err)
 	}
-	if network.Kind == "" || network.Kind != networkErrorKind(network.Err) {
-		t.Errorf("the kind is %q, the failure's own kind is %q", network.Kind, networkErrorKind(network.Err))
+	if network.Kind == "" || network.Kind != workspaceNetworkKind(network.Err) {
+		t.Errorf("the kind is %q, the failure's own kind is %q", network.Kind, workspaceNetworkKind(network.Err))
 	}
 	if !strings.Contains(err.Error(), "workspace step1 (auth/guest)") || err.Error() != network.Err.Error() {
 		t.Errorf("the failure's own text was changed: %q, inside %q", err.Error(), network.Err.Error())
@@ -451,8 +451,9 @@ func TestWorkspaceCreateWithNoNetworkIsToldAsTheNetworksAndSaid(t *testing.T) {
 		}
 	}
 	said := logged()
-	if strings.Count(said, "workspace: no call link was obtained — ") != 1 || !strings.Contains(said, "workspace: no call link was obtained — "+err.Error()) {
-		t.Errorf("the failure is not said once, in its own words; the log:\n%s", said)
+	want := "workspace: no call link was obtained — step1 (auth/guest): network error (" + network.Kind + ")\n"
+	if strings.Count(said, "workspace: no call link was obtained — ") != 1 || !strings.Contains(said, want) {
+		t.Errorf("the failure is not said once, by its step and kind; the log:\n%s", said)
 	}
 }
 
@@ -472,8 +473,8 @@ func TestWorkspaceCreateRefusalThatQuotesTheNetworkIsNotTheNetworks(t *testing.T
 	if errors.As(err, &network) {
 		t.Errorf("a refusal that quotes the network is told as the network's own: %v", err)
 	}
-	if got := strings.Count(logged(), "workspace: no call link was obtained — "+err.Error()); got != 1 {
-		t.Errorf("the refusal is said %d times in the log, want once", got)
+	if got := strings.Count(logged(), "workspace: no call link was obtained — step1 (auth/guest): status 50000\n"); got != 1 {
+		t.Errorf("the refusal is said %d times in the log by its step and code, want once", got)
 	}
 }
 

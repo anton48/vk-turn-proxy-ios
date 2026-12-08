@@ -45,7 +45,7 @@ final class WorkspaceCallCreator: ObservableObject {
             let applied = WorkspaceCallCreation.store(outcome, in: .standard)
             status = applied.status
             statusIsWarning = applied.isWarning
-            say(WorkspaceCallCreation.logLine(applied))
+            say(WorkspaceCallCreation.logLine(outcome, applied))
             operation.end()
             creating = false
         }

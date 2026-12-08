@@ -5440,8 +5440,11 @@ do {
     func answer(_ fields: [String: Any]) -> String {
         String(data: try! JSONSerialization.data(withJSONObject: fields), encoding: .utf8)!
     }
-    let notRead = WorkspaceCallCreation.Outcome.failed("VK answered with a link this app does not read as a VK WorkSpace call link")
-    let noAnswer = WorkspaceCallCreation.Outcome.failed("the app's network library gave no readable answer")
+    let notReadWhy = "VK answered with a link this app does not read as a VK WorkSpace call link"
+    let noAnswerWhy = "the app's network library gave no readable answer"
+    // A failure of this side's own making is said in the log in its own words.
+    let notRead = WorkspaceCallCreation.Outcome.failed(notReadWhy, log: notReadWhy)
+    let noAnswer = WorkspaceCallCreation.Outcome.failed(noAnswerWhy, log: noAnswerWhy)
 
     // — the answer's reading —
     check(WorkspaceCallCreation.outcome(bridgeAnswer: answer(["status": "ok", "link": ws])) == .created(link: ws)
@@ -5464,10 +5467,18 @@ do {
     check(WorkspaceCallCreation.outcome(bridgeAnswer: answer(["status": "captcha", "message": "workspace create: a captcha is asked"])) == .captcha,
           "a captcha answer is a captcha, whatever its words")
     let raw = "workspace step1 (auth/guest): Post \"https://api.example.invalid/x\": dial tcp: lookup api.example.invalid: no such host"
-    check(WorkspaceCallCreation.outcome(bridgeAnswer: answer(["status": "network", "kind": " no such host ", "message": " \(raw)\n"]))
-            == .network(kind: "no such host", detail: raw)
-          && WorkspaceCallCreation.outcome(bridgeAnswer: answer(["status": "network"])) == .network(kind: "", detail: ""),
-          "🚨 the network's own failure is read as that — its kind and the library's text, each trimmed")
+    let rawSaid = "step1 (auth/guest): network error (no such host)"
+    check(WorkspaceCallCreation.outcome(bridgeAnswer: answer(["status": "network", "kind": " no such host ", "message": " \(raw)\n", "log": " \(rawSaid)\n"]))
+            == .network(kind: "no such host", detail: raw, log: rawSaid)
+          && WorkspaceCallCreation.outcome(bridgeAnswer: answer(["status": "network"])) == .network(kind: "", detail: "", log: ""),
+          "🚨 the network's own failure is read as that — its kind, the library's text and the library's words for the log, each trimmed")
+    // The service's own text inside a refusal — it has quoted the session key.
+    let quoted = "SECRET-QUOTED-BY-THE-SERVICE"
+    let refusal = "workspace step4 (auth.anonymLogin): okcdn error 102: PARAM_SESSION_KEY : session_key \(quoted) is not valid"
+    let refusalSaid = "step4 (auth.anonymLogin): okcdn error 102"
+    check(WorkspaceCallCreation.outcome(bridgeAnswer: answer(["status": "error", "message": refusal, "log": " \(refusalSaid) "])) == .failed(refusal, log: refusalSaid)
+          && WorkspaceCallCreation.outcome(bridgeAnswer: answer(["status": "error", "message": refusal])) == .failed(refusal, log: ""),
+          "🚨 an error carries its text for the screen and, apart from it, the library's words for the log — none when the library sent none")
     check(WorkspaceCallCreation.outcome(bridgeAnswer: answer(["status": "error", "message": raw])) == .failed(raw),
           "an error whose WORDS speak of the network is an error: the status says whose failure it is")
     check(WorkspaceCallCreation.outcome(bridgeAnswer: answer(["status": "error", "message": " workspace step1 (auth/guest): status 40000 \n"]))
@@ -5500,10 +5511,10 @@ do {
             == WorkspaceCallCreation.Applied(list: nil, status: "VK returned a link that is already in the list."),
           "a link already in the list leaves the list alone and says so")
     check(WorkspaceCallCreation.apply(.captcha, to: [vk], cookieAuth: false)
-            == WorkspaceCallCreation.Applied(list: nil, status: "VK asked for a captcha before creating the call. Try again later or from another network.")
+            == WorkspaceCallCreation.Applied(list: nil, status: "VK asked for a captcha. No call link was obtained. Try again later or from another network.")
           && WorkspaceCallCreation.apply(.failed("why"), to: [vk], cookieAuth: false)
             == WorkspaceCallCreation.Applied(list: nil, status: "No call link was obtained: why"),
-          "a captcha and a failure change no list and say what happened — a failure as a link not obtained, never as a call not created")
+          "a captcha and a failure change no list and say what happened — each as a link not obtained, never as a call not created: a captcha may answer the repeat of a creation that was taken")
     let noNetwork = WorkspaceCallCreation.apply(.network(kind: "no such host", detail: raw), to: [vk], cookieAuth: false)
     check(noNetwork == WorkspaceCallCreation.Applied(list: nil, status: "No call link was obtained: a network error (no such host). Check the connection and try again.\n" + raw)
           && WorkspaceCallCreation.apply(.network(kind: "", detail: ""), to: [vk], cookieAuth: true)
@@ -5525,14 +5536,37 @@ do {
     // — the press and its outcome are lines of the log —
     let made = WorkspaceCallCreation.apply(created, to: [vk], cookieAuth: false)
     check(WorkspaceCallCreation.pressLogLine == "[UI] user pressed Get WorkSpace call URL", "a press that begins a creation has its line of the log")
-    check(WorkspaceCallCreation.logLine(made) == "[UI] Get WorkSpace call URL: Call created and added as the first link. The next connect joins it as a guest."
-          && !WorkspaceCallCreation.logLine(made).contains(code) && !WorkspaceCallCreation.logLine(made).contains("calls.myteam"),
+    let madeLine = WorkspaceCallCreation.logLine(created, made)
+    check(madeLine == "[UI] Get WorkSpace call URL: Call created and added as the first link. The next connect joins it as a guest."
+          && !madeLine.contains(code) && !madeLine.contains("calls.myteam"),
           "🚨 a created call is a line of the log that carries nothing of its link")
-    check(WorkspaceCallCreation.logLine(noNetwork)
-            == "[UI] Get WorkSpace call URL: No call link was obtained: a network error (no such host). Check the connection and try again. — " + raw
-          && !WorkspaceCallCreation.logLine(noNetwork).contains("\n")
-          && WorkspaceCallCreation.logLine(WorkspaceCallCreation.Applied(list: nil, status: "a\r\nb\n\nc")) == "[UI] Get WorkSpace call URL: a — b — c",
-          "🚨 a failure is a line of the log in the screen's own words — ONE line, whatever line breaks the words carry")
+    let captchaLine = WorkspaceCallCreation.logLine(.captcha, WorkspaceCallCreation.apply(.captcha, to: [vk], cookieAuth: false))
+    check(captchaLine == "[UI] Get WorkSpace call URL: VK asked for a captcha. No call link was obtained. Try again later or from another network.",
+          "a captcha is a line of the log in the screen's words — they are this side's own")
+    // 🚨 The library's TEXT of a failure never reaches the log: it may be the
+    // service's own, and the log is what a user exports and sends.
+    let refused = WorkspaceCallCreation.Outcome.failed(refusal, log: refusalSaid)
+    let refusedApplied = WorkspaceCallCreation.apply(refused, to: [vk], cookieAuth: false)
+    let refusedLine = WorkspaceCallCreation.logLine(refused, refusedApplied)
+    check(refusedApplied.status.contains(quoted), "the fixture does what it is for: the screen's line of a refusal carries the service's text")
+    check(refusedLine == "[UI] Get WorkSpace call URL: No call link was obtained: " + refusalSaid && !refusedLine.contains(quoted),
+          "🚨 a refusal is a line of the log by its step and code — the library's words for the log — and NOT by the text the screen shows")
+    let unsaid = WorkspaceCallCreation.Outcome.failed(refusal)
+    let unsaidLine = WorkspaceCallCreation.logLine(unsaid, WorkspaceCallCreation.apply(unsaid, to: [vk], cookieAuth: false))
+    check(unsaidLine == "[UI] Get WorkSpace call URL: No call link was obtained: the reason is on the screen and is kept out of the log"
+          && !unsaidLine.contains(quoted),
+          "🚨 a failure the library sent no words for is said in the log as that — its text is still kept out")
+    let lost = WorkspaceCallCreation.Outcome.network(kind: "no such host", detail: raw + " " + quoted, log: rawSaid)
+    let lostLine = WorkspaceCallCreation.logLine(lost, WorkspaceCallCreation.apply(lost, to: [vk], cookieAuth: false))
+    check(lostLine == "[UI] Get WorkSpace call URL: No call link was obtained: a network error (no such host). Check the connection and try again. — " + rawSaid
+          && !lostLine.contains(quoted) && !lostLine.contains("api.example.invalid") && !lostLine.contains("\n"),
+          "🚨 the network's failure is a line of the log in this side's words and the library's words for the log — not the library's text; ONE line")
+    check(WorkspaceCallCreation.logLine(notRead, WorkspaceCallCreation.apply(notRead, to: [vk], cookieAuth: false))
+            == "[UI] Get WorkSpace call URL: No call link was obtained: " + notReadWhy,
+          "a failure of this side's own making is said in the log in its own words")
+    check(WorkspaceCallCreation.logLine(.failed("x", log: "a\r\nb\n\nc"), made) == "[UI] Get WorkSpace call URL: No call link was obtained: a — b — c"
+          && WorkspaceCallCreation.logLine(.captcha, WorkspaceCallCreation.Applied(list: nil, status: "a\r\nb\n\nc")) == "[UI] Get WorkSpace call URL: a — b — c",
+          "a line of the log is ONE line, whatever line breaks its words carry")
 
     // — where it is plugged in —
     // — one creation at a time, and its outcome against the STORED list —
@@ -5558,7 +5592,7 @@ do {
     let failedStored = WorkspaceCallCreation.store(.failed("why"), in: d)
     let networkStored = WorkspaceCallCreation.store(.network(kind: "no such host", detail: raw), in: d)
     check(failedStored.status == "No call link was obtained: why" && failedStored.isWarning
-          && WorkspaceCallCreation.store(.captcha, in: d).status == "VK asked for a captcha before creating the call. Try again later or from another network."
+          && WorkspaceCallCreation.store(.captcha, in: d).status == "VK asked for a captcha. No call link was obtained. Try again later or from another network."
           && networkStored == noNetwork && networkStored.isWarning
           && d.string(forKey: CallListRules.vkLinkKey) == before,
           "a failure, the network's failure and a captcha leave the stored list as it was, and what comes back says they are warnings")
@@ -5577,7 +5611,7 @@ do {
                             "let applied = WorkspaceCallCreation.store(outcome, in: .standard)",
                             "status = applied.status",
                             "statusIsWarning = applied.isWarning",
-                            "say(WorkspaceCallCreation.logLine(applied))",
+                            "say(WorkspaceCallCreation.logLine(outcome, applied))",
                             "operation.end()",
                             "creating = false"])
           && creator.components(separatedBy: "operation.begin()").count - 1 == 1
@@ -5652,8 +5686,19 @@ do {
           && bridge.contains("case errors.As(err, &network):")
           && bridge.contains("resp[\"status\"] = \"network\"\n\t\tresp[\"kind\"] = network.Kind\n\t\tresp[\"message\"] = err.Error()")
           && bridge.contains("var network *proxy.WorkspaceNetworkError")
-          && rule.contains("case \"network\":") && rule.contains("dict[\"kind\"] as? String"),
-          "🚨 the two sides exchange the same words: status ok / captcha / network, link, kind, message — the network's failure told by its TYPE")
+          && rule.contains("case \"network\":") && rule.contains("dict[\"kind\"] as? String")
+          && bridge.components(separatedBy: "resp[\"log\"] = proxy.WorkspaceFailureForLog(err)").count - 1 == 3
+          && rule.contains("(dict[\"log\"] as? String ?? \"\")"),
+          "🚨 the two sides exchange the same words: status ok / captcha / network, link, kind, message, log — the network's failure told by its TYPE, every failure with the library's words for the log")
+    if let from = rule.range(of: "static func logLine(_ outcome: Outcome, _ applied: Applied) -> String {"),
+       let to = rule.range(of: "\n    }\n", range: from.upperBound..<rule.endIndex) {
+        let body = String(rule[from.upperBound..<to.lowerBound])
+        check(body.contains("case let .network(kind, _, log):") && body.contains("case let .failed(_, log):")
+              && body.contains("case .created, .captcha:\n            said = applied.status"),
+              "🚨 the log's line takes a failure's words for the log and never binds its text — the screen's line is used only where every word is this side's")
+    } else {
+        check(false, "the rule has its one logLine(_:_:)")
+    }
 }
 
 print("")

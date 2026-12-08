@@ -34,6 +34,7 @@ package proxy
 // function hands out is one the tunnel can use.
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	neturl "net/url"
@@ -54,33 +55,77 @@ import (
 // Every failed exit is SAID in the log, here and once. A creation that never
 // reached its call used to return its error to the app and leave no line: a
 // press with no network ended the log at the client's rotation, as if it were
-// still under way.
+// still under way. 🚫 Said by its step and kind (workspaceFailureForLog), never
+// by its text — the text of a refusal is the service's and may quote the
+// session key.
 func CreateWorkspaceCall() (string, error) {
 	link, err := createWorkspaceCall()
 	if err == nil {
 		return link, nil
 	}
-	if isNetworkClassError(err) {
-		err = &WorkspaceNetworkError{Kind: networkErrorKind(err), Err: err}
+	var transport *transportError
+	if errors.As(err, &transport) {
+		err = &WorkspaceNetworkError{Kind: workspaceNetworkKind(transport), Err: err}
 	}
-	log.Printf("workspace: no call link was obtained — %v", err)
+	log.Printf("workspace: no call link was obtained — %s", workspaceFailureForLog(err))
 	return "", err
 }
 
 // WorkspaceNetworkError is a creation that failed at the NETWORK's level: no
-// name, no route, a reset, a timeout — whatever the transport itself returned
-// with no answer of the service read. The app says such a failure in words of
-// its own, with Kind in them; Error is the failure's own text, unchanged.
+// name, no route, a network that is down, a reset, a timeout, a connection
+// closed before an answer — whatever the transport itself returned with no
+// answer of the service read. The app says such a failure in words of its
+// own, with Kind in them when the failure has a name; Error is the failure's
+// own text, unchanged.
 //
-// 🚫 Decided by isNetworkClassError — by where the error was BORN, never by its
-// words: a refusal of the service that only QUOTES "no such host" is not one.
+// 🚫 Decided by the transport's MARK — by where the error was BORN, never by
+// its words: a refusal of the service that only QUOTES "no such host" is not
+// one. 🚫 And not by isNetworkClassError: that is the list of failures worth a
+// second sending on a fresh connection, and it is narrower on purpose — a
+// network that is down is the network's failure too, and a repeat would only
+// double the wait.
 type WorkspaceNetworkError struct {
-	Kind string // a few words for a person: "no such host", "i/o timeout"
+	Kind string // a few words for a person ("no such host", "timed out"); "" when it has no name
 	Err  error
 }
 
 func (e *WorkspaceNetworkError) Error() string { return e.Err.Error() }
 func (e *WorkspaceNetworkError) Unwrap() error { return e.Err }
+
+// workspaceNetworkKinds names a transport failure for a PERSON, by its text:
+// what stands in the parentheses of "a network error (…)". First match wins —
+// the longer needles first. 🚫 A NAME only: whether a failure is the network's
+// at all is never read here (that is the transport's mark), so a text that
+// only quotes one of these words changes nothing.
+var workspaceNetworkKinds = []struct{ needle, words string }{
+	{"no such host", "no such host"},
+	{"server misbehaving", "name lookup failed"},
+	{"network is down", "network is down"},
+	{"network is unreachable", "network is unreachable"},
+	{"no route to host", "no route to host"},
+	{"connection refused", "connection refused"},
+	{"can't assign requested address", "no usable local address"},
+	{"connection reset", "connection reset"},
+	{"i/o timeout", "timed out"},
+	{"deadline exceeded", "timed out"},
+	{"Client.Timeout exceeded", "timed out"},
+	{"broken pipe", "connection lost"},
+	{"use of closed network connection", "connection lost"},
+	{"http2: client connection", "connection lost"},
+	{"http2: server sent GOAWAY", "connection lost"},
+	{"EOF", "connection closed before an answer"},
+}
+
+// workspaceNetworkKind is the words for err, "" when the list has none.
+func workspaceNetworkKind(err error) string {
+	s := err.Error()
+	for _, k := range workspaceNetworkKinds {
+		if strings.Contains(s, k.needle) {
+			return k.words
+		}
+	}
+	return ""
+}
 
 func createWorkspaceCall() (string, error) {
 	const step = "create (vchat.startConversation)"
@@ -116,7 +161,7 @@ func createWorkspaceCall() (string, error) {
 		// never made is answered like any other and harms nothing.
 		log.Printf("workspace: the creation's answer did not arrive — the call may exist; hanging up the conversation it named")
 		workspaceHangup(convID, g.sessionKey, g.ua)
-		return "", fmt.Errorf("workspace %s: %w", step, err)
+		return "", workspaceStep(step, err)
 	}
 	if err := okcdnAnswerError(resp, step); err != nil {
 		if sendings > 1 {
@@ -143,11 +188,11 @@ func createWorkspaceCall() (string, error) {
 
 	raw, _ := extractStrFromResp(resp, "join_link")
 	if raw == "" {
-		return "", fmt.Errorf("workspace %s: no join link in the answer (its fields: %v)", step, workspaceFields(resp))
+		return "", workspaceStep(step, fmt.Errorf("no join link in the answer (its fields: %v)", workspaceFields(resp)))
 	}
 	link, code, err := workspaceLinkOf(raw)
 	if err != nil {
-		return "", fmt.Errorf("workspace %s: %w", step, err)
+		return "", workspaceStep(step, err)
 	}
 	log.Printf("workspace: call created — a join code of %d characters", len(code))
 	return link, nil

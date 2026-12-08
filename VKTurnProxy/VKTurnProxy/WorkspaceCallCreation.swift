@@ -25,6 +25,12 @@
 // network's own failure is said in words before the library's text, and both
 // the press and its outcome are lines of the log (`pressLogLine`, `logLine`).
 //
+// 🚫 The LOG never carries the library's text of a failure. That text may be
+// the service's own — a refusal's message has quoted the session key back —
+// and the log file is what a user exports and sends. The screen shows it (it
+// is the user's own screen); the log gets the library's `log` words for the
+// failure: its step, its kind, a refusal's numeric code.
+//
 // Foundation only, so that the harness RUNS it.
 
 import Foundation
@@ -35,10 +41,13 @@ enum WorkspaceCallCreation {
         /// The service asked for a captcha; nothing was created.
         case captcha
         /// The network's own failure: no answer of the service was read.
-        /// `kind` is a few words for a person ("no such host"), `detail` the
-        /// library's text.
-        case network(kind: String, detail: String)
-        case failed(String)
+        /// `kind` is a few words for a person ("no such host"; "" when it has
+        /// no name), `detail` the library's text — for the screen —, `log`
+        /// the library's words for the log.
+        case network(kind: String, detail: String, log: String = "")
+        /// Any other failure: its text — for the screen — and the words for
+        /// the log, which are NOT that text when it is the library's.
+        case failed(String, log: String = "")
     }
 
     /// What a press did: the list to store (nil — the list stays as it is) and
@@ -75,25 +84,44 @@ enum WorkspaceCallCreation {
     /// The log's line of a press that began a creation.
     static let pressLogLine = "[UI] user pressed Get WorkSpace call URL"
 
-    /// The log's line of what a press came to: the line under the control, on
-    /// ONE line. 🚫 Never the link — a line of a created call does not carry
-    /// it, and this adds nothing to the line.
-    static func logLine(_ applied: Applied) -> String {
-        let said = applied.status.split(whereSeparator: \.isNewline).joined(separator: " — ")
-        return "[UI] Get WorkSpace call URL: \(said)"
+    /// The log's line of what a press came to, on ONE line. A created call, a
+    /// captcha and a link already in the list are said as on the screen —
+    /// words of this file. 🚫 A failure is NOT: the screen's line carries the
+    /// library's text, which may be the service's; the log gets this file's
+    /// words and the library's `log` words. 🚫 Never the link — no line here
+    /// carries it.
+    static func logLine(_ outcome: Outcome, _ applied: Applied) -> String {
+        let said: String
+        switch outcome {
+        case .created, .captcha:
+            said = applied.status
+        case let .network(kind, _, log):
+            said = networkWords(kind) + (log.isEmpty ? "" : "\n" + log)
+        case let .failed(_, log):
+            said = "No call link was obtained: " + (log.isEmpty ? "the reason is on the screen and is kept out of the log" : log)
+        }
+        return "[UI] Get WorkSpace call URL: " + said.split(whereSeparator: \.isNewline).joined(separator: " — ")
+    }
+
+    /// The network's failure in words; the kind in them when it has a name.
+    private static func networkWords(_ kind: String) -> String {
+        let what = kind.isEmpty ? "a network error" : "a network error (\(kind))"
+        return "No call link was obtained: \(what). Check the connection and try again."
     }
 
     /// Reads wgCreateWorkspaceCall's answer; nil is "the call returned nothing".
     static func outcome(bridgeAnswer: String?) -> Outcome {
         guard let text = bridgeAnswer, let data = text.data(using: .utf8),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return .failed("the app's network library gave no readable answer")
+            let why = "the app's network library gave no readable answer"
+            return .failed(why, log: why)
         }
         switch dict["status"] as? String {
         case "ok":
             let link = (dict["link"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             guard CallListRules.callLink(link)?.kind == .workspace else {
-                return .failed("VK answered with a link this app does not read as a VK WorkSpace call link")
+                let why = "VK answered with a link this app does not read as a VK WorkSpace call link"
+                return .failed(why, log: why)
             }
             return .created(link: link)
         case "captcha":
@@ -101,11 +129,17 @@ enum WorkspaceCallCreation {
         case "network":
             let kind = (dict["kind"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
             let detail = (dict["message"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return .network(kind: kind, detail: detail)
+            return .network(kind: kind, detail: detail, log: logWords(dict))
         default:
             let message = (dict["message"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            return .failed(message.isEmpty ? "no reason was given" : message)
+            return .failed(message.isEmpty ? "no reason was given" : message, log: logWords(dict))
         }
+    }
+
+    /// The library's words for the log about a failure — "log", never
+    /// "message".
+    private static func logWords(_ dict: [String: Any]) -> String {
+        (dict["log"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// A created link goes FIRST, the other lines are kept (the one rule both
@@ -121,15 +155,17 @@ enum WorkspaceCallCreation {
                 ? "Call created and added as the first link. It is not used while “Use VK account (cookie) auth” is on."
                 : "Call created and added as the first link. The next connect joins it as a guest.")
         case .captcha:
-            return Applied(list: nil, status: "VK asked for a captcha before creating the call. Try again later or from another network.")
-        case let .network(kind, detail):
+            // Not "before creating the call": a captcha may answer the REPEAT
+            // of a creation whose first sending was taken with its answer
+            // lost — the call may exist. What is known is that no link came.
+            return Applied(list: nil, status: "VK asked for a captcha. No call link was obtained. Try again later or from another network.")
+        case let .network(kind, detail, _):
             // In words first — the library's text is a URL and "dial tcp:
             // lookup …" — and still "no link was obtained", never "not
             // created": a request whose answer was lost may have made the call.
-            let what = kind.isEmpty ? "a network error" : "a network error (\(kind))"
-            let said = "No call link was obtained: \(what). Check the connection and try again."
+            let said = networkWords(kind)
             return Applied(list: nil, status: detail.isEmpty ? said : said + "\n" + detail)
-        case let .failed(why):
+        case let .failed(why, _):
             // Not "the call was not created": a call may exist all the same —
             // its link did not reach us, or the answer was lost on its way.
             return Applied(list: nil, status: "No call link was obtained: \(why)")

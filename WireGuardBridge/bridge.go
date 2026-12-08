@@ -1221,8 +1221,13 @@ func wgProbeVKCreds(linkID, vkHostIPsJSON, savedSID, savedKey, savedToken1, save
 //	{"status":"captcha","message":"…"}   the service asked for a captcha
 //	{"status":"network","kind":"…","message":"…"}
 //	                                     the network's own failure — no answer was read;
-//	                                     kind is a few words for a person
+//	                                     kind is a few words for a person, "" when it has no name
 //	{"status":"error","message":"…"}     anything else, in the error's own words
+//
+// Every failure carries "log" beside its message: the step and the kind of the
+// failure in OUR words (proxy.WorkspaceFailureForLog). The message is for the
+// user's own screen and may quote the service; what the app writes to the log
+// file is "log".
 func workspaceCallAnswer(create func() (string, error)) string {
 	resp := map[string]interface{}{}
 	link, err := create()
@@ -1234,15 +1239,18 @@ func workspaceCallAnswer(create func() (string, error)) string {
 	case errors.Is(err, proxy.ErrWorkspaceCaptcha):
 		resp["status"] = "captcha"
 		resp["message"] = err.Error()
+		resp["log"] = proxy.WorkspaceFailureForLog(err)
 	case errors.As(err, &network):
 		// By the error's TYPE, as a captcha is — the words of a refusal may
 		// speak of the network too.
 		resp["status"] = "network"
 		resp["kind"] = network.Kind
 		resp["message"] = err.Error()
+		resp["log"] = proxy.WorkspaceFailureForLog(err)
 	default:
 		resp["status"] = "error"
 		resp["message"] = err.Error()
+		resp["log"] = proxy.WorkspaceFailureForLog(err)
 	}
 	out, mErr := json.Marshal(resp)
 	if mErr != nil {

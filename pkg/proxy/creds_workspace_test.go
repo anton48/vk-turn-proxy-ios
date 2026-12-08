@@ -395,9 +395,9 @@ func TestWorkspacePostRetriesOnceOnAFreshConnection(t *testing.T) {
 // credential, which the relay accepts whether or not the guest left.
 func TestWorkspaceHangupFailureIsSaidAndTheMintStands(t *testing.T) {
 	cases := []struct{ name, answer, wantLog string }{
-		{"refused by okcdn", `{"error_code":102,"error_msg":"PARAM_SESSION_EXPIRED"}`, "the hang-up failed — the guest stays in the call: workspace step6 (vchat.hangupConversation): okcdn error 102: PARAM_SESSION_EXPIRED"},
-		{"a captcha asked", `{"error_code":14,"error_msg":"Captcha needed"}`, "the hang-up failed — the guest stays in the call: workspace step6 (vchat.hangupConversation): a captcha is asked"},
-		{"not JSON", `<html>` + wsSessionKey + `</html>`, "the hang-up failed — the guest stays in the call: the answer is not JSON (HTTP 200,"},
+		{"refused by okcdn", `{"error_code":102,"error_msg":"PARAM_SESSION_EXPIRED"}`, "the hang-up failed — the guest stays in the call: step6 (vchat.hangupConversation): okcdn error 102\n"},
+		{"a captcha asked", `{"error_code":14,"error_msg":"Captcha needed"}`, "the hang-up failed — the guest stays in the call: step6 (vchat.hangupConversation): a captcha asked\n"},
+		{"not JSON", `<html>` + wsSessionKey + `</html>`, "the hang-up failed — the guest stays in the call: step6 (vchat.hangupConversation): an answer that is not JSON (HTTP 200)\n"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

@@ -180,7 +180,7 @@ func getVKCredsViaWorkspace(code string) (*TURNCreds, error) {
 	}
 	resp5, err := workspacePost(workspaceOKEndpoint, "application/x-www-form-urlencoded", []byte(form5.Encode()), g.ua)
 	if err != nil {
-		return nil, fmt.Errorf("workspace step5 (vchat.joinConversationByLink): %w", err)
+		return nil, workspaceStep("step5 (vchat.joinConversationByLink)", err)
 	}
 	if err := okcdnAnswerError(resp5, "step5 (vchat.joinConversationByLink)"); err != nil {
 		return nil, err
@@ -198,11 +198,11 @@ func getVKCredsViaWorkspace(code string) (*TURNCreds, error) {
 	user, _ := extractStrFromResp(resp5, "turn_server", "username")
 	pass, _ := extractStrFromResp(resp5, "turn_server", "credential")
 	if user == "" || pass == "" {
-		return nil, fmt.Errorf("workspace step5 (vchat.joinConversationByLink): no TURN username or credential in the answer (its fields: %v)", workspaceFields(resp5))
+		return nil, workspaceStep("step5 (vchat.joinConversationByLink)", fmt.Errorf("no TURN username or credential in the answer (its fields: %v)", workspaceFields(resp5)))
 	}
 	addresses := parseTURNAddressesFromResp(resp5)
 	if len(addresses) == 0 {
-		return nil, errors.New("workspace step5 (vchat.joinConversationByLink): turn_server.urls empty")
+		return nil, workspaceStep("step5 (vchat.joinConversationByLink)", errors.New("turn_server.urls empty"))
 	}
 
 	log.Printf("workspace: SUCCESS — username=%s, addresses=%v", user, addresses)
@@ -236,11 +236,11 @@ func workspaceGuestSession(name, scope string) (*workspaceGuest, error) {
 		"params": map[string]interface{}{"name": name, "scopes": []string{scope}},
 	})
 	if err != nil {
-		return nil, fmt.Errorf("workspace step1 (auth/guest): %w", err)
+		return nil, workspaceStep("step1 (auth/guest)", err)
 	}
 	resp1, err := workspacePost(workspaceAPIBase+"rapi/auth/guest", "application/json", body1, ua)
 	if err != nil {
-		return nil, fmt.Errorf("workspace step1 (auth/guest): %w", err)
+		return nil, workspaceStep("step1 (auth/guest)", err)
 	}
 	if err := workspaceStatus(resp1, "step1 (auth/guest)"); err != nil {
 		return nil, err
@@ -249,7 +249,7 @@ func workspaceGuestSession(name, scope string) (*workspaceGuest, error) {
 	sn, _ := extractStrFromResp(resp1, "results", "sn")
 	ts := workspaceScalar(resp1, "results", "ts")
 	if guestToken == "" || sn == "" || ts == "" {
-		return nil, fmt.Errorf("workspace step1 (auth/guest): the answer lacks a token, an sn or a ts (its fields: %v)", workspaceFields(resp1, "results"))
+		return nil, workspaceStep("step1 (auth/guest)", fmt.Errorf("the answer lacks a token, an sn or a ts (its fields: %v)", workspaceFields(resp1, "results")))
 	}
 	log.Printf("workspace: step1 OK, guest token (%d chars)", len(guestToken))
 
@@ -269,41 +269,41 @@ func workspaceGuestSession(name, scope string) (*workspaceGuest, error) {
 	}
 	resp2, err := workspacePost(workspaceAPIBase+"wim/aim/startSession", "application/x-www-form-urlencoded", []byte(form2.Encode()), ua)
 	if err != nil {
-		return nil, fmt.Errorf("workspace step2 (startSession): %w", err)
+		return nil, workspaceStep("step2 (startSession)", err)
 	}
 	aimsid, _ := extractStrFromResp(resp2, "response", "data", "aimsid")
 	if aimsid == "" {
-		return nil, fmt.Errorf("workspace step2 (startSession): no aimsid in the answer (status %s; its fields: %v)", workspaceScalar(resp2, "response", "statusCode"), workspaceFields(resp2, "response"))
+		return nil, workspaceStep("step2 (startSession)", fmt.Errorf("no aimsid in the answer (status %s; its fields: %v)", workspaceScalar(resp2, "response", "statusCode"), workspaceFields(resp2, "response")))
 	}
 	log.Printf("workspace: step2 OK, aimsid (%d chars)", len(aimsid))
 
 	// Step 3: the call token and the call API server.
 	body3, err := json.Marshal(map[string]interface{}{"reqId": uuid.New().String(), "aimsid": aimsid})
 	if err != nil {
-		return nil, fmt.Errorf("workspace step3 (getAuthToken): %w", err)
+		return nil, workspaceStep("step3 (getAuthToken)", err)
 	}
 	resp3, err := workspacePost(workspaceAPIBase+"rapi/okcalls/getAuthToken", "application/json", body3, ua)
 	if err != nil {
-		return nil, fmt.Errorf("workspace step3 (getAuthToken): %w", err)
+		return nil, workspaceStep("step3 (getAuthToken)", err)
 	}
 	if err := workspaceStatus(resp3, "step3 (getAuthToken)"); err != nil {
 		return nil, err
 	}
 	callToken, _ := extractStrFromResp(resp3, "results", "token")
 	if callToken == "" {
-		return nil, fmt.Errorf("workspace step3 (getAuthToken): no call token in the answer (its fields: %v)", workspaceFields(resp3, "results"))
+		return nil, workspaceStep("step3 (getAuthToken)", fmt.Errorf("no call token in the answer (its fields: %v)", workspaceFields(resp3, "results")))
 	}
 	apiServer, _ := extractStrFromResp(resp3, "results", "apiServer")
 	if strings.TrimRight(apiServer, "/") != workspaceOKAPIServer {
 		// Its host alone: an answer chose it, and a URL may carry anything.
-		return nil, fmt.Errorf("workspace step3 (getAuthToken): the call API server is not %s (the answer names host %q) — not going on", workspaceOKAPIServer, hostOf(apiServer))
+		return nil, workspaceStep("step3 (getAuthToken)", fmt.Errorf("the call API server is not %s (the answer names host %q) — not going on", workspaceOKAPIServer, hostOf(apiServer)))
 	}
 	log.Printf("workspace: step3 OK, call token (%d chars)", len(callToken))
 
 	// Step 4: okcdn's session for that token.
 	sessionData, err := json.Marshal(workspaceSessionData{AuthToken: callToken, DeviceID: deviceID, Version: 3, ClientVersion: 1.1, ClientType: "SDK_JS"})
 	if err != nil {
-		return nil, fmt.Errorf("workspace step4 (auth.anonymLogin): %w", err)
+		return nil, workspaceStep("step4 (auth.anonymLogin)", err)
 	}
 	form4 := neturl.Values{
 		"method":          {"auth.anonymLogin"},
@@ -313,14 +313,14 @@ func workspaceGuestSession(name, scope string) (*workspaceGuest, error) {
 	}
 	resp4, err := workspacePost(workspaceOKEndpoint, "application/x-www-form-urlencoded", []byte(form4.Encode()), ua)
 	if err != nil {
-		return nil, fmt.Errorf("workspace step4 (auth.anonymLogin): %w", err)
+		return nil, workspaceStep("step4 (auth.anonymLogin)", err)
 	}
 	if err := okcdnAnswerError(resp4, "step4 (auth.anonymLogin)"); err != nil {
 		return nil, err
 	}
 	sessionKey, _ := extractStrFromResp(resp4, "session_key")
 	if sessionKey == "" {
-		return nil, fmt.Errorf("workspace step4 (auth.anonymLogin): no session_key in the answer (its fields: %v)", workspaceFields(resp4))
+		return nil, workspaceStep("step4 (auth.anonymLogin)", fmt.Errorf("no session_key in the answer (its fields: %v)", workspaceFields(resp4)))
 	}
 	log.Printf("workspace: step4 OK, session_key (%d chars)", len(sessionKey))
 	return &workspaceGuest{callToken: callToken, sessionKey: sessionKey, ua: ua}, nil
@@ -353,17 +353,21 @@ func workspaceHangup(callID, sessionKey, ua string) {
 		"session_key":     {sessionKey},
 		"reason":          {"HUNGUP"},
 	}
+	const step = "step6 (vchat.hangupConversation)"
 	resp, status, err := workspacePostStatus(workspaceOKEndpoint, "application/x-www-form-urlencoded", []byte(form.Encode()), ua)
 	if err == nil {
-		err = okcdnAnswerError(resp, "step6 (vchat.hangupConversation)")
+		err = okcdnAnswerError(resp, step)
 	}
 	if err == nil && status >= 300 {
 		// A hang-up has no field to succeed by — its success is the absence of
 		// an error, and an HTTP error is one whatever JSON rides in its body.
-		err = fmt.Errorf("workspace step6 (vchat.hangupConversation): HTTP %d (the answer's fields: %v)", status, workspaceFields(resp))
+		err = &workspaceRefusal{step: step, service: "HTTP", code: status,
+			text: fmt.Sprintf("workspace %s: HTTP %d (the answer's fields: %v)", step, status, workspaceFields(resp))}
 	}
+	// 🚫 Said by its step and kind, never by its text: this request carries
+	// the session key, and a refusal's message has quoted it back.
 	if err != nil {
-		log.Printf("workspace: the hang-up failed — the guest stays in the call: %v", err)
+		log.Printf("workspace: the hang-up failed — the guest stays in the call: %s", workspaceFailureForLog(workspaceStep(step, err)))
 		return
 	}
 	log.Printf("workspace: step6 OK — the hang-up was answered without an error")
@@ -395,6 +399,83 @@ var ErrWorkspaceCaptcha = errors.New("workspace: a captcha is asked")
 
 func (e *workspaceCaptchaError) Is(target error) bool { return target == ErrWorkspaceCaptcha }
 
+// workspaceStepError is a failure with the STEP it happened at carried beside
+// its text — "workspace <step>: <the failure>", as these errors always read.
+// The step is a word of ours; the rest may be the service's (a refusal's
+// message, the names of an answer's fields), and what is written to the log
+// about a failure is made of the former alone (workspaceFailureForLog).
+type workspaceStepError struct {
+	step string
+	err  error
+}
+
+func workspaceStep(step string, err error) error { return &workspaceStepError{step: step, err: err} }
+
+func (e *workspaceStepError) Error() string { return "workspace " + e.step + ": " + e.err.Error() }
+func (e *workspaceStepError) Unwrap() error { return e.err }
+
+// workspaceRefusal is an answer in which a service REFUSED the request: the
+// step, whose refusal it is ("status" — the WorkSpace API's, "okcdn error" —
+// the call API's, "HTTP" — an HTTP error status where the absence of an error
+// is the success) and its numeric code. Its text carries the service's own
+// short message as it always did — for the caller, and for the screen of the
+// user whose request it was. 🚫 Not for the log: the call API has answered
+// with the session key quoted in that message.
+type workspaceRefusal struct {
+	step    string
+	service string
+	code    int
+	text    string
+}
+
+func (e *workspaceRefusal) Error() string { return e.text }
+
+// workspaceNotJSON is an answer that could not be read as JSON — a gateway's
+// page, as a rule: its HTTP status and its length, nothing of its body.
+type workspaceNotJSON struct{ status, bytes int }
+
+func (e *workspaceNotJSON) Error() string {
+	return fmt.Sprintf("the answer is not JSON (HTTP %d, %d bytes)", e.status, e.bytes)
+}
+
+// workspaceFailureForLog says a failed request of this front for the LOG —
+// the file a user exports and sends: the step, the kind of failure, and a
+// refusal's numeric code. Every word of it is ours. 🚫 Never the error's text.
+func workspaceFailureForLog(err error) string {
+	step := "an unnamed step"
+	var (
+		at      *workspaceStepError
+		captcha *workspaceCaptchaError
+		refusal *workspaceRefusal
+		notJSON *workspaceNotJSON
+		te      *transportError
+	)
+	if errors.As(err, &at) {
+		step = at.step
+	}
+	switch {
+	case errors.Is(err, ErrWorkspaceCaptcha):
+		if errors.As(err, &captcha) {
+			step = captcha.step
+		}
+		return step + ": a captcha asked"
+	case errors.As(err, &refusal):
+		return fmt.Sprintf("%s: %s %d", refusal.step, refusal.service, refusal.code)
+	case errors.As(err, &notJSON):
+		return fmt.Sprintf("%s: an answer that is not JSON (HTTP %d)", step, notJSON.status)
+	case errors.As(err, &te):
+		if kind := workspaceNetworkKind(te); kind != "" {
+			return step + ": network error (" + kind + ")"
+		}
+		return step + ": network error"
+	}
+	return step + ": another failure — its text is kept out of the log"
+}
+
+// WorkspaceFailureForLog is workspaceFailureForLog for the app's side of the
+// bridge, which writes its own line of a failed creation.
+func WorkspaceFailureForLog(err error) string { return workspaceFailureForLog(err) }
+
 // workspaceStatus refuses a WorkSpace API answer whose status is not "done".
 func workspaceStatus(resp map[string]interface{}, step string) error {
 	st, _ := resp["status"].(map[string]interface{})
@@ -404,9 +485,10 @@ func workspaceStatus(resp map[string]interface{}, step string) error {
 	}
 	reason, _ := st["reason"].(string)
 	if !ok {
-		return fmt.Errorf("workspace %s: no status code in the answer (its fields: %v)", step, workspaceFields(resp))
+		return workspaceStep(step, fmt.Errorf("no status code in the answer (its fields: %v)", workspaceFields(resp)))
 	}
-	return fmt.Errorf("workspace %s: status %d %s", step, int(code), truncate(reason, 120))
+	return &workspaceRefusal{step: step, service: "status", code: int(code),
+		text: fmt.Sprintf("workspace %s: status %d %s", step, int(code), truncate(reason, 120))}
 }
 
 // okcdnAnswerError turns an okcdn error object into an error: the code and
@@ -423,7 +505,8 @@ func okcdnAnswerError(resp map[string]interface{}, step string) error {
 		return &workspaceCaptchaError{step: step}
 	}
 	msg, _ := resp["error_msg"].(string)
-	return fmt.Errorf("workspace %s: okcdn error %d: %s", step, int(code), truncate(msg, 120))
+	return &workspaceRefusal{step: step, service: "okcdn error", code: int(code),
+		text: fmt.Sprintf("workspace %s: okcdn error %d: %s", step, int(code), truncate(msg, 120))}
 }
 
 // workspaceScalar reads a string or a number at the path as the text a form
@@ -531,7 +614,7 @@ func workspaceAttemptStatus(client tls_client.HttpClient, url, contentType strin
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		// The length alone: a body that is not the expected JSON may still
 		// carry a token.
-		return nil, httpResp.StatusCode, fmt.Errorf("the answer is not JSON (HTTP %d, %d bytes)", httpResp.StatusCode, len(raw))
+		return nil, httpResp.StatusCode, &workspaceNotJSON{status: httpResp.StatusCode, bytes: len(raw)}
 	}
 	return resp, httpResp.StatusCode, nil
 }
