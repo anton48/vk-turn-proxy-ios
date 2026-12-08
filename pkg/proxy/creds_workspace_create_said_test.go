@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	neturl "net/url"
 	"os"
 	"strings"
 	"syscall"
@@ -86,7 +87,7 @@ func useDial(t *testing.T, dial dialFunc) {
 	resetSessionClientForTest()
 	vkSessionClientExtraOptions = func() []tls_client.HttpClientOption {
 		return []tls_client.HttpClientOption{
-			tls_client.WithTimeoutMilliseconds(700),
+			tls_client.WithTimeoutMilliseconds(int(fakeClientTimeout / time.Millisecond)),
 			tls_client.WithInsecureSkipVerify(),
 			tls_client.WithProxyDialerFactory(func(string, time.Duration, *net.TCPAddr, fhttp.Header, tls_client.Logger) (proxy.ContextDialer, error) {
 				return dial, nil
@@ -723,32 +724,124 @@ func TestWorkspaceRequestsOfferNoCodingTheLibraryCannotRead(t *testing.T) {
 }
 
 // WHY "deflate" is not offered: the client library cannot read a deflate
-// answer over HTTP/2 — the request ends in the client's timeout on a correct
-// body. This pins the library's defect, not a wish: when a new version reads
-// such an answer, it goes red and the header may offer deflate again.
+// answer over HTTP/2 — the request hangs until the client's timeout, on a
+// correct body. This pins the library's defect, not a wish, and it pins THAT
+// defect: the request must end in the client's own timeout after waiting it
+// out. An answer read whole means a new version has mended it (the header may
+// offer deflate again); anything else — another error, an answer that is not
+// the one sent — is neither, and is said as itself.
 func TestTheLibraryStillCannotReadDeflateOverHTTP2(t *testing.T) {
 	f := newFakeWorkspace(t)
-	ask := func(coding string) (*fhttp.Response, []byte, error) {
+	want := f.answers[wsKeyGuest]
+	ask := func(coding string) deflateAnswer {
+		f.mu.Lock()
 		f.packed[wsKeyGuest] = coding
+		f.mu.Unlock()
 		req, err := fhttp.NewRequest("POST", workspaceAPIBase+"rapi/auth/guest", bytes.NewReader([]byte("{}")))
 		if err != nil {
 			t.Fatal(err)
 		}
 		req.Header.Set("Content-Type", "application/json")
+		t0 := time.Now()
 		resp, err := GetSessionClient().Do(req)
 		if err != nil {
-			return nil, nil, err
+			return deflateAnswer{err: err, took: time.Since(t0)}
 		}
 		defer func() { _ = resp.Body.Close() }()
 		raw, err := io.ReadAll(resp.Body)
-		return resp, raw, err
+		return deflateAnswer{proto: resp.ProtoMajor, raw: raw, err: err, took: time.Since(t0)}
 	}
-	// The control: the same answer in gzip is read, over HTTP/2.
-	resp, raw, err := ask("gzip")
-	if err != nil || string(raw) != f.answers[wsKeyGuest] || resp.ProtoMajor != 2 {
-		t.Fatalf("the fixture does not do what it is for — the control answer: %d bytes, %v, HTTP/%d", len(raw), err, resp.ProtoMajor)
+	// The control: the same answer in gzip is read, over HTTP/2. Its error
+	// first and alone — there is no answer to look at behind one.
+	control := ask("gzip")
+	if control.err != nil {
+		t.Fatalf("the fixture does not do what it is for — the control request failed: %v", control.err)
 	}
-	if _, raw, err := ask("deflate"); err == nil {
-		t.Errorf("the library read a deflate answer over HTTP/2 (%d bytes) — workspaceAcceptEncoding may offer deflate again", len(raw))
+	if control.proto != 2 || string(control.raw) != want {
+		t.Fatalf("the fixture does not do what it is for — the control answer: %d bytes of %d over HTTP/%d", len(control.raw), len(want), control.proto)
+	}
+	got := ask("deflate")
+	switch verdict := got.verdict(want, fakeClientTimeout); verdict {
+	case deflateStillHangs:
+	case deflateIsRead:
+		t.Errorf("the library read a deflate answer over HTTP/2 (%d bytes, the answer sent) — workspaceAcceptEncoding may offer deflate again", len(got.raw))
+	default:
+		t.Errorf("a deflate answer over HTTP/2: %s — neither the defect this test pins nor its mending (after %v: %d bytes, %v)", verdict, got.took.Round(time.Millisecond), len(got.raw), got.err)
 	}
 }
+
+// fakeClientTimeout is the session client's timeout under the tests' seams
+// (fakeVK.options, useDial) — the one number both are built from.
+const fakeClientTimeout = 700 * time.Millisecond
+
+// deflateAnswer is what came of one request, and its reading for the test
+// above: a rule of its own, so that every branch of it is run
+// (TestDeflateVerdict) and not only the one the library takes today.
+type deflateAnswer struct {
+	proto int
+	raw   []byte
+	err   error
+	took  time.Duration
+}
+
+const (
+	deflateStillHangs = "the request hung until the client's timeout"
+	deflateIsRead     = "the answer was read whole"
+	deflateGarbled    = "an answer was read that is not the one sent"
+	deflateOtherError = "the request failed with something other than the client's timeout"
+	deflateTooSoon    = "the client's timeout was reported before it could have run out"
+)
+
+func (a deflateAnswer) verdict(want string, timeout time.Duration) string {
+	switch {
+	case a.err == nil && string(a.raw) == want:
+		return deflateIsRead
+	case a.err == nil:
+		return deflateGarbled
+	}
+	// The client's OWN timeout, by what the error is and by its words — a
+	// net.Error that says Timeout is said by a deadline of any kind.
+	var ne net.Error
+	if !errors.As(a.err, &ne) || !ne.Timeout() || !strings.Contains(a.err.Error(), "Client.Timeout") {
+		return deflateOtherError
+	}
+	if a.took < timeout*9/10 {
+		return deflateTooSoon
+	}
+	return deflateStillHangs
+}
+
+// Every branch of the reading: the one the library takes today is only the
+// first.
+func TestDeflateVerdict(t *testing.T) {
+	const want = `{"the":"answer"}`
+	const timeout = 700 * time.Millisecond
+	clientTimeout := &neturl.Error{Op: "Post", URL: "https://x.invalid/a", Err: timeoutError("net/http: request canceled (Client.Timeout exceeded while awaiting headers)")}
+	for _, c := range []struct {
+		name string
+		a    deflateAnswer
+		want string
+	}{
+		{"the defect: the client's timeout, waited out", deflateAnswer{err: clientTimeout, took: 702 * time.Millisecond}, deflateStillHangs},
+		{"mended: the answer sent, read", deflateAnswer{proto: 2, raw: []byte(want), took: 9 * time.Millisecond}, deflateIsRead},
+		{"an answer that is not the one sent", deflateAnswer{proto: 2, raw: []byte(want[:5]), took: 9 * time.Millisecond}, deflateGarbled},
+		{"an empty answer", deflateAnswer{proto: 2, took: 9 * time.Millisecond}, deflateGarbled},
+		{"a reset", deflateAnswer{err: &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}, took: 3 * time.Millisecond}, deflateOtherError},
+		{"a body cut short", deflateAnswer{proto: 2, err: io.ErrUnexpectedEOF, took: 3 * time.Millisecond}, deflateOtherError},
+		{"a decoder's refusal", deflateAnswer{proto: 2, err: flate.CorruptInputError(3), took: 3 * time.Millisecond}, deflateOtherError},
+		{"a timeout of another kind — a deadline of the socket's", deflateAnswer{err: &net.OpError{Op: "read", Net: "tcp", Err: os.ErrDeadlineExceeded}, took: 702 * time.Millisecond}, deflateOtherError},
+		{"words of the client's timeout in an error that is none", deflateAnswer{err: errors.New("a page that says Client.Timeout exceeded"), took: 702 * time.Millisecond}, deflateOtherError},
+		{"the client's timeout, said at once", deflateAnswer{err: clientTimeout, took: 12 * time.Millisecond}, deflateTooSoon},
+	} {
+		if got := c.a.verdict(want, timeout); got != c.want {
+			t.Errorf("%s: read as %q, want %q", c.name, got, c.want)
+		}
+	}
+}
+
+// timeoutError is an error that says it is a timeout, as the client's own does.
+type timeoutError string
+
+func (e timeoutError) Error() string   { return string(e) }
+func (e timeoutError) Timeout() bool   { return true }
+func (e timeoutError) Temporary() bool { return true }

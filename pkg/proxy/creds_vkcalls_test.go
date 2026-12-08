@@ -93,7 +93,7 @@ func (d fakeVKDialer) DialContext(ctx context.Context, _, _ string) (net.Conn, e
 
 func (f *fakeVK) options() []tls_client.HttpClientOption {
 	return []tls_client.HttpClientOption{
-		tls_client.WithTimeoutMilliseconds(700),
+		tls_client.WithTimeoutMilliseconds(int(fakeClientTimeout / time.Millisecond)),
 		tls_client.WithInsecureSkipVerify(),
 		tls_client.WithProxyDialerFactory(func(string, time.Duration, *net.TCPAddr, fhttp.Header, tls_client.Logger) (proxy.ContextDialer, error) {
 			return fakeVKDialer{f}, nil
