@@ -76,6 +76,9 @@ func TestASessionIsNotEndedForASilenceOlderThanItself(t *testing.T) {
 	s := newTenOnOneIdentity(t, 300*time.Millisecond, true)
 	stale := func() int { return strings.Count(say(), "SRTP read timeout, tunnel stale") }
 	up := func() int { return strings.Count(say(), "SRTP+TURN session established") }
+	// The stand returns at ten ACTIVE sessions, and a session is counted active
+	// before it says "established": the ten lines are waited for, not assumed.
+	waitUntil(t, "the ten sessions of the stand to say \"established\"", 10*time.Second, func() bool { return up() >= connsPerSlot })
 	if n := up(); n != connsPerSlot {
 		t.Fatalf("fixture: %d session(s) established as the stand came up, want %d", n, connsPerSlot)
 	}
