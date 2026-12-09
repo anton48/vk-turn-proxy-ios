@@ -1206,6 +1206,13 @@ type credPool struct {
 	size     int             // pool capacity, derived from NumConns via poolSizeForNumConns
 	cooldown time.Duration   // post-failure skip-fetch window (default 5m)
 	mode     string          // credCacheModeAnon / credCacheModeCookie — fixed at creation; what the cache file is stamped with and checked against
+	// controlTCP: the TURN control connection is TCP (proxy.Config.UseUDP is
+	// false — the app's default). It decides how long a seat may outlive its
+	// lease: closing a TCP control connection deletes the allocation at the
+	// relay (RFC 8656 §3.1), which frees the seat a second later (seatcool.go),
+	// while an allocation over UDP runs out its ~600 s refresh lifetime
+	// whatever the client does. Set once, at construction (seatCooldown).
+	controlTCP bool
 
 	// The relay health (relayhealth.go, credpool_relay.go): the standing of
 	// every relay address by host:port, the user's override setting, each
@@ -1752,7 +1759,21 @@ func (cp *credPool) coldStartTargetValue() int {
 	return cp.coldStartTarget
 }
 
-func newCredPool(ctx context.Context, size int, cooldown time.Duration, cachePath string, fetch func(bool, int) (string, *TURNCreds, error)) *credPool {
+// credPoolOption tunes a pool at construction. Options apply BEFORE
+// loadFromDisk reads the file's cooldowns, so an option that changes how a
+// clock is read (withControlTCP) is in force for the load itself.
+type credPoolOption func(*credPool)
+
+// withControlTCP says the TURN control connection is TCP (the app's default
+// transport): the relay deletes an allocation when its control connection
+// closes (RFC 8656 §3.1), so a credential's seats are reusable a second after
+// its lease ends instead of after VK's 600 s lifetime — see seatCooldown.
+// False keeps the historical, conservative view.
+func withControlTCP(tcp bool) credPoolOption {
+	return func(cp *credPool) { cp.controlTCP = tcp }
+}
+
+func newCredPool(ctx context.Context, size int, cooldown time.Duration, cachePath string, fetch func(bool, int) (string, *TURNCreds, error), opts ...credPoolOption) *credPool {
 	if size < 1 {
 		size = 1
 	}
@@ -1794,6 +1815,9 @@ func newCredPool(ctx context.Context, size int, cooldown time.Duration, cachePat
 		peerHandshakes: map[int]peerHandshake{},
 		peerFailures:   map[string]handshakeObservation{},
 	}
+	for _, o := range opts {
+		o(cp)
+	}
 	if cachePath != "" {
 		cp.loadFromDisk()
 		// Periodic-save goroutine keeps lastUsedAt fresh on disk so a
@@ -1802,7 +1826,11 @@ func newCredPool(ctx context.Context, size int, cooldown time.Duration, cachePat
 		cp.saverDone = make(chan struct{})
 		go cp.runPeriodicSave(ctx)
 	}
-	log.Printf("credpool: initialized with %d slots (expiry-buffer=%s, cooldown=%s, cache=%q)", size, credExpiryBuffer, cp.cooldown, cachePath)
+	transport := "udp"
+	if cp.controlTCP {
+		transport = "tcp"
+	}
+	log.Printf("credpool: initialized with %d slots (expiry-buffer=%s, cooldown=%s, control=%s, cache=%q)", size, credExpiryBuffer, cp.cooldown, transport, cachePath)
 	return cp
 }
 
@@ -1922,12 +1950,13 @@ func (cp *credPool) loadFromDisk() {
 		var lastUsed, availableAt, said time.Time
 		on := map[string]*relayHist{}
 		star := false
+		seatCooldown := cp.seatCooldown()
 		for relay, unix := range entry.UsedOn {
 			if relay == "" || unix <= 0 {
 				continue
 			}
 			h := &relayHist{lastUsedAt: time.Unix(unix, 0)}
-			if ready := h.lastUsedAt.Add(credSaturationCooldown); now.Before(ready) {
+			if ready := h.lastUsedAt.Add(seatCooldown); now.Before(ready) {
 				h.availableAt = ready
 			}
 			if h.lastUsedAt.After(said) {
@@ -1942,7 +1971,7 @@ func (cp *credPool) loadFromDisk() {
 		}
 		if len(on) == 0 && !star && entry.LastUsedAt > 0 {
 			lastUsed = time.Unix(entry.LastUsedAt, 0)
-			ready := lastUsed.Add(credSaturationCooldown)
+			ready := lastUsed.Add(seatCooldown)
 			if now.Before(ready) {
 				availableAt = ready
 			}
@@ -2077,6 +2106,7 @@ func (cp *credPool) saveToDisk() {
 
 	now := time.Now()
 	cp.mu.Lock()
+	seatCooldown := cp.seatCooldown()
 	f := credCacheFile{
 		Version: credCacheVersion,
 		SavedAt: now.Unix(),
@@ -2103,7 +2133,7 @@ func (cp *credPool) saveToDisk() {
 		// stays the latest of them all (the Swift seed reads it).
 		var usedOn map[string]int64
 		note := func(relay string, at time.Time) {
-			if relay == "" || at.IsZero() || now.Sub(at) >= credSaturationCooldown {
+			if relay == "" || at.IsZero() || now.Sub(at) >= seatCooldown {
 				return
 			}
 			if usedOn == nil {
@@ -2150,7 +2180,7 @@ func (cp *credPool) saveToDisk() {
 			}
 		}
 		for relay, at := range cp.relayUsedAt {
-			if now.Sub(at) < credSaturationCooldown {
+			if now.Sub(at) < seatCooldown {
 				if f.RelayUsedAt == nil {
 					f.RelayUsedAt = map[string]int64{}
 				}
@@ -3209,6 +3239,34 @@ func (cp *credPool) applySaturationLocked(slot int, relay string, cooldown time.
 	h.saturationTimer = time.AfterFunc(cooldown, cp.broadcastSlotAvailable)
 }
 
+// seatCooldown is how long a credential's seats on a relay may still be held
+// after the last lease on them ended — the wait before the same credential is
+// trusted on that relay again.
+//
+// Over UDP control: the full credSaturationCooldown. The relay is never told
+// the client went away (a Refresh(lifetime=0) from a socket that has died
+// does not get there), so an allocation lives out its ~600 s refresh
+// lifetime and its seat with it.
+//
+// Over TCP control: the relay's second, and no more. Closing the control
+// connection deletes the allocation (RFC 8656 §3.1: "If the client's control
+// connection is closed ... the server MUST delete the allocation"), and the
+// seat is free a second after the deallocate (seatcool.go — measured
+// 2026-09-21). The maintainer's answer in the path-change issue: over TCP
+// the relay "should accept right away, yes — over UDP, no". Benching for
+// 10½ minutes behind a connection that has already freed everything is what
+// made "Reset TURN Cache" the only way out of a Wi-Fi↔LTE flip.
+//
+// A wrong guess here is not free but is bounded and self-correcting: the
+// next allocate that really does hit 486 benches the slot through the normal
+// markSaturated path (3 m, or 11 m with seats still out).
+func (cp *credPool) seatCooldown() time.Duration {
+	if cp.controlTCP {
+		return seatCoolFor + time.Second
+	}
+	return credSaturationCooldown
+}
+
 // MarkInUseSlotsForPathChange is called from Swift's NWPathMonitor on every
 // real (deduped) network-path transition. For each pool slot that VK
 // almost-certainly still holds allocations for (active>0 OR lastUsedAt
@@ -3237,6 +3295,13 @@ func (cp *credPool) applySaturationLocked(slot int, relay string, cooldown time.
 // REACHES it frees the seat — one second later (measured 2026-09-21,
 // seatcool.go; the 486s that build 69's wgForceReconnect test drew 0.4–0.8 s
 // behind its Refresh(0) were that second).
+//
+// 🚫 Over TCP control the 600 s premise does not hold: a closed control
+// connection deletes the allocation at the relay (RFC 8656 §3.1), so the
+// seats are gone by the time the next allocate arrives and only the relay's
+// second is owed (seatCooldown). The UDP window there benched every slot for
+// 10½ minutes after a network flip, and the field's only way out was
+// Settings › Reset TURN Cache (the issue's build-502 log).
 func (cp *credPool) MarkInUseSlotsForPathChange() {
 	cp.mu.Lock()
 	cp.pathChangedHealthLocked() // the relay marks were about the old network (credpool_relay.go)
@@ -3247,6 +3312,18 @@ func (cp *credPool) MarkInUseSlotsForPathChange() {
 	// cost is just one wasted allocate attempt that hits 486 and
 	// re-marks via the existing path — bounded harm.
 	const safetyBuffer = 30 * time.Second
+	// How long the seats a path change has just killed may still be held:
+	// over UDP the allocation's 600 s lifetime plus the skew buffer; over TCP
+	// only the relay's second — the server deleted the allocation with the
+	// control connection (seatCooldown). Marking the TCP case with the UDP
+	// window is what parked every slot for 10½ minutes after a Wi-Fi↔LTE
+	// flip (build 502's log; the issue's "Reset TURN Cache" workaround), so
+	// the hold is chosen by the transport, not the constant.
+	hold := vkAllocLifetime + safetyBuffer
+	if cp.controlTCP {
+		hold = cp.seatCooldown()
+	}
+
 	// Minimum age of lastUsedAt for "active-recent" classification to
 	// fire. Below this threshold the slot was just-released by a conn
 	// that briefly touched it during the current path-cascade — kernel
@@ -3363,8 +3440,8 @@ func (cp *credPool) MarkInUseSlotsForPathChange() {
 				continue
 			}
 
-			// remaining = (anchor + vkAllocLifetime + safetyBuffer) - now
-			remaining := vkAllocLifetime - now.Sub(anchor) + safetyBuffer
+			// remaining = (anchor + hold) - now
+			remaining := hold - now.Sub(anchor)
 			if remaining <= 0 {
 				continue
 			}
