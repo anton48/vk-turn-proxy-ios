@@ -86,7 +86,7 @@ type deallocTap struct {
 	mute     atomic.Bool
 	seen     atomic.Int32 // deallocates that reached the tap
 	passed   atomic.Int32 // … and were handed on to the relay
-	onPass   func()       // called right before a deallocate is handed on; set before the stand runs
+	onPass   func()       // called right before a deallocate is handed on; set by setOnPass
 	// onDealloc is told of every deallocate handed on: the client socket it came from
 	// and whether it carries credentials (the first of a confirmed pair does not, and
 	// the relay answers it with a 401 — it frees nothing). Set before the stand runs.
@@ -174,13 +174,32 @@ func (tap *deallocTap) serve() {
 	}
 }
 
+// setOnPass / setOnDealloc: the tap's serve goroutine is already running when a
+// stand hands it its hooks, so they are handed over and read under the tap's lock
+// — a plain assignment behind `go tap.serve()` is a write the reader is not
+// ordered with (the race detector said so, 2026-12-09).
+func (tap *deallocTap) setOnPass(f func()) {
+	tap.mu.Lock()
+	tap.onPass = f
+	tap.mu.Unlock()
+}
+
+func (tap *deallocTap) setOnDealloc(f func(from string, authenticated bool)) {
+	tap.mu.Lock()
+	tap.onDealloc = f
+	tap.mu.Unlock()
+}
+
 func (tap *deallocTap) handOn(up *net.UDPConn, pkt []byte, from string) {
-	if tap.onPass != nil {
-		tap.onPass()
+	tap.mu.Lock()
+	onPass, onDealloc := tap.onPass, tap.onDealloc
+	tap.mu.Unlock()
+	if onPass != nil {
+		onPass()
 	}
-	if tap.onDealloc != nil {
+	if onDealloc != nil {
 		m := &stun.Message{Raw: append([]byte(nil), pkt...)}
-		tap.onDealloc(from, m.Decode() == nil && m.Contains(stun.AttrMessageIntegrity))
+		onDealloc(from, m.Decode() == nil && m.Contains(stun.AttrMessageIntegrity))
 	}
 	tap.passed.Add(1)
 	_, _ = up.Write(pkt)

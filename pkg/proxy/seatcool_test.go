@@ -481,7 +481,7 @@ func newLaggingRelay(t *testing.T, quota int, lag time.Duration, known func(stri
 	}
 	if overUDP {
 		tap := newDeallocTap(t, relayAddr, 0)
-		tap.onDealloc = onDealloc
+		tap.setOnDealloc(onDealloc)
 		lr.addr, lr.seen = tap.addr(), func() int { return int(tap.seen.Load()) }
 		return lr
 	}

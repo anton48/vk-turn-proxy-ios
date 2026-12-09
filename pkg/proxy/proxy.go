@@ -335,6 +335,13 @@ type Proxy struct {
 
 	// Watchdog: last time a packet was received (unix seconds).
 	// Used to detect dead tunnels after iOS freeze/thaw.
+	//
+	// The SERVER's answer to a new session's handshake is such a packet —
+	// noteServerAnswered. A session reader that times out asks this ONE stamp
+	// whether the whole tunnel is stale (three minutes): without the
+	// handshake counted, a session made a minute ago was ended for a silence
+	// older than itself — every session of the tunnel at once, behind an
+	// outage the wake probe had just repaired (the field, 2026-12-09).
 	lastRecvTime atomic.Int64
 
 	// Cumulative attempts invalidated by process suspension or a wake callback.
@@ -1507,6 +1514,12 @@ func (p *Proxy) runDiagnosticHeartbeat(ctx context.Context, window, interval tim
 	}
 }
 
+// noteServerAnswered is called where a session function logs "session
+// established" behind a handshake the SERVER answered through the relay (DTLS,
+// SRTP, WRAP-A's getconf) — 🚫 not by the direct transport, whose "established"
+// is the relay's answer alone.
+func (p *Proxy) noteServerAnswered() { p.lastRecvTime.Store(time.Now().Unix()) }
+
 func (p *Proxy) runWatchdog() {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
@@ -2644,6 +2657,7 @@ func (p *Proxy) runDTLSSession(sessCtx context.Context, linkID string, readyCh c
 	p.signalBootstrapDone(nil)
 
 	p.noteSessionUp(connIdx) // the retry floor's evidence that the network works — retryfloor.go
+	p.noteServerAnswered()   // …and the tunnel's: the server's answer is a packet received
 	log.Printf("proxy: [conn %d, cred %d] DTLS+TURN session established", connIdx, credSlot)
 	p.resetProbeMarks(connIdx) // this session's pings start from seq 1, and so do its marks — wakeprobe.go
 
@@ -3315,6 +3329,7 @@ func (p *Proxy) runWrapASession(sessCtx context.Context, linkID string, readyCh 
 	p.signalBootstrapDone(nil)
 
 	p.noteSessionUp(connIdx) // the retry floor's evidence that the network works — retryfloor.go
+	p.noteServerAnswered()   // …and the tunnel's: the server's answer is a packet received
 	// The SERVER answered through this relay — DTLS and its GETCONF: the pool
 	// is told, as the DTLS family tells it from its handshake. This transport
 	// can SET the relay's peer mark (the refusal met inside the first write),
@@ -5505,6 +5520,7 @@ func (p *Proxy) runSRTPSession(sessCtx context.Context, linkID string, readyCh c
 	p.signalBootstrapDone(nil)
 
 	p.noteSessionUp(connIdx) // the retry floor's evidence that the network works — retryfloor.go
+	p.noteServerAnswered()   // …and the tunnel's: the server's answer is a packet received
 	log.Printf("proxy: [conn %d, cred %d] SRTP+TURN session established", connIdx, credSlot)
 	p.resetProbeMarks(connIdx) // this session's pings start from seq 1, and so do its marks — wakeprobe.go
 

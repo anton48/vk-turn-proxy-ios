@@ -119,11 +119,11 @@ func newRelayJoinStand(t *testing.T, cfg Config, peer *net.UDPAddr) (*relayJoinS
 	s.p = NewProxy(cfg)
 	s.p.peer = peer // Start would resolve it; the stand runs one session function, not the proxy
 	t.Cleanup(s.p.cancel)
-	s.tap.onPass = func() {
+	s.tap.setOnPass(func() {
 		s.mu.Lock()
 		s.leasesAtPass = append(s.leasesAtPass, int32(s.leases()))
 		s.mu.Unlock()
-	}
+	})
 	return s, srv.AllocationCount
 }
 
