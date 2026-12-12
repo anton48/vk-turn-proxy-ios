@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -521,6 +522,43 @@ func TestAnImmediateWakeIsNotReplacedByALaterOne(t *testing.T) {
 		ch := arm(cp, func() { cp.armHealthWakeLocked(in(30 * time.Second)) })
 		if took, ok := woken(ch, 400*time.Millisecond); ok {
 			t.Fatalf("woken after %s with the only wake half a minute away", took.Round(time.Millisecond))
+		}
+	})
+	// The narrower window: the wake's moment has COME and the runtime has not
+	// run its callback yet. With one P and this goroutine spinning, nothing
+	// else can run — the timer is due and still stoppable when the later wake
+	// is asked for.
+	t.Run("due and not yet run, then a later one", func(t *testing.T) {
+		defer runtime.GOMAXPROCS(runtime.GOMAXPROCS(1))
+		cp := newPool(t)
+		ch := arm(cp, func() {
+			cp.armHealthWakeLocked(past())
+			for start := time.Now(); time.Since(start) < 5*time.Millisecond; {
+			}
+			cp.armHealthWakeLocked(in(30 * time.Second))
+		})
+		if took, ok := woken(ch, time.Second); !ok {
+			t.Fatal("a wake that was due and had not run yet was stopped and replaced by one half a minute away")
+		} else if took > 200*time.Millisecond {
+			t.Fatalf("the wake came after %s — want it at once", took.Round(time.Millisecond))
+		}
+	})
+	// A wake that was GIVEN leaves nothing on record: the next one, later, is
+	// armed and given too.
+	t.Run("given, then asked again", func(t *testing.T) {
+		cp := newPool(t)
+		if _, ok := woken(arm(cp, func() { cp.armHealthWakeLocked(in(50 * time.Millisecond)) }), time.Second); !ok {
+			t.Fatal("the precondition: the first wake was not given")
+		}
+		time.Sleep(20 * time.Millisecond) // the callback has let go of the lock
+		cp.mu.Lock()
+		left := cp.healthTimer != nil || !cp.healthWakeAt.IsZero()
+		cp.mu.Unlock()
+		if left {
+			t.Fatal("a wake that was given is still on record as armed")
+		}
+		if took, ok := woken(arm(cp, func() { cp.armHealthWakeLocked(in(150 * time.Millisecond)) }), time.Second); !ok || took < 100*time.Millisecond {
+			t.Fatalf("the next wake: woken=%v after %s — want it about 150 ms on", ok, took.Round(time.Millisecond))
 		}
 	})
 	// The shape it was found in: one credential, two relays, two connections.

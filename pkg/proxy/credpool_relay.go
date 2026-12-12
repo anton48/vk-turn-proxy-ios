@@ -626,13 +626,24 @@ func (cp *credPool) healthParkLocked() error {
 // pause's end, a clock's end), keeping the earliest moment asked for. A moment
 // already past is armed a millisecond ahead.
 //
-// 🚫 healthWakeAt is the moment the armed timer FIRES — one reading of the
-// clock decides it, and the "is an earlier wake armed" question is asked of
-// it. It used to hold the moment ASKED for: a wake asked for at once was then
-// on record as a moment in the past, the next call took its timer for one long
-// fired, stopped it and armed its own — half a minute later (two connections
-// on two relays of one credential: the first's relay usable at once, the
-// second's in thirty seconds, and the first slept on).
+// 🚫 The record (healthTimer, healthWakeAt) is of a wake that has NOT BEEN
+// GIVEN yet, and only the timer's own callback takes it down — under the
+// lock, before it broadcasts. Two earlier shapes lost a wake:
+//
+//   - healthWakeAt held the moment ASKED for: a wake asked for at once was on
+//     record as a moment in the past, the next call took its timer for one
+//     long fired, stopped it and armed its own half a minute later;
+//   - healthWakeAt held the moment the timer fires, and "is an earlier wake
+//     armed" was asked as "is that moment still ahead": a timer whose moment
+//     had come but whose callback the runtime had not run yet read as done —
+//     and was still stoppable.
+//
+// So the question is asked of the record alone: a wake on record for `fire` or
+// earlier stands, however long ago its moment was. One on record for later is
+// stopped and replaced; should the stop find it already fired (on the stock
+// runtime it cannot — it was set for a moment still ahead; the app's runtime
+// counts sleep in its clock and that is not shown there), its callback is on
+// its way and nothing is armed over it.
 func (cp *credPool) armHealthWakeLocked(at time.Time) {
 	if at.IsZero() {
 		return
@@ -642,14 +653,23 @@ func (cp *credPool) armHealthWakeLocked(at time.Time) {
 	if !fire.After(now) {
 		fire = now.Add(time.Millisecond)
 	}
-	if cp.healthTimer != nil && cp.healthWakeAt.After(now) && !cp.healthWakeAt.After(fire) {
-		return // an earlier wake is already armed
-	}
 	if cp.healthTimer != nil {
-		cp.healthTimer.Stop()
+		if !cp.healthWakeAt.After(fire) || !cp.healthTimer.Stop() {
+			return // an earlier wake is on record — armed, or due and about to be given
+		}
 	}
 	cp.healthWakeAt = fire
-	cp.healthTimer = time.AfterFunc(fire.Sub(now), cp.broadcastSlotAvailable)
+	cp.healthTimer = time.AfterFunc(fire.Sub(now), cp.healthWakeFired)
+}
+
+// healthWakeFired is the wake timer's callback: the record comes down, then
+// the parked connections are woken. A timer on record is never replaced once
+// it has fired (armHealthWakeLocked), so the record it clears is its own.
+func (cp *credPool) healthWakeFired() {
+	cp.mu.Lock()
+	cp.healthTimer, cp.healthWakeAt = nil, time.Time{}
+	cp.mu.Unlock()
+	cp.broadcastSlotAvailable()
 }
 
 // wakeParkedAtClockEnd is the END of every hand-out (handOut defers it): when
