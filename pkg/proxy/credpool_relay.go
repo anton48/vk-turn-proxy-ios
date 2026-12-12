@@ -9,7 +9,6 @@ package proxy
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -672,9 +671,10 @@ func (cp *credPool) healthWakeFired() {
 	cp.broadcastSlotAvailable()
 }
 
-// wakeParkedAtClockEnd is the END of every hand-out (handOut defers it): when
-// the hand-out parked the connection — whatever the park — the pool's wake is
-// armed for the nearest pending clock's end.
+// wakeUnseatedAtNextEnd is the END of every hand-out (handOut defers it): when
+// the hand-out seated nobody — whatever the park, or the mint's own failure —
+// the pool's wake is armed for the nearest end of a pending relay clock and of
+// a mint pause.
 //
 // A bench has its own timer (applySaturationLocked), a seat's return and a
 // finished mint their broadcast, the breaker's and the relay health's parks
@@ -693,14 +693,55 @@ func (cp *credPool) healthWakeFired() {
 // read here instead, a clock that ran out between the readiness check and the
 // park was "already out" — no wake, and a usable slot beside a parked
 // connection.
-func (cp *credPool) wakeParkedAtClockEnd(connIdx int, asked time.Time, err error) {
-	var park *poolParkError
-	if !errors.As(err, &park) {
-		return
+//
+// 🚫 "Seated nobody", not "parked": the hand-out that ends in its mint's own
+// failure returns that error, no park — and its connection waits all the same,
+// 2–7 s or a dormancy, on the pool's channel.
+func (cp *credPool) wakeUnseatedAtNextEnd(connIdx int, asked time.Time, err error) {
+	if err == nil {
+		return // seated: this connection waits for nothing
 	}
 	cp.mu.Lock()
 	cp.armClockWakeLocked(connIdx, asked)
+	cp.armMintPauseWakeLocked(asked)
 	cp.mu.Unlock()
+}
+
+// beginMintPauseLocked is the ONE place a mint pause begins: a mint into slot
+// failed (a connection's own, or the grower's fill), no new one goes there for
+// cp.cooldown — and the pool's wake is armed for the pause's end. Until
+// 2026-12-12 nothing announced that end: a connection parked because every
+// slot it could mint into was paused came back on its own timer, 2–7 s or a
+// 30–60-s dormancy behind it.
+//
+// 🚫 Armed HERE, where the pause begins, and not only behind a hand-out: the
+// grower's failed fill begins a pause while the connections are already
+// parked (on the cap, for that very fetch) — they asked before there was a
+// pause to arm for.
+// 🚫 The failed mint itself is NOT announced: it is no news that lets anyone
+// succeed, and a broadcast there would send the herd into the next slot at
+// once — one failure turned into a pool's worth of mints in a row.
+func (cp *credPool) beginMintPauseLocked(slot int) {
+	until := time.Now().Add(cp.cooldown)
+	cp.pool[slot].cooldownUntil = until
+	cp.armHealthWakeLocked(until)
+}
+
+// armMintPauseWakeLocked arms the wake for the NEAREST end of a mint pause
+// that was still running at `asked`, over every slot — the timer keeps one
+// moment, so whoever is woken at one pause's end and still has no seat arms
+// the next. A pause out since `asked` is armed for at once; one out BEFORE it
+// was no reason for the wait. Whether the slot is a mint target then is the
+// woken hand-out's to judge, not asked here. Caller holds cp.mu.
+func (cp *credPool) armMintPauseWakeLocked(asked time.Time) {
+	var next time.Time
+	for slot := range cp.pool {
+		until := cp.pool[slot].cooldownUntil
+		if until.After(asked) && (next.IsZero() || until.Before(next)) {
+			next = until
+		}
+	}
+	cp.armHealthWakeLocked(next) // the zero time: no pause running, nothing armed
 }
 
 // armClockWakeLocked arms the wake for the NEAREST end of a relay clock that

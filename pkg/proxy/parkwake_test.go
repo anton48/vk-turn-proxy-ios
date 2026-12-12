@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -440,10 +441,10 @@ func TestTheClockWakeIsArmedInOnePlace(t *testing.T) {
 		calls += strings.Count(goFile(t, f), "cp.armClockWakeLocked(")
 	}
 	if calls != 1 {
-		t.Fatalf("armClockWakeLocked is called from %d places — want one, wakeParkedAtClockEnd", calls)
+		t.Fatalf("armClockWakeLocked is called from %d places — want one, wakeUnseatedAtNextEnd", calls)
 	}
 	if !strings.Contains(goFile(t, "credpool_relay.go"), "\tcp.armClockWakeLocked(connIdx, asked)\n") {
-		t.Fatal("wakeParkedAtClockEnd does not hand the hand-out's own moment to armClockWakeLocked")
+		t.Fatal("wakeUnseatedAtNextEnd does not hand the hand-out's own moment to armClockWakeLocked")
 	}
 }
 
@@ -583,4 +584,268 @@ func TestAnImmediateWakeIsNotReplacedByALaterOne(t *testing.T) {
 			t.Fatalf("the wake came after %s — want it at once", took.Round(time.Millisecond))
 		}
 	})
+}
+
+// The pause behind a FAILED mint (cooldownUntil) bars a new mint into its slot,
+// and its end is what lets a waiting connection mint again — nothing announced
+// it: the connections came back on their own timers, 2–7 s or a 30–60-s
+// dormancy. It is announced where the pause BEGINS (both writers, one helper)
+// and behind every hand-out that ends with no seat.
+func TestAConnectionIsWokenAtAMintPausesEnd(t *testing.T) {
+	cookieTestMode(t, "https://vk.ru/call/join/abcdef", "https://vk.ru/call/join/ghijkl")
+	const noSlot, capPark = "no slot available", "cold-start cap"
+	// slot 0 is full: ten seats on relayA. conns sizes the cold-start cap.
+	pool := func(t *testing.T, size, conns int, pause time.Duration, fetch func(bool, int) (string, *TURNCreds, error)) *credPool {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		cp := newCredPool(ctx, size, pause, "", fetch)
+		cp.setColdStartTarget(conns)
+		c := &TURNCreds{Username: futureUser("full"), Password: "p", Address: relayA, Addresses: []string{relayA}}
+		cp.mu.Lock()
+		cp.placeLocked(0, credPoolEntry{addr: relayA, addrs: []string{relayA}, creds: c, ts: time.Now()})
+		for i := 0; i < connsPerSlot; i++ {
+			cp.seatLocked(0, relayA)
+		}
+		cp.mu.Unlock()
+		return cp
+	}
+	paused := func(cp *credPool, slot int, d time.Duration) {
+		cp.mu.Lock()
+		cp.pool[slot].cooldownUntil = time.Now().Add(d)
+		cp.mu.Unlock()
+	}
+	park := func(t *testing.T, cp *credPool, conn int, which string) *poolParkError {
+		t.Helper()
+		_, _, _, err := cp.get(conn, false)
+		var p *poolParkError
+		if !errors.As(err, &p) || !strings.Contains(p.msg, which) {
+			t.Fatalf("conn %d: want the «%s» park, got %v", conn, which, err)
+		}
+		return p
+	}
+	woken := func(ch <-chan struct{}, within time.Duration) (time.Duration, bool) {
+		start := time.Now()
+		select {
+		case <-ch:
+			return time.Since(start), true
+		case <-time.After(within):
+			return within, false
+		}
+	}
+	armed := func(cp *credPool) bool {
+		cp.mu.Lock()
+		defer cp.mu.Unlock()
+		return !cp.healthWakeAt.IsZero()
+	}
+	var failed = errors.New("the mint failed")
+	failing := func(bool, int) (string, *TURNCreds, error) { return "", nil, failed }
+	// minting counts its calls and hands out a credential on relayB.
+	minting := func(n *atomic.Int32) func(bool, int) (string, *TURNCreds, error) {
+		return func(bool, int) (string, *TURNCreds, error) {
+			k := n.Add(1)
+			return relayB, &TURNCreds{Username: futureUser(fmt.Sprintf("minted-%d", k)), Password: "p", Address: relayB, Addresses: []string{relayB}}, nil
+		}
+	}
+
+	// The connection whose own mint failed: it is told the failure, not a
+	// park, and waits on the pool's current channel.
+	t.Run("the connection whose own mint failed", func(t *testing.T) {
+		cp := pool(t, 2, 20, 400*time.Millisecond, failing)
+		_, _, _, err := cp.get(15, false)
+		var p *poolParkError
+		if !errors.Is(err, failed) || errors.As(err, &p) {
+			t.Fatalf("the precondition: want the mint's own failure, got %v", err)
+		}
+		cp.mu.Lock()
+		began := time.Now().Before(cp.pool[1].cooldownUntil)
+		cp.mu.Unlock()
+		if !began {
+			t.Fatal("the precondition: the failed mint began no pause on slot 1")
+		}
+		took, ok := woken(cp.slotAvailableChannel(), 3*time.Second)
+		if !ok {
+			t.Fatal("the connection was not woken when the pause behind its failed mint ran out")
+		}
+		if took < 300*time.Millisecond || took > 900*time.Millisecond {
+			t.Fatalf("woken after %s — want the pause's end, about 400 ms", took.Round(time.Millisecond))
+		}
+	})
+	// A connection parked on "no slot" because the one slot it could mint into
+	// is paused: woken at the pause's end, and then it mints.
+	t.Run("parked on no slot, the mint target paused", func(t *testing.T) {
+		var mints atomic.Int32
+		cp := pool(t, 2, 20, 2*time.Minute, minting(&mints))
+		paused(cp, 1, 400*time.Millisecond)
+		p := park(t, cp, 15, noSlot)
+		took, ok := woken(p.wake, 3*time.Second)
+		if !ok {
+			t.Fatal("the parked connection was not woken when the mint pause ran out")
+		}
+		if took < 300*time.Millisecond {
+			t.Fatalf("woken after %s — before the pause ran out (400 ms)", took.Round(time.Millisecond))
+		}
+		if n := mints.Load(); n != 0 {
+			t.Fatalf("%d mints before the pause's end — want none", n)
+		}
+		if _, _, slot, err := cp.get(15, false); err != nil || slot != 1 || mints.Load() != 1 {
+			t.Fatalf("after the wake: slot %d, %v, %d mints — want a seat on slot 1 behind one mint", slot, err, mints.Load())
+		}
+	})
+	// Two pauses: the wake comes at the nearest; parked again with the second
+	// still running, the connection is woken at ITS end.
+	t.Run("the next pause behind the first", func(t *testing.T) {
+		cp := pool(t, 3, 30, 2*time.Minute, nil)
+		paused(cp, 1, 300*time.Millisecond)
+		paused(cp, 2, 900*time.Millisecond)
+		took, ok := woken(park(t, cp, 25, noSlot).wake, 3*time.Second)
+		if !ok || took > 600*time.Millisecond {
+			t.Fatalf("the first wake: woken=%v after %s — want the NEAREST pause's end, about 300 ms", ok, took.Round(time.Millisecond))
+		}
+		cp.mu.Lock()
+		cp.pool[1].fetching = true // another connection took slot 1 for its mint
+		cp.mu.Unlock()
+		if took, ok := woken(park(t, cp, 25, noSlot).wake, 3*time.Second); !ok {
+			t.Fatal("parked again with the second pause still running, the connection was not woken at its end")
+		} else if took < 300*time.Millisecond {
+			t.Fatalf("the second wake came after %s — before the second pause ran out", took.Round(time.Millisecond))
+		}
+	})
+	// The pause begins AFTER the connection parked — the grower's fill fails
+	// while the connection waits on the cap for that very fetch. Only the
+	// pause's own beginning can arm its end.
+	t.Run("a pause begun by the grower's failed fill behind the park", func(t *testing.T) {
+		release := make(chan struct{})
+		cp := pool(t, 2, 20, 400*time.Millisecond, func(bool, int) (string, *TURNCreds, error) {
+			<-release
+			return "", nil, failed
+		})
+		done := make(chan bool, 1)
+		go func() { done <- cp.tryFill(1, false, 0) }()
+		for deadline := time.Now().Add(2 * time.Second); ; {
+			cp.mu.Lock()
+			fetching := cp.pool[1].fetching
+			cp.mu.Unlock()
+			if fetching {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("the precondition: the grower's fill never began its fetch")
+			}
+			time.Sleep(time.Millisecond)
+		}
+		p := park(t, cp, 15, capPark)
+		close(release)
+		select {
+		case filled := <-done:
+			if filled {
+				t.Fatal("the precondition: the grower's fill did not fail")
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("the precondition: the grower's fill never returned")
+		}
+		took, ok := woken(p.wake, 3*time.Second)
+		if !ok {
+			t.Fatal("the pause the grower's failed fill began ran out and the parked connection was not woken")
+		}
+		if took < 300*time.Millisecond || took > 900*time.Millisecond {
+			t.Fatalf("woken after %s — want the pause's end, about 400 ms behind the failure", took.Round(time.Millisecond))
+		}
+	})
+	// The pause runs out while the hand-out is under way (during its mint into
+	// another slot). It was running when the hand-out was asked — at once.
+	t.Run("the pause runs out inside the hand-out", func(t *testing.T) {
+		var n atomic.Int32
+		cp := pool(t, 3, 30, 2*time.Minute, func(bool, int) (string, *TURNCreds, error) {
+			if n.Add(1) == 1 {
+				time.Sleep(150 * time.Millisecond)
+				return relayC, &TURNCreds{Username: futureUser("minted-pending"), Password: "p", Address: relayC, Addresses: []string{relayC}}, nil
+			}
+			return relayB, &TURNCreds{Username: futureUser("minted-usable"), Password: "p", Address: relayB, Addresses: []string{relayB}}, nil
+		})
+		cp.mu.Lock()
+		cp.relayUsedAt[relayC] = time.Now() // what the first mint brings is pending for minutes
+		cp.mu.Unlock()
+		paused(cp, 1, 50*time.Millisecond)
+		p := park(t, cp, 25, "fresh credential is pending")
+		if took, ok := woken(p.wake, 3*time.Second); !ok || took > 200*time.Millisecond {
+			t.Fatalf("woken=%v after %s — the pause was out before the park; want the wake at once", ok, took.Round(time.Millisecond))
+		}
+		if _, _, slot, err := cp.get(25, false); err != nil || slot != 1 {
+			t.Fatalf("after the wake: slot %d, %v — want a seat on slot 1 behind a mint", slot, err)
+		}
+	})
+	// The clock's wake behind a hand-out that ended in the mint's own failure —
+	// no park, no seat: the connection waits all the same.
+	t.Run("a failed mint's return is woken at a pending clock's end", func(t *testing.T) {
+		cp := pool(t, 3, 30, 2*time.Minute, failing)
+		c := &TURNCreds{Username: futureUser("pending"), Password: "p", Address: relayB, Addresses: []string{relayB}}
+		cp.mu.Lock()
+		cp.placeLocked(1, credPoolEntry{addr: relayB, addrs: []string{relayB}, creds: c, ts: time.Now()})
+		cp.pool[1].availableAt = time.Now().Add(400 * time.Millisecond)
+		cp.mu.Unlock()
+		_, _, _, err := cp.get(25, false)
+		var p *poolParkError
+		if !errors.Is(err, failed) || errors.As(err, &p) {
+			t.Fatalf("the precondition: want the mint's own failure, got %v", err)
+		}
+		took, ok := woken(cp.slotAvailableChannel(), 3*time.Second)
+		if !ok {
+			t.Fatal("behind its failed mint the connection was not woken when another slot's clock ran out")
+		}
+		if took < 300*time.Millisecond || took > 900*time.Millisecond {
+			t.Fatalf("woken after %s — want the pending clock's end, about 400 ms", took.Round(time.Millisecond))
+		}
+		if _, _, slot, err := cp.get(25, false); err != nil || slot != 1 {
+			t.Fatalf("after the wake: slot %d, %v — want a seat on slot 1", slot, err)
+		}
+	})
+	// The arms that must NOT wake.
+	t.Run("a pause out before the hand-out was asked arms nothing", func(t *testing.T) {
+		cp := pool(t, 2, 20, 2*time.Minute, nil)
+		paused(cp, 1, -time.Second)
+		cp.mu.Lock()
+		cp.pool[1].fetching = true // held by a fetch in flight: the cap parks the caller
+		cp.mu.Unlock()
+		p := park(t, cp, 15, capPark)
+		if took, ok := woken(p.wake, 700*time.Millisecond); ok {
+			t.Fatalf("woken after %s with no pause running — a wake for a pause already out", took.Round(time.Millisecond))
+		}
+		if armed(cp) {
+			t.Fatal("a wake is on record for a pause that was out before the hand-out was asked")
+		}
+	})
+	t.Run("a seat taken arms nothing", func(t *testing.T) {
+		cp := pool(t, 3, 30, 2*time.Minute, nil)
+		c := &TURNCreds{Username: futureUser("usable"), Password: "p", Address: relayB, Addresses: []string{relayB}}
+		cp.mu.Lock()
+		cp.placeLocked(1, credPoolEntry{addr: relayB, addrs: []string{relayB}, creds: c, ts: time.Now()})
+		cp.mu.Unlock()
+		paused(cp, 2, time.Minute)
+		if _, _, slot, err := cp.get(15, false); err != nil || slot != 1 {
+			t.Fatalf("the precondition: slot %d, %v — want a seat on slot 1", slot, err)
+		}
+		if armed(cp) {
+			t.Fatal("a hand-out that seated its connection armed a wake for another slot's mint pause")
+		}
+	})
+}
+
+// A mint pause begins in ONE place — the helper that also arms the wake for
+// its end — and the end of every hand-out asks for the nearest pause's end
+// with the hand-out's own moment.
+func TestAMintPauseBeginsInOnePlace(t *testing.T) {
+	writes := 0
+	for _, f := range []string{"creds.go", "credpool_relay.go", "tcphold.go", "relayhist.go", "seatcool.go", "quotabreaker.go", "credpool.go"} {
+		writes += strings.Count(goFile(t, f), ".cooldownUntil = ")
+	}
+	if writes != 1 {
+		t.Fatalf("cooldownUntil is written in %d places — want one, beginMintPauseLocked", writes)
+	}
+	body := goFuncBody(t, "credpool_relay.go", "func (cp *credPool) beginMintPauseLocked(")
+	if !strings.Contains(body, ".cooldownUntil = ") || !strings.Contains(body, "cp.armHealthWakeLocked(") {
+		t.Fatal("beginMintPauseLocked does not both begin the pause and arm the wake for its end")
+	}
+	if !strings.Contains(goFuncBody(t, "credpool_relay.go", "func (cp *credPool) wakeUnseatedAtNextEnd("), "\tcp.armMintPauseWakeLocked(asked)\n") {
+		t.Fatal("the end of a hand-out does not hand its own moment to armMintPauseWakeLocked")
+	}
 }

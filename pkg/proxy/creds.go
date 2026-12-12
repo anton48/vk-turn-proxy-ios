@@ -2478,14 +2478,15 @@ type poolParkError struct {
 
 func (e *poolParkError) Error() string { return e.msg }
 
-// 🚨 Whatever park ends it, a hand-out arms the wake for the nearest pending
-// clock's end (wakeParkedAtClockEnd) — in ONE place, behind every return, and
-// measured from `asked`, the moment taken BEFORE the first readiness question:
-// a clock that runs out while the hand-out is under way was pending when it
-// was asked, and is announced a millisecond later.
+// 🚨 A hand-out that ends with NO SEAT — whatever park ends it, or the mint's
+// own failure — arms the wake for the nearest end of a pending relay clock and
+// of a mint pause (wakeUnseatedAtNextEnd) — in ONE place, behind every return,
+// and measured from `asked`, the moment taken BEFORE the first readiness
+// question: a clock or a pause that runs out while the hand-out is under way
+// was running when it was asked, and is announced a millisecond later.
 func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (_ string, _ *TURNCreds, _ int, _ uint64, parked error) {
 	asked := time.Now()
-	defer func() { cp.wakeParkedAtClockEnd(connIdx, asked, parked) }()
+	defer func() { cp.wakeUnseatedAtNextEnd(connIdx, asked, parked) }()
 	cp.mu.Lock()
 
 	// Path-change pause: while pauseAcquireUntil is in the future, refuse
@@ -2863,7 +2864,7 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (_ string, _ *T
 	// slot — background grower may have filled one while we were
 	// blocked on VK.
 	if owns {
-		cp.pool[target].cooldownUntil = time.Now().Add(cp.cooldown)
+		cp.beginMintPauseLocked(target) // …and the wake for its end (credpool_relay.go)
 	}
 	// Compact-fill applies here too: if the grower or another conn
 	// filled a slot during our fetch window, prefer the most-active
@@ -3679,7 +3680,7 @@ func (cp *credPool) tryFill(slot int, allowCaptchaBlock bool, abortIfAvailableGT
 		cp.broadcastSlotAvailable()
 		return true
 	}
-	cp.pool[slot].cooldownUntil = time.Now().Add(cp.cooldown)
+	cp.beginMintPauseLocked(slot) // …and the wake for its end: the grower is not the only one waiting for it
 	cp.mu.Unlock()
 	log.Printf("credpool: background fill slot %d failed (%v), cooldown %s", slot, err, cp.cooldown)
 	return false
