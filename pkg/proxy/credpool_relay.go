@@ -1010,14 +1010,7 @@ func (cp *credPool) relayQuarantineUntilLocked(relay string) time.Time {
 	if cp.mode != credCacheModeCookie || relay == "" || cp.override.unlimited(relay) {
 		return time.Time{} // a relay without a quota holds no seats
 	}
-	t, ok := cp.relayUsedAt[relay]
-	if !ok {
-		return time.Time{}
-	}
-	if until := t.Add(credSaturationCooldown); until.After(time.Now()) {
-		return until
-	}
-	return time.Time{}
+	return cp.relayClockLocked(relay, time.Now())
 }
 
 // noteRelayUsedLocked: a lease on slot's relay ended at `at` — the relay's

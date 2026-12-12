@@ -43,6 +43,11 @@ type relayHist struct {
 	// then — on another relay the same credential is not benched.
 	saturatedUntil time.Time
 
+	// assumedUntil: a path change over a TCP relay leg benched the seats
+	// held here — until then a 486 on them is the relay not having let them
+	// go yet, not saturation (tcphold.go). Zero: no such window.
+	assumedUntil time.Time
+
 	// saturationTimer fires broadcastSlotAvailable when saturatedUntil
 	// passes (markSaturated's timer; nil when never marked).
 	saturationTimer *time.Timer
@@ -71,6 +76,9 @@ func (cp *credPool) histLocked(slot int, relay string) relayHist {
 		}
 		if r.saturatedUntil.After(h.saturatedUntil) {
 			h.saturatedUntil = r.saturatedUntil
+		}
+		if r.assumedUntil.After(h.assumedUntil) {
+			h.assumedUntil = r.assumedUntil
 		}
 	}
 	return h

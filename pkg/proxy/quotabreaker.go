@@ -143,6 +143,7 @@ func (cp *credPool) noteAllocated(slot int, creds *TURNCreds) {
 	if slot < cp.size && slot < len(cp.pool) {
 		if now := cp.pool[slot].creds; now != nil && now.Username == creds.Username {
 			cp.pool[slot].allocated++
+			cp.noteRelaySeatedLocked(slot) // the relay's clock asks it (tcphold.go)
 		} else {
 			late = true
 		}

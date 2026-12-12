@@ -59,6 +59,11 @@ type CredPoolConfig struct {
 	// Fetch replaces the standard VK fetcher (tests, or another minter). It
 	// must return ("host:port", creds, nil) with creds.Addresses non-empty.
 	Fetch func(allowCaptchaBlock bool, slot int) (string, *TURNCreds, error)
+	// ControlTCP says the relay leg is TCP: the windows behind a lost path
+	// are the relay's own TCP limits then, not the allocation's lifetime
+	// (tcphold.go). A caller that does not know its transport leaves it
+	// false and keeps the UDP windows.
+	ControlTCP bool
 }
 
 // CredPool wraps the package's credPool for use outside Proxy.
@@ -107,7 +112,7 @@ func NewCredPool(ctx context.Context, cfg CredPoolConfig) *CredPool {
 			size = 2 * n // two per link; the list's fixed entries are added by setOverride (growForListLocked)
 		}
 	}
-	p.cp = newCredPool(ctx, size, cfg.Cooldown, cfg.CachePath, fetch)
+	p.cp = newCredPool(ctx, size, cfg.Cooldown, cfg.CachePath, fetch, withControlTCP(cfg.ControlTCP))
 	p.cp.setColdStartTarget(cfg.NumConns)
 	p.cp.setOverride(turnOverride{servers: ResolveTURNServers(ctx, cfg.TurnServers, resolvedVKHostIPs), raw: cfg.TurnServers, host: cfg.TurnServer, port: cfg.TurnPort}) // names → IPs first (#105)
 	if cfg.SeededTURN != nil {

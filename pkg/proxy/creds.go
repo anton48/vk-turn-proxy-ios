@@ -1206,6 +1206,12 @@ type credPool struct {
 	size     int             // pool capacity, derived from NumConns via poolSizeForNumConns
 	cooldown time.Duration   // post-failure skip-fetch window (default 5m)
 	mode     string          // credCacheModeAnon / credCacheModeCookie — fixed at creation; what the cache file is stamped with and checked against
+	// controlTCP: the relay leg is TCP — fixed at creation (withControlTCP). It
+	// decides how long a seat that ended with its path may still be held at the
+	// relay (tcphold.go). born is the pool's birth: a relay stamp older than it
+	// was read from the cache file (relayClockHold).
+	controlTCP bool
+	born       time.Time
 
 	// The relay health (relayhealth.go, credpool_relay.go): the standing of
 	// every relay address by host:port, the user's override setting, each
@@ -1236,6 +1242,14 @@ type credPool struct {
 	// relayUsedAt (cookie mode): relay → the last moment a lease on it ended;
 	// the quota clock of the RELAY — see relayQuarantineUntilLocked.
 	relayUsedAt map[string]time.Time
+	// relayAssumedUntil (cookie mode, TCP): relay → until when a 486 from it is
+	// the relay not having let go the seats a path change ended (tcphold.go).
+	relayAssumedUntil map[string]time.Time
+	// relayBenchUntil (cookie mode, TCP): relay → the bench a 486 inside that
+	// window left; relaySeated: relay → an allocation was accepted there since
+	// its clock last moved (tcphold.go).
+	relayBenchUntil map[string]time.Time
+	relaySeated     map[string]bool
 	// the override list's re-resolution (credpool_relay.go reresolveOverride)
 	overrideResolving  bool
 	overrideResolvedAt time.Time
@@ -1752,7 +1766,7 @@ func (cp *credPool) coldStartTargetValue() int {
 	return cp.coldStartTarget
 }
 
-func newCredPool(ctx context.Context, size int, cooldown time.Duration, cachePath string, fetch func(bool, int) (string, *TURNCreds, error)) *credPool {
+func newCredPool(ctx context.Context, size int, cooldown time.Duration, cachePath string, fetch func(bool, int) (string, *TURNCreds, error), opts ...credPoolOption) *credPool {
 	if size < 1 {
 		size = 1
 	}
@@ -1790,9 +1804,13 @@ func newCredPool(ctx context.Context, size int, cooldown time.Duration, cachePat
 		health:          newRelayHealth(),
 		cursor:          map[int]int{},
 		relayUsedAt:     map[string]time.Time{},
+		born:            time.Now(),
 
 		peerHandshakes: map[int]peerHandshake{},
 		peerFailures:   map[string]handshakeObservation{},
+	}
+	for _, o := range opts {
+		o(cp) // before the file is read
 	}
 	if cachePath != "" {
 		cp.loadFromDisk()
@@ -1802,7 +1820,11 @@ func newCredPool(ctx context.Context, size int, cooldown time.Duration, cachePat
 		cp.saverDone = make(chan struct{})
 		go cp.runPeriodicSave(ctx)
 	}
-	log.Printf("credpool: initialized with %d slots (expiry-buffer=%s, cooldown=%s, cache=%q)", size, credExpiryBuffer, cp.cooldown, cachePath)
+	relayLeg := "udp"
+	if cp.controlTCP {
+		relayLeg = "tcp"
+	}
+	log.Printf("credpool: initialized with %d slots (expiry-buffer=%s, cooldown=%s, relay-leg=%s, cache=%q)", size, credExpiryBuffer, cp.cooldown, relayLeg, cachePath)
 	return cp
 }
 
@@ -2992,7 +3014,7 @@ func (cp *credPool) release(slot int, creds *TURNCreds, addr string) {
 			cp.pool[slot].lastUsedAt = now // a seat whose relay is not known: the entry's own history, every relay's
 		}
 		if cp.pool[slot].active == 0 {
-			cp.noteRelayUsedLocked(slot, now) // the relay's clock (cookie mode)
+			cp.lastLeaseEndedLocked(slot, now) // the relay's clock (cookie mode; tcphold.go)
 			if cp.configuredOffLocked(slot) {
 				// The last seat of a slot whose relay the TURN override list
 				// dropped (cookie mode): the slot may take a free entry now.
@@ -3163,6 +3185,13 @@ func (cp *credPool) markSaturated(slot int, creds *TURNCreds, addr string) time.
 	if addr == "" {
 		addr = cp.oneRelayWithSeatsLocked(leaseKeyOf(slot, creds)) // a caller that does not know: where the seats are
 	}
+	// A 486 on seats a path change ended, inside that change's window over a
+	// TCP relay leg, is the relay not having let them go yet — not saturation:
+	// a short bench, and the breaker's freshness test does not see it
+	// (tcphold.go).
+	if now := time.Now(); cp.notLetGoYetLocked(slot, addr, now) {
+		return cp.noteNotLetGoLocked(slot, addr, now)
+	}
 	hist := cp.histLocked(slot, addr)
 	active := entry.active
 	if addr != "" {
@@ -3237,6 +3266,11 @@ func (cp *credPool) applySaturationLocked(slot int, relay string, cooldown time.
 // REACHES it frees the seat — one second later (measured 2026-09-21,
 // seatcool.go; the 486s that build 69's wgForceReconnect test drew 0.4–0.8 s
 // behind its Refresh(0) were that second).
+//
+// That is the UDP relay leg. Over TCP the relay's own TCP finds the
+// connections gone — within about two minutes at the longest, measured —
+// and the seats with them: the hold is tcpLostPathHold there, and a 486
+// inside the window it opens is read as "not let go yet" (tcphold.go).
 func (cp *credPool) MarkInUseSlotsForPathChange() {
 	cp.mu.Lock()
 	cp.pathChangedHealthLocked() // the relay marks were about the old network (credpool_relay.go)
@@ -3363,13 +3397,15 @@ func (cp *credPool) MarkInUseSlotsForPathChange() {
 				continue
 			}
 
-			// remaining = (anchor + vkAllocLifetime + safetyBuffer) - now
-			remaining := vkAllocLifetime - now.Sub(anchor) + safetyBuffer
+			// remaining = (anchor + hold) - now; the hold by the relay leg's
+			// transport — the allocation's lifetime and the margin over UDP.
+			remaining := cp.pathChangeHold(vkAllocLifetime+safetyBuffer) - now.Sub(anchor)
 			if remaining <= 0 {
 				continue
 			}
 
 			cp.applySaturationLocked(slot, relay, remaining, reason)
+			cp.openPathWindowLocked(slot, relay, anchor.Add(tcpLostPathWindow))
 			markedSlots = append(markedSlots, slot)
 		}
 	}

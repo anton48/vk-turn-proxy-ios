@@ -134,8 +134,11 @@ func (g *gaveBack) take() (time.Time, bool) {
 //     refused deallocate over UDP, a deallocate that was written over TCP): the
 //     moment, for the relay's second;
 //   - over TCP a deallocate that could not even be written: nothing — the
-//     connection is gone, and a relay drops the allocation of a connection it
-//     has lost at once;
+//     connection is gone. When it is the RELAY that ended it, the allocation
+//     went with it at once; when it is this side's path that went, the relay
+//     holds the seat until its own TCP gives the connection up — seconds to
+//     two minutes, measured — and that case is the path change's to cover
+//     (tcphold.go), not this note's;
 //   - 🚫 a 437 over UDP is NOT "the relay holds nothing" (430 read it so, and the
 //     field refuted it the same day): it says that THIS SOCKET has no
 //     allocation. If the mapping changed the allocation lives on, out of reach,
@@ -192,6 +195,7 @@ func (p *Proxy) releaseLease(slot int, creds *TURNCreds, addr string, gave *gave
 type seatStats struct {
 	cooled        int64     // leases released behind a give-back
 	lagRefusals   int64     // 486s read as the relay's second
+	pathRefusals  int64     // 486s read as "not let go yet" behind a path change (tcphold.go)
 	lastCooledLog time.Time // the cooled line: one per burst
 	heldOut       int64     // leases kept counted for an allocation out of reach (outofreach.go)
 	lastHeldLog   time.Time
