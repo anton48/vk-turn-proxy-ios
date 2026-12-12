@@ -623,23 +623,33 @@ func (cp *credPool) healthParkLocked() error {
 }
 
 // armHealthWakeLocked wakes the parked connections at `at` (a re-try due, a
-// pause's end), keeping the earliest moment asked for.
+// pause's end, a clock's end), keeping the earliest moment asked for. A moment
+// already past is armed a millisecond ahead.
+//
+// 🚫 healthWakeAt is the moment the armed timer FIRES — one reading of the
+// clock decides it, and the "is an earlier wake armed" question is asked of
+// it. It used to hold the moment ASKED for: a wake asked for at once was then
+// on record as a moment in the past, the next call took its timer for one long
+// fired, stopped it and armed its own — half a minute later (two connections
+// on two relays of one credential: the first's relay usable at once, the
+// second's in thirty seconds, and the first slept on).
 func (cp *credPool) armHealthWakeLocked(at time.Time) {
 	if at.IsZero() {
 		return
 	}
-	delay := time.Until(at)
-	if delay <= 0 {
-		delay = time.Millisecond
+	now := time.Now()
+	fire := at
+	if !fire.After(now) {
+		fire = now.Add(time.Millisecond)
 	}
-	if cp.healthTimer != nil && !cp.healthWakeAt.IsZero() && cp.healthWakeAt.After(time.Now()) && !cp.healthWakeAt.After(at) {
+	if cp.healthTimer != nil && cp.healthWakeAt.After(now) && !cp.healthWakeAt.After(fire) {
 		return // an earlier wake is already armed
 	}
 	if cp.healthTimer != nil {
 		cp.healthTimer.Stop()
 	}
-	cp.healthWakeAt = at
-	cp.healthTimer = time.AfterFunc(delay, cp.broadcastSlotAvailable)
+	cp.healthWakeAt = fire
+	cp.healthTimer = time.AfterFunc(fire.Sub(now), cp.broadcastSlotAvailable)
 }
 
 // wakeParkedAtClockEnd is the END of every hand-out (handOut defers it): when

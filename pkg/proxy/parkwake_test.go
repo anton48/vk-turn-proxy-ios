@@ -445,3 +445,104 @@ func TestTheClockWakeIsArmedInOnePlace(t *testing.T) {
 		t.Fatal("wakeParkedAtClockEnd does not hand the hand-out's own moment to armClockWakeLocked")
 	}
 }
+
+// The pool has ONE wake timer, and it keeps the earliest moment asked for. A
+// moment already past is armed a millisecond ahead — and must then be known as
+// THAT moment: recorded as the past one, the next connection's later wake took
+// it for a timer long fired and replaced it. Two connections whose cursors
+// name different relays of one credential: the first's relay became usable
+// while its hand-out was under way (a wake at once), the second parks on a
+// relay half a minute from usable — and the first slept on.
+func TestAnImmediateWakeIsNotReplacedByALaterOne(t *testing.T) {
+	newPool := func(t *testing.T) *credPool {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		return newCredPool(ctx, 2, 2*time.Minute, "", nil)
+	}
+	// arm runs under ONE hold of the lock — the timer cannot fire between the
+	// calls — and returns the channel a broadcast behind them closes.
+	arm := func(cp *credPool, calls func()) <-chan struct{} {
+		cp.mu.Lock()
+		defer cp.mu.Unlock()
+		ch := cp.slotAvailableCh
+		calls()
+		return ch
+	}
+	woken := func(ch <-chan struct{}, within time.Duration) (time.Duration, bool) {
+		start := time.Now()
+		select {
+		case <-ch:
+			return time.Since(start), true
+		case <-time.After(within):
+			return within, false
+		}
+	}
+	past := func() time.Time { return time.Now().Add(-10 * time.Millisecond) }
+	in := func(d time.Duration) time.Time { return time.Now().Add(d) }
+	t.Run("at once, then a later one", func(t *testing.T) {
+		cp := newPool(t)
+		ch := arm(cp, func() { cp.armHealthWakeLocked(past()); cp.armHealthWakeLocked(in(30 * time.Second)) })
+		if took, ok := woken(ch, time.Second); !ok {
+			t.Fatal("a wake asked for at once was replaced by one half a minute away")
+		} else if took > 200*time.Millisecond {
+			t.Fatalf("the wake came after %s — want it at once", took.Round(time.Millisecond))
+		}
+	})
+	t.Run("a later one, then at once", func(t *testing.T) {
+		cp := newPool(t)
+		ch := arm(cp, func() { cp.armHealthWakeLocked(in(30 * time.Second)); cp.armHealthWakeLocked(past()) })
+		if took, ok := woken(ch, time.Second); !ok || took > 200*time.Millisecond {
+			t.Fatalf("woken=%v after %s — a wake at once must take a later one's place", ok, took.Round(time.Millisecond))
+		}
+	})
+	t.Run("an earlier one is kept", func(t *testing.T) {
+		cp := newPool(t)
+		ch := arm(cp, func() {
+			cp.armHealthWakeLocked(in(300 * time.Millisecond))
+			cp.armHealthWakeLocked(in(30 * time.Second))
+		})
+		if took, ok := woken(ch, 2*time.Second); !ok || took < 200*time.Millisecond {
+			t.Fatalf("woken=%v after %s — want the earlier moment, about 300 ms", ok, took.Round(time.Millisecond))
+		}
+	})
+	t.Run("an earlier one takes a later one's place", func(t *testing.T) {
+		cp := newPool(t)
+		ch := arm(cp, func() {
+			cp.armHealthWakeLocked(in(30 * time.Second))
+			cp.armHealthWakeLocked(in(300 * time.Millisecond))
+		})
+		if took, ok := woken(ch, 2*time.Second); !ok || took < 200*time.Millisecond {
+			t.Fatalf("woken=%v after %s — want the earlier moment, about 300 ms", ok, took.Round(time.Millisecond))
+		}
+	})
+	// The arm that must NOT wake: a later moment alone.
+	t.Run("a later one alone", func(t *testing.T) {
+		cp := newPool(t)
+		ch := arm(cp, func() { cp.armHealthWakeLocked(in(30 * time.Second)) })
+		if took, ok := woken(ch, 400*time.Millisecond); ok {
+			t.Fatalf("woken after %s with the only wake half a minute away", took.Round(time.Millisecond))
+		}
+	})
+	// The shape it was found in: one credential, two relays, two connections.
+	t.Run("two connections on two relays of one credential", func(t *testing.T) {
+		cp := newPool(t)
+		c := &TURNCreds{Username: futureUser("two-relays"), Password: "p", Address: relayA, Addresses: []string{relayA, relayB}}
+		asked := time.Now().Add(-50 * time.Millisecond) // conn 10's hand-out began then
+		cp.mu.Lock()
+		cp.placeLocked(1, credPoolEntry{addr: relayA, addrs: []string{relayA, relayB}, creds: c, ts: time.Now()})
+		cp.histPtrLocked(1, relayA).availableAt = time.Now().Add(-10 * time.Millisecond) // out while that hand-out was under way
+		cp.histPtrLocked(1, relayB).availableAt = time.Now().Add(30 * time.Second)
+		cp.cursor[11] = 1 // conn 11 dials the second relay
+		a, b := cp.peekAddrLocked(1, 10), cp.peekAddrLocked(1, 11)
+		cp.mu.Unlock()
+		if a != relayA || b != relayB {
+			t.Fatalf("the precondition: conn 10 would dial %q and conn 11 %q — want the two relays", a, b)
+		}
+		ch := arm(cp, func() { cp.armClockWakeLocked(10, asked); cp.armClockWakeLocked(11, time.Now()) })
+		if took, ok := woken(ch, time.Second); !ok {
+			t.Fatal("conn 10's wake at once was replaced by conn 11's, half a minute away")
+		} else if took > 200*time.Millisecond {
+			t.Fatalf("the wake came after %s — want it at once", took.Round(time.Millisecond))
+		}
+	})
+}
