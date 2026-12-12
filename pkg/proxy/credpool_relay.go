@@ -641,6 +641,29 @@ func (cp *credPool) armHealthWakeLocked(at time.Time) {
 	cp.healthTimer = time.AfterFunc(delay, cp.broadcastSlotAvailable)
 }
 
+// armClockWakeLocked arms the wake for the NEAREST moment a credential that is
+// pending on its relay's clock becomes usable for connIdx — called where a
+// connection parks with nothing to take ("no slot available", the cold-start
+// cap). A bench has its own timer (applySaturationLocked) and a seat's return
+// its broadcast; a clock had neither. On a phone (2026-12-12; two slots on two
+// relays whose clocks ran out a moment apart) the one wake there was came at
+// the FIRST clock — armed by a connection parked on a fresh credential — and a
+// connection that asked before the second was out was told "no slot", drew
+// its third short failure and slept a 55-s dormancy through. The timer keeps
+// the earliest moment asked for; whoever is woken and parks again arms the
+// next. Caller holds cp.mu.
+func (cp *credPool) armClockWakeLocked(connIdx int) {
+	now := time.Now()
+	var next time.Time
+	for slot := range cp.pool {
+		until := cp.clockLocked(slot, cp.peekAddrLocked(slot, connIdx))
+		if until.After(now) && (next.IsZero() || until.Before(next)) {
+			next = until
+		}
+	}
+	cp.armHealthWakeLocked(next) // the zero time: nothing pending, nothing armed
+}
+
 // pathChangedHealthLocked: the network changed — every mark and every
 // cursor was about the old one.
 func (cp *credPool) pathChangedHealthLocked() {

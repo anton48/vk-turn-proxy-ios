@@ -197,3 +197,117 @@ func TestRetryWaitsTakeTheParkErrorsChannel(t *testing.T) {
 		}
 	}
 }
+
+// A connection that parks on "no slot available" because the only slot with
+// room is PENDING on its relay's clock must be woken when that clock runs out.
+// Seen on a phone (2026-12-12, two slots, two relays): the pool's one wake
+// came at the first relay's clock; a connection that asked a moment later —
+// the first slot's seats gone, the second's clock not yet out — was told "no
+// slot", drew a dormancy of 55 s and slept it through: nothing announced the
+// second clock's end.
+func TestAParkOnNoSlotIsWokenAtTheNextPendingClocksEnd(t *testing.T) {
+	cookieTestMode(t, "https://vk.ru/call/join/abcdef", "https://vk.ru/call/join/ghijkl")
+	pendingFor := func(cp *credPool, slot int, relay, tag string, d time.Duration) {
+		c := &TURNCreds{Username: futureUser(tag), Password: "p", Address: relay, Addresses: []string{relay}}
+		cp.mu.Lock()
+		cp.placeLocked(slot, credPoolEntry{addr: relay, addrs: []string{relay}, creds: c, ts: time.Now()})
+		cp.pool[slot].availableAt = time.Now().Add(d)
+		cp.mu.Unlock()
+	}
+	const noSlot, capPark = "no slot available", "cold-start cap"
+	park := func(t *testing.T, cp *credPool, conn int, which string) *poolParkError {
+		t.Helper()
+		_, _, _, err := cp.get(conn, false)
+		var p *poolParkError
+		if !errors.As(err, &p) || !strings.Contains(p.msg, which) {
+			t.Fatalf("conn %d: want the «%s» park, got %v", conn, which, err)
+		}
+		return p
+	}
+	woken := func(p *poolParkError, within time.Duration) (time.Duration, bool) {
+		start := time.Now()
+		select {
+		case <-p.wake:
+			return time.Since(start), true
+		case <-time.After(within):
+			return within, false
+		}
+	}
+	// conns: the connection count the cold-start cap is sized by — twenty and
+	// more put the cap above one ready slot, and the park is the generic one.
+	fullSlot0 := func(t *testing.T, size, conns int) *credPool {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		cp := newCredPool(ctx, size, 2*time.Minute, "", nil)
+		if conns > 0 {
+			cp.setColdStartTarget(conns)
+		}
+		c := &TURNCreds{Username: futureUser("full"), Password: "p", Address: relayA, Addresses: []string{relayA}}
+		cp.mu.Lock()
+		cp.placeLocked(0, credPoolEntry{addr: relayA, addrs: []string{relayA}, creds: c, ts: time.Now()})
+		for i := 0; i < connsPerSlot; i++ {
+			cp.seatLocked(0, relayA)
+		}
+		cp.mu.Unlock()
+		return cp
+	}
+	// Two parks can hold a connection while a clock runs — "no slot available"
+	// and the cold-start cap (the ready slot is full, the cap counts it): each
+	// arms the wake.
+	for _, tc := range []struct {
+		name, which string
+		conns       int
+	}{{"one pending slot, the no-slot park", noSlot, 20}, {"one pending slot, the cold-start cap's park", capPark, 0}} {
+		t.Run(tc.name, func(t *testing.T) {
+			cp := fullSlot0(t, 2, tc.conns)
+			pendingFor(cp, 1, relayB, "pending", 400*time.Millisecond)
+			took, ok := woken(park(t, cp, 15, tc.which), 3*time.Second)
+			if !ok {
+				t.Fatal("the parked connection was not woken when the pending credential's clock ran out")
+			}
+			if took < 300*time.Millisecond {
+				t.Fatalf("woken after %s — before the clock ran out (400 ms)", took.Round(time.Millisecond))
+			}
+			if _, _, slot, err := cp.get(15, false); err != nil || slot != 1 {
+				t.Fatalf("after the wake: slot %d, %v — want a seat on slot 1", slot, err)
+			}
+		})
+	}
+	// The phone's shape: the wake at the first clock's end, the seats of that
+	// slot gone, a second clock still running — the park is woken at ITS end.
+	t.Run("the next clock behind the first", func(t *testing.T) {
+		cp := fullSlot0(t, 3, 30)
+		pendingFor(cp, 1, relayB, "pending-first", 300*time.Millisecond)
+		pendingFor(cp, 2, relayC, "pending-second", 900*time.Millisecond)
+		took, ok := woken(park(t, cp, 25, noSlot), 3*time.Second)
+		if !ok || took > 600*time.Millisecond {
+			t.Fatalf("the first wake: woken=%v after %s — want the NEAREST clock's end, about 300 ms", ok, took.Round(time.Millisecond))
+		}
+		cp.mu.Lock()
+		for i := 0; i < connsPerSlot; i++ {
+			cp.seatLocked(1, relayB) // the first slot's seats go at once to the others
+		}
+		cp.mu.Unlock()
+		if took, ok := woken(park(t, cp, 25, noSlot), 3*time.Second); !ok {
+			t.Fatal("parked again with the second clock still running, the connection was not woken at its end")
+		} else if took < 300*time.Millisecond {
+			t.Fatalf("the second wake came after %s — before the second clock ran out", took.Round(time.Millisecond))
+		}
+	})
+	// The arm that must NOT wake: nothing is pending — the other slot's clock
+	// ran out a second ago and it is benched by a real 486 for minutes.
+	t.Run("nothing pending", func(t *testing.T) {
+		cp := fullSlot0(t, 2, 20)
+		pendingFor(cp, 1, relayB, "benched", -time.Second)
+		cp.mu.Lock()
+		creds := cp.pool[1].creds
+		for i := 0; i < connsPerSlot; i++ {
+			cp.seatLocked(1, relayB)
+		}
+		cp.mu.Unlock()
+		cp.markSaturated(1, creds, relayB)
+		if took, ok := woken(park(t, cp, 15, noSlot), 700*time.Millisecond); ok {
+			t.Fatalf("woken after %s with no clock running — a wake for a clock already out", took.Round(time.Millisecond))
+		}
+	})
+}

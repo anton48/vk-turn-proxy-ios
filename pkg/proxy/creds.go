@@ -2660,6 +2660,7 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (string, *TURNC
 			coldStartTarget = 1
 		}
 		if ready+inFlight >= coldStartTarget {
+			cp.armClockWakeLocked(connIdx) // a ready slot may be FULL and another pending: its clock's end is announced
 			wake := cp.slotAvailableCh
 			cp.mu.Unlock()
 			return "", nil, -1, 0, &poolParkError{msg: fmt.Sprintf("credpool: cold-start cap (%d ready+inflight >= %d target) — parking to share instead of over-fetching", ready+inFlight, coldStartTarget), wake: wake}
@@ -2720,7 +2721,9 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (string, *TURNC
 		// Every slot is either saturated with conns still bound, pending, on
 		// cooldown, or being fetched by someone else. Return a descriptive
 		// error so the caller's reconnect loop knows to back off and try
-		// again later.
+		// again later. A slot that is only PENDING becomes usable at a known
+		// moment, and nothing else announces it (armClockWakeLocked).
+		cp.armClockWakeLocked(connIdx)
 		wake := cp.slotAvailableCh
 		cp.mu.Unlock()
 		return "", nil, -1, 0, &poolParkError{msg: "credpool: no slot available (all saturated, cooling down, or fetching)", wake: wake}
