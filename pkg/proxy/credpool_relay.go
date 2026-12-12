@@ -795,11 +795,22 @@ func (cp *credPool) quarantinedRelays() []string {
 	}
 	cp.mu.Lock()
 	defer cp.mu.Unlock()
+	// A relay's clock runs behind a lease that ended there OR behind a 486 that
+	// benched it (tcphold.go) — a relay that refused its FIRST allocation has
+	// the bench and no lease that ever ended: both sets of keys are asked.
+	seen := map[string]bool{}
 	var out []string
-	for relay := range cp.relayUsedAt {
-		if !cp.relayQuarantineUntilLocked(relay).IsZero() {
+	add := func(relay string) {
+		if !seen[relay] && !cp.relayQuarantineUntilLocked(relay).IsZero() {
+			seen[relay] = true
 			out = append(out, relay)
 		}
+	}
+	for relay := range cp.relayUsedAt {
+		add(relay)
+	}
+	for relay := range cp.relayBenchUntil {
+		add(relay)
 	}
 	sort.Strings(out)
 	return out

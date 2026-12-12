@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"testing"
 	"time"
 )
@@ -663,4 +664,74 @@ func TestInCookieModeA486sCooldownOutlivesTheRefill(t *testing.T) {
 			t.Fatalf("the relay's eleven-minute bench was cut to %s by a three-minute one", left.Round(time.Second))
 		}
 	})
+}
+
+// The minter is told which relays to prefer others over (quarantinedRelays).
+// A relay that refused its FIRST allocation has a bench and no lease that ever
+// ended there: it must be on that list too, or the next credential is minted
+// for it again and waits eleven minutes beside a free relay.
+func TestARelayBenchedOnItsFirstAllocationIsQuarantinedForTheMinter(t *testing.T) {
+	cookieTestMode(t, "https://vk.ru/call/join/abcdef", "https://vk.ru/call/join/ghijkl")
+	list := func(cp *credPool) string { return strings.Join(cp.quarantinedRelays(), ",") }
+	refusedFirst := func(t *testing.T) *credPool {
+		cp := holdPool(t, 6, "", true)
+		creds := seatTen(t, cp, 0, relayA, "first-refused")
+		cp.markSaturated(0, creds, relayA)
+		for i := 0; i < connsPerSlot; i++ {
+			cp.release(0, creds, relayA)
+		}
+		cp.mu.Lock()
+		_, used := cp.relayUsedAt[relayA]
+		cp.mu.Unlock()
+		if used {
+			t.Fatal("the precondition: the refused leases' end moved the relay's clock")
+		}
+		return cp
+	}
+	t.Run("a bench alone", func(t *testing.T) {
+		if got := list(refusedFirst(t)); got != relayA {
+			t.Fatalf("the relays the minter is told to avoid: %q — want the refused one alone", got)
+		}
+	})
+	t.Run("a bench that has run out", func(t *testing.T) {
+		cp := refusedFirst(t)
+		cp.mu.Lock()
+		cp.relayBenchUntil[relayA] = time.Now().Add(-time.Second)
+		cp.mu.Unlock()
+		if got := list(cp); got != "" {
+			t.Fatalf("the relays the minter is told to avoid: %q — want none, the bench is over", got)
+		}
+	})
+	t.Run("a bench and a clock", func(t *testing.T) {
+		cp := refusedFirst(t)
+		cp.mu.Lock()
+		cp.born = time.Now().Add(-time.Hour)
+		cp.relayUsedAt[relayA] = time.Now().Add(-time.Minute) // the refused relay has a clock too
+		cp.relayUsedAt[relayB] = time.Now().Add(-time.Minute) // another one, by its clock alone
+		cp.mu.Unlock()
+		if got := list(cp); got != relayA+","+relayB {
+			t.Fatalf("the relays the minter is told to avoid: %q — want each once, in order", got)
+		}
+	})
+}
+
+// Anonymous mode: every credential is its own identity. One identity's 486
+// must not bench the RELAY for another — the other's 486 inside its own window
+// saw the foreign eleven minutes, answered them, and left its own slot
+// unbenched: handed out again at once.
+func TestInAnonymousModeOneIdentitysRefusalIsNotAnothers(t *testing.T) {
+	cp := holdPool(t, 6, "", true)
+	first := seatTen(t, cp, 0, relayA, "anon-first")
+	if cd := cp.markSaturated(0, first, relayA); cd != vkActiveAllocationsCooldown {
+		t.Fatalf("the precondition: the first identity's 486 answered %s — want %s", cd, vkActiveAllocationsCooldown)
+	}
+	second := seatTen(t, cp, 1, relayA, "anon-second")
+	cp.MarkInUseSlotsForPathChange()
+	lapseMark(cp, 1, relayA) // 131 s later: the second identity's seats are asked for again
+	if cd := cp.markSaturated(1, second, relayA); cd != tcpNotLetGoStep {
+		t.Fatalf("the second identity's 486 inside its own window answered %s — want the step, %s", cd.Round(time.Second), tcpNotLetGoStep)
+	}
+	if left := markLeft(cp, 1, relayA); left <= 0 || left > tcpNotLetGoStep {
+		t.Fatalf("the second identity's own slot is benched %s — want up to %s (unbenched, it is handed out again at once)", left, tcpNotLetGoStep)
+	}
 }

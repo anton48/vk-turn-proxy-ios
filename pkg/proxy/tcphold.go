@@ -207,10 +207,14 @@ func (cp *credPool) noteRelayInUseLocked(slot int, at time.Time) {
 // is placed on it meanwhile waits (relayClockLocked). 🚫 Never shortened: a
 // step inside a window does not cut an eleven-minute cooldown down, nor a
 // short cooldown a long one. Over UDP the clock itself carries a refusal
-// (every lease's end moves it) and nothing is benched here; the bench is READ
-// in cookie mode alone (the relay's clock). Caller holds cp.mu.
+// (every lease's end moves it) and nothing is benched here. 🚫 And never in
+// anonymous mode: there every credential is its own identity, and a bench of
+// the RELAY's would be one identity's refusal answered to another — a 486
+// inside the other's window saw the foreign eleven minutes and left its own
+// slot unbenched (noteNotLetGoLocked reads this map whatever the mode).
+// Caller holds cp.mu.
 func (cp *credPool) benchRelayLocked(slot int, relay string, until time.Time) {
-	if !cp.controlTCP {
+	if !cp.controlTCP || cp.mode != credCacheModeCookie {
 		return
 	}
 	if relay == "" {
