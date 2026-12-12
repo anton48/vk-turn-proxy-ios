@@ -1250,6 +1250,9 @@ type credPool struct {
 	// its clock last moved (tcphold.go).
 	relayBenchUntil map[string]time.Time
 	relaySeated     map[string]bool
+	// relayRefusedAt (cookie mode, TCP): relay → the last 486 that was
+	// saturation — what the cache file is told in the clock's place.
+	relayRefusedAt map[string]time.Time
 	// the override list's re-resolution (credpool_relay.go reresolveOverride)
 	overrideResolving  bool
 	overrideResolvedAt time.Time
@@ -2168,10 +2171,13 @@ func (cp *credPool) saveToDisk() {
 	if cp.mode == credCacheModeCookie {
 		for slot, entry := range cp.pool {
 			if entry.creds != nil && entry.active > 0 {
-				cp.noteRelayUsedLocked(slot, now)
+				cp.noteRelayInUseLocked(slot, now) // the pool's own clock: only where a seat is held (tcphold.go)
 			}
 		}
-		for relay, at := range cp.relayUsedAt {
+		// The file's stamps are made apart from the pool's clock: every slot
+		// with a lease out is "in use now" there, and a refusal that benched a
+		// relay is told (relayStampsForFileLocked).
+		for relay, at := range cp.relayStampsForFileLocked(now) {
 			if now.Sub(at) < credSaturationCooldown {
 				if f.RelayUsedAt == nil {
 					f.RelayUsedAt = map[string]int64{}
@@ -3214,6 +3220,7 @@ func (cp *credPool) markSaturated(slot int, creds *TURNCreds, addr string) time.
 	}
 
 	cp.applySaturationLocked(slot, addr, cooldown, reason)
+	cp.noteRelayRefusedLocked(slot, addr, time.Now(), cooldown) // cookie mode over TCP: the cooldown is the relay's too (tcphold.go)
 	return cooldown
 }
 

@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -429,6 +430,237 @@ func TestLeasesThatHeldNoSeatDoNotMoveTheCookieRelayClock(t *testing.T) {
 		creds := seatTen(t, cp, 0, relayA, "udp-never-seated")
 		if left := endAll(cp, creds); left < 9*time.Minute {
 			t.Fatalf("over UDP every lease's end moves the clock (an Allocate whose answer was lost leaves an allocation): it runs %s — want about ten minutes", left.Round(time.Second))
+		}
+	})
+}
+
+// refillWait places a new credential of the same identity into slot (what the
+// pool does with a benched slot that has no lease out) and says how long it
+// must wait on the relay's clock.
+func refillWait(cp *credPool, slot int, relay, tag string) time.Duration {
+	c := &TURNCreds{Username: futureUser(tag), Password: "p", Address: relay, Addresses: []string{relay}}
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	cp.placeLocked(slot, credPoolEntry{addr: relay, addrs: []string{relay}, creds: c, ts: time.Now()})
+	if cp.pool[slot].availableAt.IsZero() {
+		return 0
+	}
+	return time.Until(cp.pool[slot].availableAt)
+}
+
+// A save of the cache must not read leases still waiting for the relay's
+// answer as seats held: a save taken while relay B's Allocates were in flight
+// moved B's clock to "now", and B's 486 inside the window then cost a whole
+// hold where relay A's cost the step. The FILE still says "in use now" — the
+// conservative word for the process that reads it.
+func TestASaveDoesNotMoveTheClockOfLeasesInFlight(t *testing.T) {
+	cookieTestMode(t, "https://vk.ru/call/join/abcdef", "https://vk.ru/call/join/ghijkl")
+	stampInFile := func(t *testing.T, path, relay string) time.Duration {
+		t.Helper()
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var f credCacheFile
+		if err := json.Unmarshal(data, &f); err != nil {
+			t.Fatal(err)
+		}
+		unix, ok := f.RelayUsedAt[relay]
+		if !ok {
+			return -1
+		}
+		return time.Since(time.Unix(unix, 0))
+	}
+	// A pool whose path change was 131 s ago: the hold has run out, the window
+	// is open, the seats are handed out again and their Allocates are in flight.
+	inFlight := func(t *testing.T, tcp bool) (*credPool, *TURNCreds, string) {
+		path := filepath.Join(t.TempDir(), "creds-pool.json")
+		cp := holdPool(t, 6, path, tcp)
+		seatTen(t, cp, 1, relayB, "in-flight-old")
+		cp.MarkInUseSlotsForPathChange()
+		cp.mu.Lock()
+		cp.born = time.Now().Add(-time.Hour)
+		cp.relayUsedAt[relayB] = time.Now().Add(-tcpLostPathHold - time.Second)
+		cp.mu.Unlock()
+		creds := seatTen(t, cp, 1, relayB, "in-flight-new") // ten leases out, none answered yet
+		return cp, creds, path
+	}
+	refusedAll := func(cp *credPool, creds *TURNCreds) {
+		cp.markSaturated(1, creds, relayB)
+		for i := 0; i < connsPerSlot; i++ {
+			cp.release(1, creds, relayB)
+		}
+	}
+	t.Run("tcp", func(t *testing.T) {
+		cp, creds, path := inFlight(t, true)
+		cp.saveToDisk()
+		if age := stampInFile(t, path, relayB); age < 0 || age > 5*time.Second {
+			t.Fatalf("the file's stamp for a relay with leases out is %s old (−1 ns: none) — want «in use now»", age)
+		}
+		refusedAll(cp, creds)
+		if wait := refillWait(cp, 1, relayB, "in-flight-refill"); wait <= 0 || wait > tcpNotLetGoStep {
+			t.Fatalf("behind a save taken with the Allocates in flight, the refused relay waits %s — want the step, up to %s", wait.Round(time.Second), tcpNotLetGoStep)
+		}
+	})
+	// The arm that must still move the clock: the seats were HELD when the
+	// save was taken.
+	t.Run("tcp, seats held", func(t *testing.T) {
+		cp, creds, _ := inFlight(t, true)
+		cp.noteAllocated(1, creds)
+		cp.saveToDisk()
+		cp.mu.Lock()
+		left := time.Until(cp.relayQuarantineUntilLocked(relayB))
+		cp.mu.Unlock()
+		if left < tcpLostPathHold-5*time.Second {
+			t.Fatalf("a save taken with seats HELD on the relay left its clock at %s — want about %s from now", left.Round(time.Second), tcpLostPathHold)
+		}
+	})
+	// Over UDP nothing changed: a save moves the clock of every slot with a
+	// lease out.
+	t.Run("udp", func(t *testing.T) {
+		cp, _, _ := inFlight(t, false)
+		cp.saveToDisk()
+		cp.mu.Lock()
+		left := time.Until(cp.relayQuarantineUntilLocked(relayB))
+		cp.mu.Unlock()
+		if left < 9*time.Minute {
+			t.Fatalf("over UDP a save with leases out left the relay's clock at %s — want about ten minutes from now, as before", left.Round(time.Second))
+		}
+	})
+}
+
+// A 486 OUTSIDE any path change's window is saturation, and in cookie mode it
+// is the account's quota on that relay: its cooldown must outlive the slot's
+// refill. Before the fix the refused leases' end no longer moved the relay's
+// clock over TCP, the refill dropped the credential's own mark, and the pool
+// handed the same relay out again at once.
+func TestInCookieModeA486sCooldownOutlivesTheRefill(t *testing.T) {
+	refuse := func(cp *credPool, creds *TURNCreds, leases int) time.Duration {
+		cd := cp.markSaturated(0, creds, relayA)
+		for i := 0; i < leases; i++ {
+			cp.release(0, creds, relayA)
+		}
+		return cd
+	}
+	t.Run("tcp, a full quota", func(t *testing.T) {
+		cookieTestMode(t)
+		cp := holdPool(t, 6, "", true)
+		creds := seatTen(t, cp, 0, relayA, "quota-full")
+		if cd := refuse(cp, creds, connsPerSlot); cd != vkActiveAllocationsCooldown {
+			t.Fatalf("the 486 answered a cooldown of %s — want %s", cd, vkActiveAllocationsCooldown)
+		}
+		if wait := refillWait(cp, 0, relayA, "quota-full-refill"); wait < vkActiveAllocationsCooldown-5*time.Second || wait > vkActiveAllocationsCooldown {
+			t.Fatalf("the refilled slot waits %s on the relay — want the 486's own cooldown, about %s", wait.Round(time.Second), vkActiveAllocationsCooldown)
+		}
+	})
+	t.Run("tcp, the short cooldown", func(t *testing.T) {
+		cookieTestMode(t)
+		cp := holdPool(t, 6, "", true)
+		creds := &TURNCreds{Username: futureUser("ghost"), Password: "p", Address: relayA, Addresses: []string{relayA}}
+		cp.mu.Lock()
+		cp.placeLocked(0, credPoolEntry{addr: relayA, addrs: []string{relayA}, creds: creds, ts: time.Now()})
+		cp.mu.Unlock()
+		if cd := cp.markSaturated(0, creds, ""); cd != vkSaturationCooldown { // and it names no relay
+			t.Fatalf("the 486 answered a cooldown of %s — want %s", cd, vkSaturationCooldown)
+		}
+		if wait := refillWait(cp, 0, relayA, "ghost-refill"); wait < vkSaturationCooldown-5*time.Second || wait > vkSaturationCooldown {
+			t.Fatalf("the refilled slot waits %s on the relay — want about %s", wait.Round(time.Second), vkSaturationCooldown)
+		}
+	})
+	// And across a restart: the file tells the next process of the refusal, as
+	// the relay's clock used to. Another relay is in use meanwhile, so the file
+	// carries its map of relay clocks — and that map ALONE is read at a load.
+	t.Run("tcp, through the file", func(t *testing.T) {
+		for _, named := range []bool{true, false} {
+			cookieTestMode(t, "https://vk.ru/call/join/abcdef", "https://vk.ru/call/join/ghijkl")
+			path := filepath.Join(t.TempDir(), "creds-pool.json")
+			cp := holdPool(t, 6, path, true)
+			seatTen(t, cp, 1, relayB, "other-relay-in-use")
+			if named {
+				refuse(cp, seatTen(t, cp, 0, relayA, "quota-full-file"), connsPerSlot)
+			} else { // a refusal that names no relay, on a credential with no lease out
+				creds := &TURNCreds{Username: futureUser("nameless-file"), Password: "p", Address: relayA, Addresses: []string{relayA}}
+				cp.mu.Lock()
+				cp.placeLocked(0, credPoolEntry{addr: relayA, addrs: []string{relayA}, creds: creds, ts: time.Now()})
+				cp.mu.Unlock()
+				cp.markSaturated(0, creds, "")
+			}
+			cp.saveToDisk()
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var f credCacheFile
+			if err := json.Unmarshal(data, &f); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := f.RelayUsedAt[relayB]; !ok {
+				t.Fatalf("named=%v: the precondition: the file carries no map of relay clocks", named)
+			}
+			next := holdPool(t, 6, path, true)
+			next.mu.Lock()
+			left := time.Until(next.relayQuarantineUntilLocked(relayA))
+			next.mu.Unlock()
+			if left < credSaturationCooldown-10*time.Second {
+				t.Fatalf("named=%v: the next process holds the refused relay %s — want the file's ten minutes", named, left.Round(time.Second))
+			}
+		}
+	})
+	// Over UDP the relay's clock was moved by the refused leases' end, as ever:
+	// ten minutes, and no bench of the relay's on top.
+	t.Run("udp", func(t *testing.T) {
+		cookieTestMode(t)
+		cp := holdPool(t, 6, "", false)
+		creds := seatTen(t, cp, 0, relayA, "udp-quota-full")
+		refuse(cp, creds, connsPerSlot)
+		if wait := refillWait(cp, 0, relayA, "udp-refill"); wait < credSaturationCooldown-5*time.Second || wait > credSaturationCooldown {
+			t.Fatalf("over UDP the refilled slot waits %s — want the clock's %s, as before", wait.Round(time.Second), credSaturationCooldown)
+		}
+	})
+	// Anonymous mode: the refill is a NEW identity — it owes the old one's
+	// refusal nothing.
+	t.Run("anonymous", func(t *testing.T) {
+		cp := holdPool(t, 6, "", true)
+		creds := seatTen(t, cp, 0, relayA, "anon-quota-full")
+		refuse(cp, creds, connsPerSlot)
+		if wait := refillWait(cp, 0, relayA, "anon-refill"); wait != 0 {
+			t.Fatalf("a new identity waits %s behind another identity's 486", wait.Round(time.Second))
+		}
+	})
+	// The relay's bench is never cut down by a later 486 inside a window.
+	t.Run("tcp, a window's 486 under a standing bench", func(t *testing.T) {
+		cookieTestMode(t)
+		cp := holdPool(t, 6, "", true)
+		creds := seatTen(t, cp, 0, relayA, "bench-stands")
+		refuse(cp, creds, connsPerSlot)
+		cp.mu.Lock()
+		cp.relayAssumedUntil = map[string]time.Time{relayA: time.Now().Add(tcpLostPathWindow)}
+		fresh := &TURNCreds{Username: futureUser("bench-stands-refill"), Password: "p", Address: relayA, Addresses: []string{relayA}}
+		cp.placeLocked(0, credPoolEntry{addr: relayA, addrs: []string{relayA}, creds: fresh, ts: time.Now()})
+		cp.mu.Unlock()
+		if cd := cp.markSaturated(0, fresh, relayA); cd < vkActiveAllocationsCooldown-5*time.Second {
+			t.Fatalf("a 486 inside a window answered %s under a relay benched for eleven minutes", cd.Round(time.Second))
+		}
+		cp.mu.Lock()
+		left := time.Until(cp.relayQuarantineUntilLocked(relayA))
+		cp.mu.Unlock()
+		if left < vkActiveAllocationsCooldown-5*time.Second {
+			t.Fatalf("the relay's bench was cut to %s by a 486 inside a window", left.Round(time.Second))
+		}
+		// …nor by a shorter cooldown of a later saturation.
+		cp.mu.Lock()
+		cp.relayAssumedUntil = nil
+		ghost := &TURNCreds{Username: futureUser("bench-stands-ghost"), Password: "p", Address: relayA, Addresses: []string{relayA}}
+		cp.placeLocked(0, credPoolEntry{addr: relayA, addrs: []string{relayA}, creds: ghost, ts: time.Now()})
+		cp.mu.Unlock()
+		if cd := cp.markSaturated(0, ghost, relayA); cd != vkSaturationCooldown {
+			t.Fatalf("the precondition: a 486 on a credential with no lease out answered %s — want %s", cd, vkSaturationCooldown)
+		}
+		cp.mu.Lock()
+		left = time.Until(cp.relayQuarantineUntilLocked(relayA))
+		cp.mu.Unlock()
+		if left < vkActiveAllocationsCooldown-5*time.Second {
+			t.Fatalf("the relay's eleven-minute bench was cut to %s by a three-minute one", left.Round(time.Second))
 		}
 	})
 }

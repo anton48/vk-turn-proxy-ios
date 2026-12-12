@@ -47,6 +47,23 @@ package proxy
 // refused inside the window ended, their end read as "the relay was used
 // now", and the step of fifteen seconds became a whole new hold.
 //
+// Two things follow from a clock that asks for a held seat, both found in
+// review of the first cut:
+//
+//   - a SAVE of the cache must ask the same: it used to move the clock of
+//     every slot with a lease out, and a lease still waiting for the relay's
+//     answer is out — a save taken with relay B's Allocates in flight turned
+//     B's step back into a hold. The pool's own clock moves at a save only
+//     where a seat is held (noteRelayInUseLocked); the FILE goes on saying
+//     "in use now" for every slot with a lease out — the conservative word
+//     for the process that reads it;
+//   - a 486 OUTSIDE any window is saturation, and in cookie mode it is the
+//     account's quota on that relay. Its cooldown used to outlive the slot's
+//     refill only because the refused leases' end moved the relay's clock;
+//     with that gone the pool handed the same relay out again at once. So
+//     the cooldown benches the RELAY as well, and its moment goes into the
+//     file as the clock's did (noteRelayRefusedLocked).
+//
 // 🚫 Not 2.2 s — the relay's second (seatcool.go) is what a close that REACHED
 // the relay owes. Where the old path was lost the seats are still held then,
 // the Allocate is refused, and a refusal outside this file's window benches
@@ -170,6 +187,89 @@ func (cp *credPool) lastLeaseEndedLocked(slot int, at time.Time) {
 	cp.noteRelayUsedLocked(slot, at)
 }
 
+// noteRelayInUseLocked: a save of the cache found leases out on slot at `at`.
+// The pool's own relay clock reads that as "used now" — over TCP only where
+// a seat is HELD: leases still waiting for the relay's answer hold none, and
+// if the answer is a 486 inside a window the step must stay the step. Over
+// UDP as before. (What the FILE says of such a slot is saveToDisk's own
+// affair.) Caller holds cp.mu.
+func (cp *credPool) noteRelayInUseLocked(slot int, at time.Time) {
+	if cp.controlTCP {
+		if c := cp.candidatesLocked(slot); len(c) != 1 || !cp.relaySeated[c[0]] {
+			return
+		}
+	}
+	cp.noteRelayUsedLocked(slot, at)
+}
+
+// benchRelayLocked (cookie mode over TCP): the relay slot's credential was
+// refused on is benched until `until` — whatever credential of the identity
+// is placed on it meanwhile waits (relayClockLocked). 🚫 Never shortened: a
+// step inside a window does not cut an eleven-minute cooldown down, nor a
+// short cooldown a long one. Over UDP the clock itself carries a refusal
+// (every lease's end moves it) and nothing is benched here; the bench is READ
+// in cookie mode alone (the relay's clock). Caller holds cp.mu.
+func (cp *credPool) benchRelayLocked(slot int, relay string, until time.Time) {
+	if !cp.controlTCP {
+		return
+	}
+	if relay == "" {
+		relay = cp.dialNowLocked(slot)
+	}
+	if cp.relayBenchUntil == nil {
+		cp.relayBenchUntil = map[string]time.Time{}
+	}
+	if until.After(cp.relayBenchUntil[relay]) {
+		cp.relayBenchUntil[relay] = until
+	}
+}
+
+// noteRelayRefusedLocked: a 486 that IS saturation benched slot's credential
+// on relay for cooldown. In cookie mode over TCP the relay is benched as long
+// — the quota is the account's there, and the slot's refill would drop the
+// credential's own mark — and the moment is kept for the cache file, where
+// the relay's clock used to carry it (over UDP it still does, and the moment
+// kept here is the same one). Caller holds cp.mu.
+func (cp *credPool) noteRelayRefusedLocked(slot int, relay string, now time.Time, cooldown time.Duration) {
+	if relay == "" {
+		relay = cp.dialNowLocked(slot) // a refusal that names no relay is the relay's the slot dials
+	}
+	cp.benchRelayLocked(slot, relay, now.Add(cooldown))
+	if cp.relayRefusedAt == nil {
+		cp.relayRefusedAt = map[string]time.Time{}
+	}
+	cp.relayRefusedAt[relay] = now
+}
+
+// relayStampsForFileLocked is what the cache file says of the relays' clocks
+// at `now`: for each relay the latest of the pool's own clock, a refusal that
+// benched it, and "now" where a slot dialling it has a lease out — held or
+// still in flight: the process that reads the file cannot ask. Caller holds
+// cp.mu.
+func (cp *credPool) relayStampsForFileLocked(now time.Time) map[string]time.Time {
+	stamps := map[string]time.Time{}
+	later := func(relay string, at time.Time) {
+		if at.After(stamps[relay]) {
+			stamps[relay] = at
+		}
+	}
+	for relay, at := range cp.relayUsedAt {
+		later(relay, at)
+	}
+	for relay, at := range cp.relayRefusedAt {
+		later(relay, at)
+	}
+	for slot, entry := range cp.pool {
+		if entry.creds == nil || entry.active == 0 {
+			continue
+		}
+		if c := cp.candidatesLocked(slot); len(c) == 1 {
+			later(c[0], now)
+		}
+	}
+	return stamps
+}
+
 // noteRelaySeatedLocked: the relay slot dials accepted an allocation on its
 // credential. Noted whatever the mode and the transport; lastLeaseEndedLocked
 // alone reads it. Caller holds cp.mu.
@@ -212,20 +312,16 @@ func (cp *credPool) relayClockLocked(relay string, now time.Time) time.Time {
 func (cp *credPool) noteNotLetGoLocked(slot int, relay string, now time.Time) time.Duration {
 	cp.quota.refusals++
 	cp.seat.pathRefusals++
-	if left := cp.markLocked(slot, relay).Sub(now); left >= tcpNotLetGoStep {
+	left := cp.markLocked(slot, relay).Sub(now)
+	if b := cp.relayBenchUntil[relay].Sub(now); b > left {
+		left = b // the relay's own bench (cookie mode): a refilled slot has no mark of its own
+	}
+	if left >= tcpNotLetGoStep {
 		log.Printf("credpool: a 486 on slot %d inside a path change's window — the relay has not let the old seats go yet, not saturation: the mark already standing (%s more) is kept (%d such since the start)",
 			slot, left.Round(time.Second), cp.seat.pathRefusals)
 		return left
 	}
 	cp.applySaturationLocked(slot, relay, tcpNotLetGoStep, "the relay has not let the old seats go yet (a path change's window, TCP; not saturation)")
-	if cp.mode == credCacheModeCookie {
-		if relay == "" {
-			relay = cp.dialNowLocked(slot)
-		}
-		if cp.relayBenchUntil == nil {
-			cp.relayBenchUntil = map[string]time.Time{}
-		}
-		cp.relayBenchUntil[relay] = now.Add(tcpNotLetGoStep)
-	}
+	cp.benchRelayLocked(slot, relay, now.Add(tcpNotLetGoStep))
 	return tcpNotLetGoStep
 }
