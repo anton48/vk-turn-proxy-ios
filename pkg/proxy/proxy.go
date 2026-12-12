@@ -1033,6 +1033,7 @@ func (p *Proxy) startConnections() error {
 	// (they take the check as before), and on every way out of this function.
 	boot := p.credPool.bootstrap()
 	defer boot.end()
+	var bootFloor retryFloor // the bootstrap's own streak of network-class failures — what a pool wake is held back under
 	err := spawnConn0()
 	for attempt := 1; err != nil && attempt < maxBootstrapAttempts; attempt++ {
 		var captchaErr *CaptchaRequiredError
@@ -1091,10 +1092,31 @@ func (p *Proxy) startConnections() error {
 			backoff := bootstrapBackoff(attempt)
 			log.Printf("proxy: bootstrap attempt %d/%d failed (%v), retrying conn 0 after %s",
 				attempt, maxBootstrapAttempts, err, backoff)
-			select {
-			case <-time.After(backoff):
-			case <-p.ctx.Done():
-				return p.ctx.Err()
+			// The backoff is the UPPER bound when the failure was the pool's own
+			// — a park, or its failed mint: the pool announces whatever can end
+			// that sooner (a mint pause's end, a relay clock's, a bench's), and
+			// with no slot saturated nothing here listened. Two slots paused
+			// behind failed mints: the next attempt was due 40 s on while a
+			// pause ran out, and the app gives a start 120 s. A failure that is
+			// NOT the pool's keeps the whole backoff — a broadcast of the pool
+			// says nothing about it. Behind a network-class failure waitRetry
+			// holds the wake back under the retry floor, as in a connection's
+			// own retry (retryfloor.go).
+			var slotCh <-chan struct{}
+			if isPoolRefusal(err) {
+				slotCh = p.wakeChannelFor(err)
+			}
+			floored := isNetworkClassFailure(err)
+			if floored {
+				bootFloor.noteNetworkFailure(time.Now())
+			}
+			woke, werr := p.waitRetry(p.ctx, 0, backoff, slotCh, &bootFloor, floored)
+			if werr != nil {
+				return werr
+			}
+			if woke == retryWakeSignal {
+				log.Printf("proxy: bootstrap attempt %d/%d — the pool signalled before the backoff ran out, retrying now",
+					attempt, maxBootstrapAttempts)
 			}
 		}
 
@@ -2355,13 +2377,18 @@ func (p *Proxy) resolveTURNAddr(ctx context.Context, connIdx int, allowCaptchaBl
 // when the pool said "not now"; a broadcast since then closed exactly that
 // channel, so the select returns at once instead of waiting for the NEXT
 // broadcast — the lost-wakeup gap between get()'s Unlock and a later
-// slotAvailableChannel() call (Sep 7 §71). Any other error parks on the
-// pool's current channel, as before. The session functions return the
+// slotAvailableChannel() call (Sep 7 §71). A hand-out that ended in its
+// mint's own failure carries its channel the same way (mintFailedError). Any
+// other error parks on the pool's current channel, as before. The session functions return the
 // pool's error unwrapped (`return err`), so errors.As finds it.
 func (p *Proxy) wakeChannelFor(err error) <-chan struct{} {
 	var park *poolParkError
 	if errors.As(err, &park) && park.wake != nil {
 		return park.wake
+	}
+	var mint *mintFailedError
+	if errors.As(err, &mint) {
+		return mint.wake
 	}
 	return p.credPool.slotAvailableChannel()
 }

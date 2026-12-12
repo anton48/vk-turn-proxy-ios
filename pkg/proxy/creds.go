@@ -2478,6 +2478,33 @@ type poolParkError struct {
 
 func (e *poolParkError) Error() string { return e.msg }
 
+// mintFailedError is handOut's answer when the mint it made itself failed and
+// the pool had no other seat: the mint's own error — reached through Unwrap,
+// so what it IS (a captcha, the network's failure, a call that is gone) reads
+// as before — and, like a park, the slot-available channel that was CURRENT
+// under the pool's lock when the hand-out gave up.
+//
+// 🚫 The channel is not a courtesy: behind such a hand-out the pool's wake can
+// be a millisecond away (another slot's mint pause or relay clock ran out
+// during the mint — wakeUnseatedAtNextEnd). A retry that asked the pool for a
+// channel AFTER the return got the NEXT one, missed that broadcast and slept
+// its 2–7 s or a dormancy of half a minute and more.
+type mintFailedError struct {
+	err  error
+	wake <-chan struct{}
+}
+
+func (e *mintFailedError) Error() string { return e.err.Error() }
+func (e *mintFailedError) Unwrap() error { return e.err }
+
+// isPoolRefusal reports whether err is the pool's own "no seat" — a park or
+// its failed mint — and not something a session met behind a seat.
+func isPoolRefusal(err error) bool {
+	var park *poolParkError
+	var mint *mintFailedError
+	return errors.As(err, &park) || errors.As(err, &mint)
+}
+
 // 🚨 A hand-out that ends with NO SEAT — whatever park ends it, or the mint's
 // own failure — arms the wake for the nearest end of a pending relay clock and
 // of a mint pause (wakeUnseatedAtNextEnd) — in ONE place, behind every return,
@@ -2892,10 +2919,11 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (_ string, _ *T
 			connIdx, target, fetchErr, slot, tag, e.active, connsPerSlot, time.Since(e.ts).Round(time.Second), cp.cooldown, dial)
 		return dial, e.creds, slot, hand, nil
 	}
+	wake := cp.slotAvailableCh // under the lock, as a park's: the wake armed behind this return may be a millisecond away
 	cp.mu.Unlock()
 	log.Printf("credpool: conn %d fetch into slot %d failed and no fallback available: %v (cooldown %s)",
 		connIdx, target, fetchErr, cp.cooldown)
-	return "", nil, -1, 0, fetchErr
+	return "", nil, -1, 0, &mintFailedError{err: fetchErr, wake: wake}
 }
 
 // get hands connIdx an address through handOut, the hand-out's stamp dropped:

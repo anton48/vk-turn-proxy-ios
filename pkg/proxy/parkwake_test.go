@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -170,8 +171,8 @@ func TestRetryWaitsTakeTheParkErrorsChannel(t *testing.T) {
 		t.Fatal(err)
 	}
 	code := string(src)
-	if n := strings.Count(code, "p.wakeChannelFor(err)"); n != 3 {
-		t.Errorf("proxy.go has %d retry sites on p.wakeChannelFor(err), want 3 (the bootstrap wait, the dormancy, the retry delay)", n)
+	if n := strings.Count(code, "p.wakeChannelFor(err)"); n != 4 {
+		t.Errorf("proxy.go has %d retry sites on p.wakeChannelFor(err), want 4 (the bootstrap's wait on a saturated pool and its backoff behind the pool's refusal, the dormancy, the retry delay)", n)
 	}
 	if n := strings.Count(code, "p.credPool.slotAvailableChannel()"); n != 1 {
 		t.Errorf("proxy.go reads p.credPool.slotAvailableChannel() %d times, want 1 — inside wakeChannelFor only; a retry site that reads it directly reopens the gap", n)
@@ -192,6 +193,19 @@ func TestRetryWaitsTakeTheParkErrorsChannel(t *testing.T) {
 		if capture < 0 || unlock < 0 || capture > unlock {
 			t.Errorf("a park at creds.go offset %d does not capture the channel (`wake := cp.slotAvailableCh`) BEFORE cp.mu.Unlock() — a channel read after the unlock can already be the next one", m[0])
 		}
+	}
+	// The hand-out that ends in its mint's own failure: one site, the channel
+	// captured before the unlock like a park's.
+	mints := regexp.MustCompile(`&mintFailedError\{`).FindAllStringIndex(c, -1)
+	if len(mints) != 1 {
+		t.Fatalf("creds.go constructs mintFailedError %d times, want 1 — handOut's last return", len(mints))
+	}
+	window := c[max(0, mints[0][0]-400):mints[0][0]]
+	if capture, unlock := strings.LastIndex(window, "wake := cp.slotAvailableCh"), strings.LastIndex(window, "cp.mu.Unlock()"); capture < 0 || unlock < 0 || capture > unlock {
+		t.Error("the failed mint's return does not capture the channel BEFORE cp.mu.Unlock()")
+	}
+	if strings.Contains(c, "-1, 0, fetchErr\n") {
+		t.Error("handOut still returns the mint's error bare — a wait with no channel from the moment of the decision")
 	}
 	for _, msg := range []string{"paused for path-change settle", "cold-start cap", "no slot available"} {
 		if strings.Contains(c, `fmt.Errorf("credpool: `+msg) {
@@ -848,4 +862,214 @@ func TestAMintPauseBeginsInOnePlace(t *testing.T) {
 	if !strings.Contains(goFuncBody(t, "credpool_relay.go", "func (cp *credPool) wakeUnseatedAtNextEnd("), "\tcp.armMintPauseWakeLocked(asked)\n") {
 		t.Fatal("the end of a hand-out does not hand its own moment to armMintPauseWakeLocked")
 	}
+}
+
+// A hand-out that ends in its mint's own failure returns that failure — and
+// with it the slot-available channel that was CURRENT under the pool's lock,
+// as a park does. The wake armed behind such a hand-out can be a millisecond
+// away (another slot's pause ran out during the mint): a channel asked for
+// AFTER the return is already the next one, and the connection slept its 2–7 s
+// or a dormancy for a broadcast that had happened.
+func TestAFailedMintCarriesTheChannelItsWakeCloses(t *testing.T) {
+	failed := errors.New("the mint failed")
+	pool := func(t *testing.T, fetch func(bool, int) (string, *TURNCreds, error)) *credPool {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		cp := newCredPool(ctx, 3, 2*time.Minute, "", fetch)
+		cp.setColdStartTarget(30)
+		c := &TURNCreds{Username: futureUser("full"), Password: "p", Address: relayA, Addresses: []string{relayA}}
+		cp.mu.Lock()
+		cp.placeLocked(0, credPoolEntry{addr: relayA, addrs: []string{relayA}, creds: c, ts: time.Now()})
+		for i := 0; i < connsPerSlot; i++ {
+			cp.seatLocked(0, relayA)
+		}
+		cp.mu.Unlock()
+		return cp
+	}
+	t.Run("the wake a millisecond behind the return", func(t *testing.T) {
+		cp := pool(t, func(bool, int) (string, *TURNCreds, error) {
+			time.Sleep(150 * time.Millisecond)
+			return "", nil, failed
+		})
+		p := &Proxy{credPool: cp}
+		cp.mu.Lock()
+		cp.pool[1].cooldownUntil = time.Now().Add(50 * time.Millisecond) // out while the mint into slot 2 is under way
+		cp.mu.Unlock()
+		atTheDecision := cp.slotAvailableChannel()
+		_, _, _, err := cp.get(25, false)
+		var park *poolParkError
+		if !errors.Is(err, failed) || errors.As(err, &park) {
+			t.Fatalf("the precondition: want the mint's own failure, got %v", err)
+		}
+		time.Sleep(30 * time.Millisecond) // the gap between the pool's return and the retry's wait
+		if !isClosed(atTheDecision) || isClosed(cp.slotAvailableChannel()) {
+			t.Fatal("the precondition: the wake armed behind the hand-out has not been given inside the gap")
+		}
+		if got := p.wakeChannelFor(err); !isClosed(got) {
+			t.Fatal("behind a failed mint the retry waits on a channel asked for after the wake — the broadcast is lost")
+		}
+		if got := p.wakeChannelFor(fmt.Errorf("session: %w", err)); !isClosed(got) {
+			t.Fatal("the failed mint's channel is not found through a wrapping")
+		}
+	})
+	// What the error IS stays what it was: the retry floor's class, a captcha.
+	t.Run("the failure keeps its class", func(t *testing.T) {
+		cp := pool(t, func(bool, int) (string, *TURNCreds, error) { return "", nil, failed })
+		_, _, _, err := cp.get(25, false)
+		if !errors.Is(err, failed) || !isNetworkClassFailure(err) {
+			t.Fatalf("a failed mint: errors.Is=%v network-class=%v — want both", errors.Is(err, failed), isNetworkClassFailure(err))
+		}
+		if err.Error() != failed.Error() {
+			t.Fatalf("the failure's text changed: %q", err.Error())
+		}
+		var mint *mintFailedError
+		if !errors.As(err, &mint) || mint.wake != cp.slotAvailableChannel() || !isPoolRefusal(err) {
+			t.Fatal("the failed mint's error does not carry the pool's current channel, or is not the pool's refusal")
+		}
+		if isPoolRefusal(failed) || isPoolRefusal(nil) {
+			t.Fatal("an error that did not come from the pool reads as the pool's refusal")
+		}
+		cp = pool(t, func(bool, int) (string, *TURNCreds, error) { return "", nil, &CaptchaRequiredError{SID: "s"} })
+		_, _, _, err = cp.get(25, false)
+		var captcha *CaptchaRequiredError
+		if !errors.As(err, &captcha) || captcha.SID != "s" || isNetworkClassFailure(err) {
+			t.Fatalf("a captcha behind a mint: found=%v network-class=%v — want it found and not the network's", errors.As(err, &captcha), isNetworkClassFailure(err))
+		}
+	})
+}
+
+// The bootstrap's wait between conn 0's attempts listens to the pool when the
+// failure was the pool's own — a park, or its failed mint: the progressive
+// backoff is the upper bound, not the wait. Two slots, both paused behind
+// failed mints, no slot saturated: the next attempt was due 10–60 s on while a
+// pause ran out — and the app gives a start 120 s.
+func TestTheBootstrapsBackoffIsCutByThePoolsSignal(t *testing.T) {
+	type call struct {
+		at  time.Time
+		err error
+	}
+	// run starts the bootstrap with hook as conn 0's session and returns the
+	// recorded attempts (each: when it ended, with what) and a stop.
+	run := func(t *testing.T, cp *credPool, ctx context.Context, session func(p *Proxy) error) (func() []call, func()) {
+		var mu sync.Mutex
+		var calls []call
+		p := &Proxy{ctx: ctx, sessCtx: ctx, credPool: cp}
+		p.sessionHook = func(hctx context.Context, connIdx int) error {
+			err := session(p)
+			mu.Lock()
+			calls = append(calls, call{time.Now(), err})
+			mu.Unlock()
+			if err == nil {
+				<-hctx.Done() // a seat: the session "runs" until the test stops it
+				return hctx.Err()
+			}
+			return err
+		}
+		done := make(chan struct{})
+		go func() { defer close(done); _ = p.startConnections() }()
+		return func() []call {
+				mu.Lock()
+				defer mu.Unlock()
+				return append([]call(nil), calls...)
+			}, func() {
+				select {
+				case <-done:
+				case <-time.After(5 * time.Second):
+					t.Error("the bootstrap did not return after its context ended")
+				}
+			}
+	}
+	waitFor := func(seen func() []call, n int, within time.Duration) []call {
+		for deadline := time.Now().Add(within); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			if c := seen(); len(c) >= n {
+				return c
+			}
+		}
+		return seen()
+	}
+	newPool := func(ctx context.Context, fetch func(bool, int) (string, *TURNCreds, error)) *credPool {
+		cp := newCredPool(ctx, 2, 2*time.Minute, "", fetch)
+		cp.setColdStartTarget(20)
+		return cp
+	}
+	minted := func(bool, int) (string, *TURNCreds, error) {
+		return relayB, &TURNCreds{Username: futureUser("minted"), Password: "p", Address: relayB, Addresses: []string{relayB}}, nil
+	}
+	throughThePool := func(p *Proxy) error {
+		_, _, _, _, err := p.resolveTURNAddr(context.Background(), 0, false)
+		return err
+	}
+
+	// The review's shape: both slots paused, the first pause runs out.
+	t.Run("parked on no slot, a pause runs out", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cp := newPool(ctx, minted)
+		cp.mu.Lock()
+		cp.pool[0].cooldownUntil = time.Now().Add(400 * time.Millisecond)
+		cp.pool[1].cooldownUntil = time.Now().Add(time.Minute)
+		cp.mu.Unlock()
+		seen, stopped := run(t, cp, ctx, throughThePool)
+		c := waitFor(seen, 2, 3*time.Second)
+		cancel()
+		stopped()
+		var park *poolParkError
+		if len(c) < 1 || !errors.As(c[0].err, &park) {
+			t.Fatalf("the precondition: the first attempt must park on the paused pool, got %v", c)
+		}
+		if len(c) < 2 {
+			t.Fatal("the pause ran out and the bootstrap made no second attempt in 3 s — it waited its backoff out (10 s)")
+		}
+		if took := c[1].at.Sub(c[0].at); took < 300*time.Millisecond || c[1].err != nil {
+			t.Fatalf("the second attempt: %s behind the first, %v — want it at the pause's end (about 400 ms) with a seat", took.Round(time.Millisecond), c[1].err)
+		}
+	})
+	// A failed mint with the wake at once: another slot's pause ran out during
+	// the mint. The failure is the network's class — the wake is held back
+	// under the retry floor (250 ms behind a first failure), as in a
+	// connection's own retry; it is not thrown away and not obeyed at once.
+	t.Run("a failed mint, the wake at once, held under the floor", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var n atomic.Int32
+		cp := newPool(ctx, func(b bool, slot int) (string, *TURNCreds, error) {
+			if n.Add(1) == 1 {
+				time.Sleep(150 * time.Millisecond)
+				return "", nil, errors.New("mint: dial tcp: connect: network is unreachable")
+			}
+			return minted(b, slot)
+		})
+		cp.mu.Lock()
+		cp.pool[1].cooldownUntil = time.Now().Add(50 * time.Millisecond) // out during the first mint
+		cp.mu.Unlock()
+		seen, stopped := run(t, cp, ctx, throughThePool)
+		c := waitFor(seen, 2, 3*time.Second)
+		cancel()
+		stopped()
+		if len(c) < 1 || c[0].err == nil || !isNetworkClassFailure(c[0].err) {
+			t.Fatalf("the precondition: the first attempt must end in the mint's failure, got %v", c)
+		}
+		if len(c) < 2 {
+			t.Fatal("the other slot's pause was out and the bootstrap made no second attempt in 3 s")
+		}
+		if took := c[1].at.Sub(c[0].at); took < 200*time.Millisecond || c[1].err != nil {
+			t.Fatalf("the second attempt: %s behind the failure, %v — want it held to the floor (250 ms) and seated", took.Round(time.Millisecond), c[1].err)
+		}
+	})
+	// The arm that must NOT be cut: a failure that is not the pool's.
+	t.Run("a failure that is not the pool's waits its backoff", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cp := newPool(ctx, minted)
+		seen, stopped := run(t, cp, ctx, func(*Proxy) error { return errors.New("DTLS handshake: timeout") })
+		if c := waitFor(seen, 1, 2*time.Second); len(c) < 1 {
+			t.Fatal("the precondition: no first attempt")
+		}
+		time.Sleep(100 * time.Millisecond)
+		cp.broadcastSlotAvailable()
+		time.Sleep(1200 * time.Millisecond)
+		c := seen()
+		cancel()
+		stopped()
+		if len(c) != 1 {
+			t.Fatalf("%d attempts — a broadcast of the pool cut the backoff behind a failure that was not the pool's", len(c))
+		}
+	})
 }
