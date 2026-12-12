@@ -311,3 +311,137 @@ func TestAParkOnNoSlotIsWokenAtTheNextPendingClocksEnd(t *testing.T) {
 		}
 	})
 }
+
+// The wake at a pending clock's end is armed behind EVERY park of a hand-out,
+// not in the two where it was first missed — and from the moment the hand-out
+// was ASKED: a clock that runs out while it is under way is announced at once.
+func TestEveryParkIsWokenAtAPendingClocksEnd(t *testing.T) {
+	cookieTestMode(t, "https://vk.ru/call/join/abcdef", "https://vk.ru/call/join/ghijkl")
+	pool := func(t *testing.T, size, conns int, fetch func(bool, int) (string, *TURNCreds, error)) *credPool {
+		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(cancel)
+		cp := newCredPool(ctx, size, 2*time.Minute, "", fetch)
+		cp.setColdStartTarget(conns)
+		c := &TURNCreds{Username: futureUser("full"), Password: "p", Address: relayA, Addresses: []string{relayA}}
+		cp.mu.Lock()
+		cp.placeLocked(0, credPoolEntry{addr: relayA, addrs: []string{relayA}, creds: c, ts: time.Now()})
+		for i := 0; i < connsPerSlot; i++ {
+			cp.seatLocked(0, relayA)
+		}
+		cp.mu.Unlock()
+		return cp
+	}
+	pending := func(cp *credPool, slot int, relay string, d time.Duration) {
+		c := &TURNCreds{Username: futureUser("pending"), Password: "p", Address: relay, Addresses: []string{relay}}
+		cp.mu.Lock()
+		cp.placeLocked(slot, credPoolEntry{addr: relay, addrs: []string{relay}, creds: c, ts: time.Now()})
+		cp.pool[slot].availableAt = time.Now().Add(d)
+		cp.mu.Unlock()
+	}
+	// parkAndWait asks for conn, wants the park named, and says how long the
+	// park's own channel stayed open.
+	parkAndWait := func(t *testing.T, cp *credPool, conn int, which string) time.Duration {
+		t.Helper()
+		_, _, _, err := cp.get(conn, false)
+		var p *poolParkError
+		if !errors.As(err, &p) || !strings.Contains(p.msg, which) {
+			t.Fatalf("want the «%s» park, got %v", which, err)
+		}
+		start := time.Now()
+		select {
+		case <-p.wake:
+			return time.Since(start)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("parked on «%s» with a credential's clock running out: not woken in 3 s", which)
+			return 0
+		}
+	}
+	atTheClock := func(t *testing.T, took time.Duration) {
+		t.Helper()
+		if took < 300*time.Millisecond || took > 900*time.Millisecond {
+			t.Fatalf("woken after %s — want the pending clock's end, about 400 ms", took.Round(time.Millisecond))
+		}
+	}
+	minted := func(delay time.Duration) func(bool, int) (string, *TURNCreds, error) {
+		return func(bool, int) (string, *TURNCreds, error) {
+			time.Sleep(delay)
+			return relayC, &TURNCreds{Username: futureUser("minted"), Password: "p", Address: relayC, Addresses: []string{relayC}}, nil
+		}
+	}
+	// The relay-refusal breaker's pause: its own timer is half a minute away.
+	t.Run("the breaker's park", func(t *testing.T) {
+		cp := pool(t, 2, 20, nil)
+		pending(cp, 1, relayB, 400*time.Millisecond)
+		cp.mu.Lock()
+		cp.quota.pausedUntil = time.Now().Add(30 * time.Second)
+		cp.mu.Unlock()
+		atTheClock(t, parkAndWait(t, cp, 15, "minting paused"))
+	})
+	// The relay-health park: the next re-try is a minute away.
+	t.Run("the relay-health park", func(t *testing.T) {
+		cp := pool(t, 2, 20, nil)
+		pending(cp, 1, relayB, 400*time.Millisecond)
+		cp.mu.Lock()
+		cp.health.answered("", time.Time{})
+		cp.health.unanswered(relayA, time.Now())
+		cp.deadMintUntil = time.Now().Add(time.Minute)
+		cp.mu.Unlock()
+		atTheClock(t, parkAndWait(t, cp, 15, "held) — parking"))
+	})
+	// A fresh credential that is itself pending for minutes: the wake it armed
+	// was for ITS clock; another slot's ends first.
+	t.Run("a fresh credential pending, another slot's clock nearer", func(t *testing.T) {
+		cp := pool(t, 3, 30, minted(0))
+		cp.mu.Lock()
+		cp.relayUsedAt[relayC] = time.Now()
+		cp.mu.Unlock()
+		pending(cp, 1, relayB, 400*time.Millisecond)
+		atTheClock(t, parkAndWait(t, cp, 25, "fresh credential is pending"))
+	})
+	// The clock runs out while the hand-out is under way (here: during its
+	// mint). It was pending when the hand-out was asked — announced at once.
+	t.Run("the clock runs out inside the hand-out", func(t *testing.T) {
+		cp := pool(t, 3, 30, minted(150*time.Millisecond))
+		cp.mu.Lock()
+		cp.relayUsedAt[relayC] = time.Now()
+		cp.mu.Unlock()
+		pending(cp, 1, relayB, 50*time.Millisecond)
+		if took := parkAndWait(t, cp, 25, "fresh credential is pending"); took > 200*time.Millisecond {
+			t.Fatalf("woken after %s — the clock was out before the park; want the wake at once", took.Round(time.Millisecond))
+		}
+		if _, _, slot, err := cp.get(25, false); err != nil || slot != 1 {
+			t.Fatalf("after the wake: slot %d, %v — want a seat on slot 1", slot, err)
+		}
+	})
+	// A hand-out that SEATS the connection wakes nobody, whatever else pends.
+	t.Run("a seat taken arms nothing", func(t *testing.T) {
+		cp := pool(t, 3, 30, nil)
+		pending(cp, 1, relayB, -time.Second) // usable
+		pending(cp, 2, relayC, time.Minute)  // pending
+		if _, _, slot, err := cp.get(15, false); err != nil || slot != 1 {
+			t.Fatalf("the precondition: slot %d, %v — want a seat on slot 1", slot, err)
+		}
+		cp.mu.Lock()
+		armed := !cp.healthWakeAt.IsZero()
+		cp.mu.Unlock()
+		if armed {
+			t.Fatal("a hand-out that seated its connection armed a wake for another slot's clock")
+		}
+	})
+}
+
+// One place arms the clock's wake — the end of handOut, with the moment the
+// hand-out was asked. A park that armed it itself would read its own clock,
+// after the readiness check: the gap the review found.
+func TestTheClockWakeIsArmedInOnePlace(t *testing.T) {
+	calls := 0
+	for _, f := range []string{"creds.go", "credpool_relay.go", "tcphold.go", "relayhist.go", "seatcool.go", "quotabreaker.go", "credpool.go"} {
+		calls += strings.Count(goFile(t, f), "cp.armClockWakeLocked(")
+	}
+	if calls != 1 {
+		t.Fatalf("armClockWakeLocked is called from %d places — want one, wakeParkedAtClockEnd", calls)
+	}
+	if !strings.Contains(goFile(t, "credpool_relay.go"), "\tcp.armClockWakeLocked(connIdx, asked)\n") {
+		t.Fatal("wakeParkedAtClockEnd does not hand the hand-out's own moment to armClockWakeLocked")
+	}
+}

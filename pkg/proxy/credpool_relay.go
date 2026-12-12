@@ -9,6 +9,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -641,23 +642,48 @@ func (cp *credPool) armHealthWakeLocked(at time.Time) {
 	cp.healthTimer = time.AfterFunc(delay, cp.broadcastSlotAvailable)
 }
 
-// armClockWakeLocked arms the wake for the NEAREST moment a credential that is
-// pending on its relay's clock becomes usable for connIdx — called where a
-// connection parks with nothing to take ("no slot available", the cold-start
-// cap). A bench has its own timer (applySaturationLocked) and a seat's return
-// its broadcast; a clock had neither. On a phone (2026-12-12; two slots on two
-// relays whose clocks ran out a moment apart) the one wake there was came at
-// the FIRST clock — armed by a connection parked on a fresh credential — and a
+// wakeParkedAtClockEnd is the END of every hand-out (handOut defers it): when
+// the hand-out parked the connection — whatever the park — the pool's wake is
+// armed for the nearest pending clock's end.
+//
+// A bench has its own timer (applySaturationLocked), a seat's return and a
+// finished mint their broadcast, the breaker's and the relay health's parks
+// their own moments; a relay's CLOCK had only the wake of a connection parked
+// on a freshly minted credential — for that credential, and only the earliest
+// moment asked for. On a phone (2026-12-12; two slots on two relays whose
+// clocks ran out a moment apart) the one wake came at the FIRST clock, and a
 // connection that asked before the second was out was told "no slot", drew
-// its third short failure and slept a 55-s dormancy through. The timer keeps
-// the earliest moment asked for; whoever is woken and parks again arms the
-// next. Caller holds cp.mu.
-func (cp *credPool) armClockWakeLocked(connIdx int) {
-	now := time.Now()
+// its third short failure and slept a 55-s dormancy through.
+//
+// 🚫 One place, not a call in each park: there are ten of them, in two files,
+// and a connection can sit in any while a clock runs (the breaker's pause with
+// a slot a second from usable; the relay-health park; a fresh credential that
+// is itself pending for minutes while another slot's clock ends first).
+// 🚫 And `asked` is taken before the hand-out asks anything: with the moment
+// read here instead, a clock that ran out between the readiness check and the
+// park was "already out" — no wake, and a usable slot beside a parked
+// connection.
+func (cp *credPool) wakeParkedAtClockEnd(connIdx int, asked time.Time, err error) {
+	var park *poolParkError
+	if !errors.As(err, &park) {
+		return
+	}
+	cp.mu.Lock()
+	cp.armClockWakeLocked(connIdx, asked)
+	cp.mu.Unlock()
+}
+
+// armClockWakeLocked arms the wake for the NEAREST end of a relay clock that
+// was still running at `asked`, over every slot, on the relay connIdx would
+// dial. A clock out since then is armed for at once (armHealthWakeLocked's
+// millisecond); one out BEFORE `asked` was no reason for the park. The timer
+// keeps the earliest moment asked for; whoever is woken and parks again arms
+// the next. Caller holds cp.mu.
+func (cp *credPool) armClockWakeLocked(connIdx int, asked time.Time) {
 	var next time.Time
 	for slot := range cp.pool {
 		until := cp.clockLocked(slot, cp.peekAddrLocked(slot, connIdx))
-		if until.After(now) && (next.IsZero() || until.Before(next)) {
+		if until.After(asked) && (next.IsZero() || until.Before(next)) {
 			next = until
 		}
 	}
