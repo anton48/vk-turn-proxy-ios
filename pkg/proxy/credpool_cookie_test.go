@@ -381,6 +381,23 @@ func TestCookieModeTheRelayQuotaClockIsSaved(t *testing.T) {
 	if active != 0 || stamped.IsZero() {
 		t.Fatalf("after the release: active %d, A's clock %v — want 0 and the clock stamped by the release itself", active, stamped)
 	}
+	// …and the clock the release moved reaches the FILE with no lease out —
+	// nothing else stamps the relay then (a slot in use is stamped "now", a
+	// refusal by its own time): the next process must not dial into seats that
+	// may still be held.
+	idlePath := filepath.Join(t.TempDir(), "creds-pool.json")
+	cp1, _, _ := relayPool(t, idlePath, relayA)
+	_, creds1, slot1 := mustGet(t, cp1, 0)
+	cp1.release(slot1, creds1, "")
+	cp1.saveToDisk()
+	var idle credCacheFile
+	idleBytes, err := os.ReadFile(idlePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal(idleBytes, &idle); err != nil || idle.RelayUsedAt[relayA] == 0 {
+		t.Fatalf("with no lease out the file does not carry the relay's clock: %v, %v", err, idle.RelayUsedAt)
+	}
 	// Saved with the cache (a slot in use holds seats on its relay NOW), read
 	// back by the next process.
 	dir := t.TempDir()

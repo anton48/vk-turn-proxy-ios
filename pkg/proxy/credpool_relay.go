@@ -383,8 +383,14 @@ func (cp *credPool) noteRelayUnanswered(connIdx, slot int, creds *TURNCreds, add
 // (a timeout) or the path's own answer (an errno) — which the health reads
 // (relayhealth.go, failed) — and the hand-out the dial was made ON:
 // generation is the stamp the session got with its address and carries (0: the
-// caller names none). The connection's "latest hand-out left unanswered"
-// (relayMiss) is written only when that IS the connection's latest hand-out.
+// caller names none). Both things this says about the CONNECTION are said only
+// by the connection's latest hand-out: its "latest hand-out left unanswered"
+// (relayMiss), and the move of its cursor — "the next attempt takes the next
+// relay" is one move a hand-out; behind a ForceReconnect the old conn 0 and the
+// new one both timed out on relay A, and two moves over two relays came back
+// to A. A caller that names no hand-out moves the cursor as it always did (the
+// csqtt bridge) and leaves no relayMiss. What it says about the RELAY — the
+// health's evidence — is about the address, whoever dialled it.
 // 🚫 Never stamped with whatever the table holds when the failure arrives: a
 // dial outlives its session's context, and after a Resume the old conn 0's
 // timeout came back while the new conn 0 held an allocation — the new
@@ -395,7 +401,9 @@ func (cp *credPool) noteRelayFailure(connIdx, slot int, creds *TURNCreds, addr s
 		return
 	}
 	cp.mu.Lock()
-	cp.cursor[connIdx]++
+	if generation == 0 || generation == cp.handStamp[connIdx] {
+		cp.cursor[connIdx]++
+	}
 	if generation != 0 && generation == cp.handStamp[connIdx] {
 		cp.relayMiss[connIdx] = relayMiss{addr: addr, hand: generation}
 	}
