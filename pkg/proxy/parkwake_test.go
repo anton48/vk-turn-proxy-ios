@@ -1392,7 +1392,7 @@ func TestTheBootstrapsWaitOnASaturatedPoolSpendsNoAttemptOnAnEarlyWake(t *testin
 	// channel nobody holds. A matter of order no timing test can pin: a scan.
 	t.Run("the channel is taken before the state is asked (a scan)", func(t *testing.T) {
 		body := goFuncBody(t, "proxy.go", "func (p *Proxy) bootstrapWait(")
-		if !strings.Contains(body, "\t\tslotCh = p.wakeChannelFor(nil)\n\t\tseat, mint := p.credPool.lookForWaiter(0)\n") {
+		if !strings.Contains(body, "\t\tslotCh = p.wakeChannelFor(nil)\n\t\tseatOn, mint := p.credPool.lookForWaiterOn(0)\n") {
 			t.Fatal("behind a wake the bootstrap's wait does not take the pool's channel right before it asks the pool's state")
 		}
 	})
@@ -2188,6 +2188,225 @@ func TestTheBootstrapsWaitTakesNoNewsFromItsOwnAttempt(t *testing.T) {
 		}
 		if took := c[2].at.Sub(c[0].at); c[2].err != nil || took < 900*time.Millisecond || took > 2*time.Second {
 			t.Fatalf("the third attempt: %s behind the first, %v — want it when the other slot becomes usable (about 1.2 s), seated", took.Round(time.Millisecond), c[2].err)
+		}
+	})
+}
+
+// A relay that does not ANSWER is one relay (the review of 0ca7fff). The early
+// attempt gets its credential, dials relay A — and A is silent: a timeout, the
+// network's class of failure, behind a seat. The wait went deaf on it, as on a
+// handshake's timeout behind a made allocation. But the pool has moved this
+// connection on (noteRelayFailure: its cursor, the relay's record), and
+// ANOTHER relay may answer: the wait listens on, and takes a seat on another
+// address — never the one that has just been silent.
+func TestASilentRelayDoesNotDeafenTheBootstrapsWait(t *testing.T) {
+	cred := func(tag string, relays ...string) *TURNCreds {
+		return &TURNCreds{Username: futureUser(tag), Password: "p", Address: relays[0], Addresses: relays}
+	}
+	silent := errors.New("SRTP setup: TURN dial: dial tcp: i/o timeout")
+	stop := func(t *testing.T, cancel context.CancelFunc, done <-chan error) {
+		t.Helper()
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("the bootstrap did not return after its context ended")
+		}
+	}
+	// dials: a session that takes its seat and dials — relay A never answers
+	// (the relay leg tells the pool so and gives the seat back), any other
+	// relay does.
+	type dial struct {
+		addr string
+		err  error
+	}
+	dialing := func(record func(dial)) func(p *Proxy) error {
+		return func(p *Proxy) error {
+			addr, creds, slot, _, err := p.resolveTURNAddr(context.Background(), 0, false)
+			if err != nil {
+				return err
+			}
+			if addr == relayA {
+				p.credPool.noteRelayFailure(0, slot, creds, addr, time.Now(), true)
+				p.credPool.release(slot, creds, addr)
+				record(dial{addr, silent})
+				return silent
+			}
+			record(dial{addr, nil})
+			return nil
+		}
+	}
+	// The review's timeline, scaled: a park; the early attempt mints a
+	// credential for relay A, and A is silent; 0.9 s later a credential for
+	// relay B becomes usable.
+	t.Run("another relay's credential becomes usable behind the silent one", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cp := newCredPool(ctx, 2, 2*time.Minute, "", func(bool, int) (string, *TURNCreds, error) { return relayA, cred("minted", relayA), nil })
+		cp.setColdStartTarget(20)
+		cp.mu.Lock()
+		cp.pool[0].cooldownUntil = time.Now().Add(300 * time.Millisecond)
+		cp.placeLocked(1, credPoolEntry{addr: relayB, addrs: []string{relayB}, creds: cred("pending", relayB), ts: time.Now()})
+		cp.histPtrLocked(1, relayB).availableAt = time.Now().Add(1200 * time.Millisecond)
+		cp.mu.Unlock()
+		var mu sync.Mutex
+		var dials []dial
+		seen, done := bootstrapUnderTest(cp, ctx, dialing(func(d dial) { mu.Lock(); dials = append(dials, d); mu.Unlock() }))
+		var c []bootAttempt
+		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline) && len(c) < 3; time.Sleep(5 * time.Millisecond) {
+			c = seen()
+		}
+		stop(t, cancel, done)
+		mu.Lock()
+		defer mu.Unlock()
+		var park *poolParkError
+		if len(c) < 2 || !errors.As(c[0].err, &park) || !errors.Is(c[1].err, silent) || len(dials) < 1 || dials[0].addr != relayA {
+			t.Fatalf("the precondition: want a park, then the early attempt's dial of relay A unanswered — got %v, dials %v", c, dials)
+		}
+		if !isNetworkClassFailure(c[1].err) || isPoolRefusal(c[1].err) {
+			t.Fatal("the precondition: the silent relay's error must be the network's class and not the pool's refusal")
+		}
+		if len(c) != 3 || len(dials) != 2 {
+			t.Fatalf("%d attempts, %d dials — relay A was silent, a credential for relay B became usable, and the bootstrap did not hear it", len(c), len(dials))
+		}
+		if took := c[2].at.Sub(c[0].at); c[2].err != nil || dials[1].addr != relayB || took < 900*time.Millisecond || took > 2*time.Second {
+			t.Fatalf("the third attempt: %s behind the first, on %q, %v — want relay B when its credential becomes usable (about 1.2 s)", took.Round(time.Millisecond), dials[1].addr, c[2].err)
+		}
+	})
+	// One credential that names TWO relays (the anonymous shape, or the user's
+	// own relay with VK's behind it): the first is silent — the pool moves the
+	// connection's cursor to the second, and the attempt on it comes at once.
+	// It is the network's class of failure all the same: the attempt is held
+	// under the floor (250 ms behind a first failure).
+	t.Run("the same credential's other relay is dialled at once, under the floor", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cp := newCredPool(ctx, 2, 2*time.Minute, "", func(bool, int) (string, *TURNCreds, error) { return relayA, cred("minted", relayA, relayB), nil })
+		cp.setColdStartTarget(20)
+		cp.mu.Lock()
+		cp.pool[0].cooldownUntil = time.Now().Add(300 * time.Millisecond)
+		cp.pool[1].cooldownUntil = time.Now().Add(time.Minute)
+		cp.mu.Unlock()
+		var mu sync.Mutex
+		var dials []dial
+		seen, done := bootstrapUnderTest(cp, ctx, dialing(func(d dial) { mu.Lock(); dials = append(dials, d); mu.Unlock() }))
+		var c []bootAttempt
+		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline) && len(c) < 3; time.Sleep(5 * time.Millisecond) {
+			c = seen()
+		}
+		stop(t, cancel, done)
+		mu.Lock()
+		defer mu.Unlock()
+		if len(c) != 3 || len(dials) != 2 || dials[0].addr != relayA || dials[1].addr != relayB || c[2].err != nil {
+			t.Fatalf("attempts %v, dials %v — want relay A unanswered, then relay B of the same credential", c, dials)
+		}
+		if took := c[2].at.Sub(c[1].at); took < 200*time.Millisecond || took > time.Second {
+			t.Fatalf("relay B was dialled %s behind relay A's silence — want it at once, held to the floor (250 ms)", took.Round(time.Millisecond))
+		}
+	})
+	// The user's own relay, a list of ONE entry: behind its silence the pool
+	// has nothing else to offer this connection and offers the same address
+	// again (the list is cycled, not minted around). That is no seat: the wait
+	// does not dial the relay that has just been silent a second time — not at
+	// once, not at a later wake; it runs to its end.
+	t.Run("under a list of one relay the silent address is not dialled again", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cp := newCredPool(ctx, 2, 2*time.Minute, "", func(bool, int) (string, *TURNCreds, error) { return relayC, cred("minted", relayC), nil })
+		cp.setColdStartTarget(20)
+		cp.setOverride(turnOverride{servers: []string{relayA}})
+		cp.mu.Lock()
+		cp.pool[1].cooldownUntil = time.Now().Add(time.Minute)
+		cp.mu.Unlock()
+		p := &Proxy{ctx: ctx, sessCtx: ctx, credPool: cp}
+		spawn := dialing(func(dial) {})
+		calls := 0
+		go func() { time.Sleep(300 * time.Millisecond); cp.broadcastSlotAvailable() }()
+		closed := make(chan struct{})
+		close(closed)
+		start := time.Now()
+		var floor retryFloor
+		end, earlyErr, err := p.bootstrapWait(bootWait{slotCh: closed, hardEnd: start.Add(700 * time.Millisecond), softEnd: start.Add(700 * time.Millisecond), floor: &floor}, func() error { calls++; return spawn(p) })
+		if on, _ := cp.lookForWaiterOn(0); on != relayA {
+			t.Fatalf("the precondition: behind the silence the pool offers conn 0 %q — want the same relay A again", on)
+		}
+		if end != bootWaitDeadline || !errors.Is(earlyErr, silent) || err != nil || calls != 1 {
+			t.Fatalf("end %d, early %v, %v, %d attempts — want the wait's own end behind one attempt: a seat on the silent relay is no seat", end, earlyErr, err, calls)
+		}
+		if took := time.Since(start); took < 600*time.Millisecond {
+			t.Fatalf("ended after %s — want the wait's end (700 ms)", took.Round(time.Millisecond))
+		}
+	})
+	// The wait by itself, no list: behind the silence the pool offers this
+	// connection nothing on that relay. A credential on another relay, later:
+	// taken.
+	t.Run("another relay's credential that appears later is taken", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		// the pool is empty: the early attempt mints the one credential, for relay A
+		cp := newCredPool(ctx, 2, 2*time.Minute, "", func(bool, int) (string, *TURNCreds, error) { return relayA, cred("only", relayA), nil })
+		cp.setColdStartTarget(20)
+		cp.mu.Lock()
+		cp.pool[1].cooldownUntil = time.Now().Add(time.Minute)
+		cp.mu.Unlock()
+		p := &Proxy{ctx: ctx, sessCtx: ctx, credPool: cp}
+		spawn := dialing(func(dial) {})
+		calls := 0
+		go func() {
+			time.Sleep(300 * time.Millisecond)
+			cp.broadcastSlotAvailable() // a wake that brings nothing new: the seat is still relay A's
+			time.Sleep(300 * time.Millisecond)
+			cp.mu.Lock()
+			cp.pool[1].cooldownUntil = time.Time{}
+			cp.placeLocked(1, credPoolEntry{addr: relayB, addrs: []string{relayB}, creds: cred("other", relayB), ts: time.Now()})
+			cp.mu.Unlock()
+			cp.broadcastSlotAvailable()
+		}()
+		closed := make(chan struct{})
+		close(closed)
+		start := time.Now()
+		var floor retryFloor
+		end, earlyErr, err := p.bootstrapWait(bootWait{slotCh: closed, hardEnd: start.Add(5 * time.Second), softEnd: start.Add(5 * time.Second), floor: &floor}, func() error { calls++; return spawn(p) })
+		if on, _ := cp.lookForWaiterOn(0); on == "" {
+			t.Fatal("the precondition: the pool offers conn 0 no seat at all")
+		}
+		if end != bootWaitSeat || !errors.Is(earlyErr, silent) || err != nil || calls != 1 {
+			t.Fatalf("end %d, early %v, %v, %d attempts — want the other relay's seat behind one attempt", end, earlyErr, err, calls)
+		}
+		if took := time.Since(start); took < 500*time.Millisecond || took > 2*time.Second {
+			t.Fatalf("ended after %s — want it when relay B's credential appeared (600 ms): a seat on silent relay A (at once, and at the wake of 300 ms) is no seat", took.Round(time.Millisecond))
+		}
+	})
+	// What the pool keeps of it: the relay that left a connection's LATEST
+	// hand-out unanswered — and nothing of an older hand-out's.
+	t.Run("the pool says which relay left the latest hand-out unanswered", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cp := newCredPool(ctx, 1, 2*time.Minute, "", nil)
+		cp.mu.Lock()
+		cp.placeLocked(0, credPoolEntry{addr: relayA, addrs: []string{relayA, relayB}, creds: cred("two", relayA, relayB), ts: time.Now()})
+		cp.mu.Unlock()
+		if _, ok := cp.relayLeftUnanswered(0); ok {
+			t.Fatal("a connection that was handed nothing has an unanswered relay on record")
+		}
+		addr, creds, slot, err := cp.get(0, false)
+		if err != nil || addr != relayA {
+			t.Fatalf("the precondition: %q, %v — want relay A", addr, err)
+		}
+		if _, ok := cp.relayLeftUnanswered(0); ok {
+			t.Fatal("a hand-out nobody reported is on record as unanswered")
+		}
+		cp.noteRelayFailure(0, slot, creds, addr, time.Now(), true)
+		cp.release(slot, creds, addr)
+		if got, ok := cp.relayLeftUnanswered(0); !ok || got != relayA {
+			t.Fatalf("the unanswered relay: %q, %v — want relay A", got, ok)
+		}
+		if _, ok := cp.relayLeftUnanswered(1); ok {
+			t.Fatal("another connection has this one's unanswered relay on record")
+		}
+		if addr, _, _, err := cp.get(0, false); err != nil || addr != relayB {
+			t.Fatalf("the next hand-out: %q, %v — want relay B, the cursor moved on", addr, err)
+		}
+		if _, ok := cp.relayLeftUnanswered(0); ok {
+			t.Fatal("behind a NEWER hand-out the older one's silence still reads as the latest's")
 		}
 	})
 }

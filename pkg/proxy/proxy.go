@@ -1296,8 +1296,11 @@ func (w bootWait) firstEnd() (time.Time, bootWaitEnd) {
 //     relay's behind the seat (a 486, a 401 / 403, the server's refusal): it
 //     listens on and looks at once, on a channel taken anew, for a seat or a
 //     slot open for a mint;
-//   - no answer at all — the attempt had its seat and the NETWORK failed
-//     behind it (isNetworkClassFailure): the pool has nothing to say about
+//   - no answer, and it was the RELAY that gave none (the pool was told so
+//     for this hand-out — relayLeftUnanswered): one relay's silence. The
+//     wait listens on and looks at once, and takes no seat on that address;
+//   - no answer at all BEHIND a made allocation — the transport's set-up
+//     failed (isNetworkClassFailure): the pool has nothing to say about
 //     that. The rest is the plain backoff: deaf, to the soft end.
 //
 // The second result is the early attempt's error, when one was made and
@@ -1313,6 +1316,7 @@ func (p *Proxy) bootstrapWait(w bootWait, spawn func() error) (bootWaitEnd, erro
 	}
 	slotCh, early := w.slotCh, false
 	var earlyErr error
+	avoid := ""    // the relay that left the early attempt unanswered: a seat on it is no seat
 	again := false // look at the pool once more without waiting for a wake
 	for {
 		if !again {
@@ -1329,7 +1333,8 @@ func (p *Proxy) bootstrapWait(w bootWait, spawn func() error) (bootWaitEnd, erro
 		// the state behind it: whatever is broadcast from here on closes this
 		// channel, and the next turn asks the state again.
 		slotCh = p.wakeChannelFor(nil)
-		seat, mint := p.credPool.lookForWaiter(0)
+		seatOn, mint := p.credPool.lookForWaiterOn(0)
+		seat := seatOn != "" && seatOn != avoid
 		if seat {
 			if w.floorSeat {
 				if _, cerr := p.holdUnderBootFloor(w, end); cerr != nil {
@@ -1364,10 +1369,32 @@ func (p *Proxy) bootstrapWait(w bootWait, spawn func() error) (bootWaitEnd, erro
 			return bootWaitEarlyCaptcha, earlyErr, nil
 		}
 		if !isPoolRefusal(earlyErr) && isNetworkClassFailure(earlyErr) {
-			// It had its seat and failed behind it, and nobody ANSWERED: the
-			// transport's set-up timed out, a socket died. Whatever the pool
-			// broadcast meanwhile was this attempt's own doing, and no
-			// broadcast to come says anything about such a failure.
+			if silentAt, unanswered := p.credPool.relayLeftUnanswered(0); unanswered {
+				// Nobody answered — but it was the RELAY that did not: this
+				// one relay, at this address (the relay leg told the pool,
+				// which moved the connection's cursor on). Another relay may
+				// answer — the next candidate of the same credential, a slot
+				// that becomes usable, the entry behind this one in the
+				// user's own list. Taken for "the network failed behind the
+				// seat", a dial that timed out on relay A left the wait deaf
+				// to relay B's credential six seconds later. So: listen on
+				// and look at once — and take no seat on the address that has
+				// just been silent. It is the network's class all the same:
+				// the floor counts it, and holds whatever this wait still
+				// brings.
+				avoid = silentAt
+				w.floored = true
+				w.floor.noteNetworkFailure(time.Now())
+				log.Printf("proxy: bootstrap early attempt behind attempt %d/%d: the relay did not answer (%v) — listening on for another relay, the scheduled attempt due in %s",
+					w.attempt, w.of, earlyErr, max(time.Until(end), 0).Round(time.Second))
+				again = true
+				continue
+			}
+			// It had its seat, the relay answered, and the failure came
+			// BEHIND the allocation: the transport's set-up timed out, a
+			// socket died. Whatever the pool broadcast meanwhile was this
+			// attempt's own doing, and no broadcast to come says anything
+			// about such a failure.
 			slotCh = nil
 			toSoftEnd(bootWaitBehindSeat)
 			log.Printf("proxy: bootstrap early attempt behind attempt %d/%d failed behind its seat: %v — the plain backoff from here, the scheduled attempt due in %s",

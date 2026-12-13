@@ -388,6 +388,7 @@ func (cp *credPool) noteRelayFailure(connIdx, slot int, creds *TURNCreds, addr s
 	}
 	cp.mu.Lock()
 	cp.cursor[connIdx]++
+	cp.relayMiss[connIdx] = relayMiss{addr: addr, hand: cp.handStamp[connIdx]}
 	before := cp.deadAddrsLocked()
 	marked := cp.health.failed(addr, start, silent)
 	switch {
@@ -402,6 +403,25 @@ func (cp *credPool) noteRelayFailure(connIdx, slot int, creds *TURNCreds, addr s
 	stamp := cp.stampLocked()
 	cp.mu.Unlock()
 	cp.fireRelayMarked(newly, stamp)
+}
+
+// relayMiss: a relay that did not answer a connection's Allocate, and the
+// hand-out it was dialled on.
+type relayMiss struct {
+	addr string
+	hand uint64
+}
+
+// relayLeftUnanswered reports whether connIdx's LATEST hand-out ended with its
+// relay not answering, and which relay that was. For a caller that ran the
+// attempt itself and has it back (the bootstrap, behind its early attempt):
+// "the network's class of failure" is then ONE relay's silence — the pool has
+// moved the connection's cursor on, and another relay may answer.
+func (cp *credPool) relayLeftUnanswered(connIdx int) (addr string, ok bool) {
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	m, has := cp.relayMiss[connIdx]
+	return m.addr, has && m.hand == cp.handStamp[connIdx]
 }
 
 // deadAddrsLocked: the relays marked UNREACHABLE now.
@@ -738,24 +758,32 @@ func (cp *credPool) armNextEndsLocked(connIdx int, asked time.Time) {
 // hand-out re-armed it. A waiter that passes a wake over without a hand-out
 // left the next end — another slot's clock, another pause — unannounced.
 func (cp *credPool) lookForWaiter(connIdx int) (seat, mint bool) {
+	on, mint := cp.lookForWaiterOn(connIdx)
+	return on != "", mint
+}
+
+// lookForWaiterOn is lookForWaiter with the ADDRESS the seat is on — the relay
+// a hand-out would dial for this connection now ("" for no seat): a waiter
+// that has just met a silent relay takes no seat on that very address.
+func (cp *credPool) lookForWaiterOn(connIdx int) (seatOn string, mint bool) {
 	asked := time.Now()
 	cp.mu.Lock()
 	defer cp.mu.Unlock()
 	defer cp.armNextEndsLocked(connIdx, asked)
 	if asked.Before(cp.pauseAcquireUntil) {
-		return false, false // the pause's end has a timer of its own
+		return "", false // the pause's end has a timer of its own
 	}
 	ownSlot := cp.ownSlotLocked(connIdx)
-	if slot, _, _ := cp.pickAcquireSlotLocked(connIdx, ownSlot, false); slot >= 0 {
-		return true, false
+	if slot, addr, _ := cp.pickAcquireSlotLocked(connIdx, ownSlot, false); slot >= 0 {
+		return addr, false
 	}
 	if cp.healthParkLocked() != nil {
-		return false, false
+		return "", false
 	}
 	if _, paused := cp.mintPausedLocked(asked); paused {
-		return false, false
+		return "", false
 	}
-	return false, cp.mintTargetLocked(connIdx, ownSlot) >= 0
+	return "", cp.mintTargetLocked(connIdx, ownSlot) >= 0
 }
 
 // beginMintPauseLocked is the ONE place a mint pause begins: a mint into slot

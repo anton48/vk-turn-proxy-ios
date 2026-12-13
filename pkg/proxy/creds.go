@@ -1200,6 +1200,7 @@ type credPool struct {
 	onRelayMarked func(addr string, stamp uint64) // told, outside the lock, of every relay newly marked UNREACHABLE with the proxy's hand-out stamp at the mark — the proxy ends the sessions handed that relay before it (relaymarkend.go)
 	handSeq       uint64                          // the hand-out counter, moved UNDER THE LOCK at every address handed out (get → stampHandOutLocked); a mark reads it there and the notice carries it (relaymarkend.go)
 	handStamp     map[int]uint64                  // the stamp of each connection's latest hand-out, by connIdx (recordHandOut reads it)
+	relayMiss     map[int]relayMiss               // by connIdx: the relay that left a hand-out of this connection unanswered, and which hand-out (relayLeftUnanswered)
 	mu       sync.Mutex
 	pool     []credPoolEntry // indexed by slot index; grown lazily up to size
 	nextGen  uint64          // last claim stamp handed out — see credPoolEntry.gen
@@ -1806,6 +1807,7 @@ func newCredPool(ctx context.Context, size int, cooldown time.Duration, cachePat
 		coldStartTarget: (size + 3) / 4,
 		health:          newRelayHealth(),
 		cursor:          map[int]int{},
+		relayMiss:       map[int]relayMiss{},
 		relayUsedAt:     map[string]time.Time{},
 		born:            time.Now(),
 
