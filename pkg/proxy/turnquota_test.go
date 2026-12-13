@@ -338,7 +338,8 @@ func TestEveryReadinessQuestionAboutASlotIsAskedOfTheSlot(t *testing.T) {
 		"func entryIsFresh(": true, "func entryIsPending(": true, "func entryCredValid(": true,
 		"func (cp *credPool) isFreshLocked(": true, "func (cp *credPool) pendingLocked(": true,
 		"func (cp *credPool) availableLocked(": true, "func (cp *credPool) sayReadyDespiteTheClockLocked(": true,
-		"func (cp *credPool) freshOnLocked(": true, // the per-relay half of isFreshLocked (relayhist.go)
+		"func (cp *credPool) freshOnLocked(":   true, // the per-relay half of isFreshLocked (relayhist.go)
+		"func (cp *credPool) credValidLocked(": true, // its other half, for an ask of the relay under a hold: there the clock is the question (pathask.go)
 	}
 	files, err := filepath.Glob("*.go")
 	if err != nil {

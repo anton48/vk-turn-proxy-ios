@@ -1246,6 +1246,9 @@ type credPool struct {
 	// relayAssumedUntil (cookie mode, TCP): relay → until when a 486 from it is
 	// the relay not having let go the seats a path change ended (tcphold.go).
 	relayAssumedUntil map[string]time.Time
+	// pathAsks (TCP): what a path change left to ask the relay about the seats
+	// it benched, by their owner on a relay (pathask.go).
+	pathAsks map[string]*pathAsk
 	// relayBenchUntil (cookie mode, TCP): relay → the bench a 486 inside that
 	// window left; relaySeated: relay → an allocation was accepted there since
 	// its clock last moved (tcphold.go).
@@ -2597,9 +2600,15 @@ func isPoolRefusal(err error) bool {
 // and measured from `asked`, the moment taken BEFORE the first readiness
 // question: a clock or a pause that runs out while the hand-out is under way
 // was running when it was asked, and is announced a millisecond later.
-func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (_ string, _ *TURNCreds, _ int, _ uint64, parked error) {
+func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr string, seatCreds *TURNCreds, seatSlot int, seatHand uint64, parked error) {
 	asked := time.Now()
 	defer func() { cp.wakeUnseatedAtNextEnd(connIdx, asked, parked) }()
+	// Runs FIRST of the two: a hand-out that ended in a park may be handed a
+	// seat a path change benched, as an ask of the relay (pathask.go) — and
+	// is then no park.
+	defer func() {
+		seatAddr, seatCreds, seatSlot, seatHand, parked = cp.askBehindPark(connIdx, seatAddr, seatCreds, seatSlot, seatHand, parked)
+	}()
 	cp.mu.Lock()
 
 	// Path-change pause: while pauseAcquireUntil is in the future, refuse
@@ -3236,6 +3245,7 @@ func (cp *credPool) markSaturated(slot int, creds *TURNCreds, addr string) time.
 	// (seatcool.go).
 	if over, ok := cp.relaysSecondLocked(slot, creds, time.Now()); ok {
 		cp.noteRelaysSecondLocked(slot, over, time.Now())
+		cp.pathAskClaimEndsLocked(slot, addr) // if that was an ask of the relay (pathask.go): it is over, and its point is not spent
 		return 0
 	}
 
@@ -3468,6 +3478,7 @@ func (cp *credPool) MarkInUseSlotsForPathChange() {
 
 			cp.applySaturationLocked(slot, relay, remaining, reason)
 			cp.openPathWindowLocked(slot, relay, anchor.Add(tcpLostPathWindow))
+			cp.openPathAskLocked(slot, relay, anchor, now)
 			markedSlots = append(markedSlots, slot)
 		}
 	}

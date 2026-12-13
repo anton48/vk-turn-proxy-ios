@@ -250,6 +250,14 @@ func (cp *credPool) roomOnLocked(slot int, relay string) bool {
 	return cp.seatsOnLocked(slot, relay)+cp.unattributedLocked(slot) < cp.capOnLocked(relay)
 }
 
+// credValidLocked: slot holds a credential that may be handed out at all —
+// present and far enough from its expiry. The half of freshOnLocked that is
+// NOT the clock, for the one asker whose question the clock IS: an ask of the
+// relay behind a path change's hold (pathask.go). Caller holds cp.mu.
+func (cp *credPool) credValidLocked(slot int) bool {
+	return slot >= 0 && slot < len(cp.pool) && entryCredValid(cp.pool[slot])
+}
+
 // freshOnLocked: the credential in slot may be handed out for relay as far as
 // VK's clock goes — valid, and the clock on THAT relay has run out. Caller
 // holds cp.mu.

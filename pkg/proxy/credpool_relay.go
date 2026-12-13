@@ -488,6 +488,7 @@ func (cp *credPool) noteAllocatedAt(slot int, creds *TURNCreds, addr string, sta
 	}
 	cp.noteAllocated(slot, creds)
 	cp.mu.Lock()
+	lifted := cp.pathAskAcceptedLocked(slot, creds, addr, start) // behind a path change: the relay has let the old seats go (pathask.go)
 	before := cp.deadAddrsLocked()
 	cp.health.answered(addr, start)
 	newly := cp.newlyDeadLocked(before)
@@ -497,6 +498,9 @@ func (cp *credPool) noteAllocatedAt(slot int, creds *TURNCreds, addr string, sta
 	stamp := cp.stampLocked()
 	cp.mu.Unlock()
 	cp.fireRelayMarked(newly, stamp)
+	if lifted {
+		cp.broadcastSlotAvailable()
+	}
 }
 
 // stampLocked: the hand-out counter as it stands now, under the lock — the
@@ -751,6 +755,7 @@ func (cp *credPool) wakeUnseatedAtNextEnd(connIdx int, asked time.Time, err erro
 func (cp *credPool) armNextEndsLocked(connIdx int, asked time.Time) {
 	cp.armClockWakeLocked(connIdx, asked)
 	cp.armMintPauseWakeLocked(asked)
+	cp.armPathAskWakeLocked(asked)
 }
 
 // lookForWaiter tells a waiter that is NOT asking for a hand-out now — the

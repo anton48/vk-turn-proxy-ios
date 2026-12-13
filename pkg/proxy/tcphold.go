@@ -320,12 +320,19 @@ func (cp *credPool) noteNotLetGoLocked(slot int, relay string, now time.Time) ti
 	if b := cp.relayBenchUntil[relay].Sub(now); b > left {
 		left = b // the relay's own bench (cookie mode): a refilled slot has no mark of its own
 	}
-	if left >= tcpNotLetGoStep {
+	if c := cp.clockLocked(slot, relay).Sub(now); c > left {
+		left = c // …nor has one that waits on the relay's clock: an ask refused there (pathask.go) benches nothing more
+	}
+	step := tcpNotLetGoStep
+	if until := cp.pathAskRefusedLocked(slot, relay, now); until.Sub(now) > step {
+		step = until.Sub(now) // behind a LIFTED hold: the seats still held wait the hold out, and the asks go on (pathask.go)
+	}
+	if left >= step {
 		log.Printf("credpool: a 486 on slot %d inside a path change's window — the relay has not let the old seats go yet, not saturation: the mark already standing (%s more) is kept (%d such since the start)",
 			slot, left.Round(time.Second), cp.seat.pathRefusals)
 		return left
 	}
-	cp.applySaturationLocked(slot, relay, tcpNotLetGoStep, "the relay has not let the old seats go yet (a path change's window, TCP; not saturation)")
-	cp.benchRelayLocked(slot, relay, now.Add(tcpNotLetGoStep))
-	return tcpNotLetGoStep
+	cp.applySaturationLocked(slot, relay, step, "the relay has not let the old seats go yet (a path change's window, TCP; not saturation)")
+	cp.benchRelayLocked(slot, relay, now.Add(step))
+	return step
 }
