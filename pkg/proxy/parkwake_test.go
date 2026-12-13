@@ -1073,3 +1073,356 @@ func TestTheBootstrapsBackoffIsCutByThePoolsSignal(t *testing.T) {
 		}
 	})
 }
+
+type bootAttempt struct {
+	at  time.Time
+	err error
+}
+
+// bootstrapUnderTest runs startConnections with session as conn 0's session:
+// it returns the attempts made so far (each: when it ended, with what) and the
+// channel startConnections' own return arrives on. A session that takes a seat
+// "runs" until ctx ends.
+func bootstrapUnderTest(cp *credPool, ctx context.Context, session func(p *Proxy) error) (func() []bootAttempt, <-chan error) {
+	var mu sync.Mutex
+	var calls []bootAttempt
+	p := &Proxy{ctx: ctx, sessCtx: ctx, credPool: cp}
+	p.captchaWaiterActive.Store(true) // a captcha-pending start spawns no waiter here
+	p.sessionHook = func(hctx context.Context, connIdx int) error {
+		err := session(p)
+		mu.Lock()
+		calls = append(calls, bootAttempt{time.Now(), err})
+		mu.Unlock()
+		if err == nil {
+			<-hctx.Done()
+			return hctx.Err()
+		}
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- p.startConnections() }()
+	return func() []bootAttempt {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]bootAttempt(nil), calls...)
+	}, done
+}
+
+// An attempt the pool's signal brings is EXTRA: one inside each backoff
+// interval, beside the bootstrap's seven — and when it fails too, the next
+// scheduled attempt keeps its time. With every wake spending one of the seven
+// (97dfc87), a row of mint pauses running out while the network was still
+// down used the budget up in seconds, where the parent waited the network out.
+func TestEarlyAttemptsDoNotUseUpTheBootstrapsBudget(t *testing.T) {
+	down := errors.New("mint: dial tcp: connect: network is unreachable")
+	throughThePool := func(p *Proxy) error {
+		_, _, _, _, err := p.resolveTURNAddr(context.Background(), 0, false)
+		return err
+	}
+	pausedPool := func(ctx context.Context, slots int, fetch func(bool, int) (string, *TURNCreds, error), ends ...time.Duration) *credPool {
+		cp := newCredPool(ctx, slots, 2*time.Minute, "", fetch)
+		cp.setColdStartTarget(10 * slots)
+		cp.mu.Lock()
+		for i, d := range ends {
+			cp.pool[i].cooldownUntil = time.Now().Add(d)
+		}
+		cp.mu.Unlock()
+		return cp
+	}
+	stop := func(t *testing.T, cancel context.CancelFunc, done <-chan error) {
+		t.Helper()
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("the bootstrap did not return after its context ended")
+		}
+	}
+	// Eight pauses running out 300 ms apart, every mint failing: ONE early
+	// attempt, then nothing until the scheduled one (10 s on).
+	t.Run("a row of pauses running out, the network down", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var ends []time.Duration
+		for i := 1; i <= 8; i++ {
+			ends = append(ends, time.Duration(i)*300*time.Millisecond)
+		}
+		cp := pausedPool(ctx, 8, func(bool, int) (string, *TURNCreds, error) { return "", nil, down }, ends...)
+		seen, done := bootstrapUnderTest(cp, ctx, throughThePool)
+		time.Sleep(2500 * time.Millisecond)
+		c := seen()
+		gaveUp := false
+		select {
+		case <-done:
+			gaveUp = true
+		default:
+		}
+		stop(t, cancel, done)
+		if gaveUp {
+			t.Fatal("the bootstrap gave up inside 2.5 s")
+		}
+		if len(c) != 2 {
+			t.Fatalf("%d attempts in 2.5 s — want two: the first and ONE early attempt at the first pause's end; each further wake spends the bootstrap's budget", len(c))
+		}
+		var park *poolParkError
+		if !errors.As(c[0].err, &park) || !errors.Is(c[1].err, down) {
+			t.Fatalf("the precondition: want a park, then the early attempt's failed mint — got %v", c)
+		}
+		if took := c[1].at.Sub(c[0].at); took < 200*time.Millisecond || took > 900*time.Millisecond {
+			t.Fatalf("the early attempt came %s behind the first — want the first pause's end, about 300 ms", took.Round(time.Millisecond))
+		}
+	})
+	// A captcha met by the early attempt ends the attempts at once, as one met
+	// by a scheduled attempt does.
+	t.Run("a captcha on the early attempt", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cp := pausedPool(ctx, 2, func(bool, int) (string, *TURNCreds, error) { return "", nil, &CaptchaRequiredError{SID: "s"} },
+			300*time.Millisecond, time.Minute)
+		seen, done := bootstrapUnderTest(cp, ctx, throughThePool)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("a captcha-pending start returns nil, got %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("the early attempt met a captcha and the bootstrap went on waiting for its scheduled attempt")
+		}
+		if c := seen(); len(c) != 2 {
+			t.Fatalf("%d attempts — want two: the park and the early attempt that met the captcha", len(c))
+		}
+	})
+	// An early attempt that SUCCEEDS leaves the loop — a scheduled attempt
+	// behind it would start a second conn 0. Pinned by spelling: the session
+	// hook cannot signal a bootstrap ready, so no test here sees a success.
+	t.Run("the early attempt's success leaves the loop (a scan)", func(t *testing.T) {
+		body := goFuncBody(t, "proxy.go", "func (p *Proxy) startConnections() error {")
+		const earlyAttempt = "\t\t\t\tif err = spawnConn0(); err == nil {\n"
+		if n := strings.Count(body, earlyAttempt); n != 2 {
+			t.Fatalf("%d early attempts spelled `if err = spawnConn0(); err == nil {`, want two — one in each of the bootstrap's waits", n)
+		}
+		for rest, k := body, 0; ; k++ {
+			at := strings.Index(rest, earlyAttempt)
+			if at < 0 {
+				break
+			}
+			block := rest[at:]
+			end := strings.Index(block, "\n\t\t\t\t}\n")
+			// the saturated pool's wait sits inside a loop of its own: only a labelled break leaves the attempts
+			want := []string{"\n\t\t\t\t\tbreak attempts", "\n\t\t\t\t\tbreak\n"}[k]
+			if end < 0 || !strings.Contains(block[:end+1], want) {
+				t.Fatalf("early attempt %d: a success does not leave the attempts' loop (want %q)", k+1, strings.TrimSpace(want))
+			}
+			rest = block[len(earlyAttempt):]
+		}
+		if n := strings.Count(body, "spawnConn0()"); n != 4 {
+			t.Fatalf("startConnections calls spawnConn0() from %d places, want 4: the first attempt, one early attempt in each wait, the scheduled one", n)
+		}
+	})
+	// The scheduled attempt keeps its time: 10 s behind the first failure,
+	// whatever the early attempt at 4 s came to.
+	t.Run("the scheduled attempt keeps its time", func(t *testing.T) {
+		if os.Getenv("VKTP_SLOW") == "" {
+			t.Skip("waits the bootstrap's own 10-s backoff: set VKTP_SLOW=1 (tools/test.sh and the sabotage runner do)")
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		cp := pausedPool(ctx, 2, func(bool, int) (string, *TURNCreds, error) { return "", nil, down }, 4*time.Second, time.Minute)
+		seen, done := bootstrapUnderTest(cp, ctx, throughThePool)
+		time.Sleep(11500 * time.Millisecond)
+		c := seen()
+		stop(t, cancel, done)
+		if len(c) != 3 {
+			t.Fatalf("%d attempts in 11.5 s — want three: the first, the early one (4 s) and the scheduled one (10 s)", len(c))
+		}
+		early, scheduled := c[1].at.Sub(c[0].at), c[2].at.Sub(c[0].at)
+		if early < 3500*time.Millisecond || early > 5*time.Second || !errors.Is(c[1].err, down) {
+			t.Fatalf("the early attempt: %s behind the first, %v — want the pause's end (4 s) and the mint's failure", early.Round(time.Millisecond), c[1].err)
+		}
+		if scheduled < 9500*time.Millisecond || scheduled > 11*time.Second {
+			t.Fatalf("the scheduled attempt came %s behind the first — want its own time, 10 s", scheduled.Round(time.Millisecond))
+		}
+	})
+}
+
+// The bootstrap's OTHER wait — a pool with a saturated slot and nothing
+// available — listens to the pool for what it was built for: a wake that
+// leaves a slot AVAILABLE (a bench ran out, a fill landed) is the scheduled
+// attempt, as ever. A wake that leaves nothing available (a mint pause's end,
+// a relay clock's) is EARLY: one extra attempt an interval, beside the seven,
+// held under the retry floor behind a network-class failure — and the wait
+// goes on listening. With every wake an attempt, a row of mint pauses running
+// out used the seven up in 1.8 s where the code before the pause's wake was
+// still waiting the bench out.
+func TestTheBootstrapsWaitOnASaturatedPoolSpendsNoAttemptOnAnEarlyWake(t *testing.T) {
+	down := errors.New("mint: dial tcp: connect: network is unreachable")
+	throughThePool := func(p *Proxy) error {
+		_, _, _, _, err := p.resolveTURNAddr(context.Background(), 0, false)
+		return err
+	}
+	// slot 0 holds a credential benched for ten minutes, nobody seated on it;
+	// the slots behind it are paused, each to its end.
+	saturated := func(ctx context.Context, slots int, fetch func(bool, int) (string, *TURNCreds, error), ends ...time.Duration) *credPool {
+		cp := newCredPool(ctx, slots, 2*time.Minute, "", fetch)
+		cp.setColdStartTarget(10 * slots)
+		cp.mu.Lock()
+		cp.pool[0] = credPoolEntry{addr: relayA, ts: time.Now(), creds: &TURNCreds{Username: futureUser("benched"), Password: "p", Address: relayA, Addresses: []string{relayA}}}
+		cp.pool[0].saturatedUntil = time.Now().Add(10 * time.Minute)
+		for i, d := range ends {
+			cp.pool[i+1].cooldownUntil = time.Now().Add(d)
+		}
+		cp.mu.Unlock()
+		return cp
+	}
+	benchEnds := func(cp *credPool) {
+		cp.mu.Lock()
+		cp.pool[0].saturatedUntil = time.Time{}
+		cp.mu.Unlock()
+		cp.broadcastSlotAvailable()
+	}
+	waitFor := func(seen func() []bootAttempt, n int, within time.Duration) []bootAttempt {
+		for deadline := time.Now().Add(within); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+			if c := seen(); len(c) >= n {
+				return c
+			}
+		}
+		return seen()
+	}
+	stop := func(t *testing.T, cancel context.CancelFunc, done <-chan error) {
+		t.Helper()
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("the bootstrap did not return after its context ended")
+		}
+	}
+	failing := func(bool, int) (string, *TURNCreds, error) { return "", nil, down }
+	rowOfPauses := func(n int) []time.Duration {
+		var ends []time.Duration
+		for i := 1; i <= n; i++ {
+			ends = append(ends, time.Duration(i)*300*time.Millisecond)
+		}
+		return ends
+	}
+
+	t.Run("a row of pauses running out, the network down", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cp := saturated(ctx, 8, failing, rowOfPauses(7)...)
+		if sat, total, longest := cp.saturationSnapshot(); sat != 1 || total != 8 || longest < 9*time.Minute {
+			t.Fatalf("the precondition: %d of %d slots saturated, the longest %s — want one of eight, about ten minutes", sat, total, longest)
+		}
+		seen, done := bootstrapUnderTest(cp, ctx, throughThePool)
+		time.Sleep(2500 * time.Millisecond)
+		c := seen()
+		gaveUp := false
+		select {
+		case <-done:
+			gaveUp = true
+		default:
+		}
+		if gaveUp {
+			cancel()
+			t.Fatal("the bootstrap gave up inside 2.5 s — the wakes of the pauses' ends spent its seven attempts")
+		}
+		stop(t, cancel, done)
+		if len(c) != 2 || !errors.Is(c[0].err, down) || !errors.Is(c[1].err, down) {
+			t.Fatalf("%d attempts in 2.5 s (%v) — want two failed mints: the first and ONE early attempt at the first pause's end", len(c), c)
+		}
+		if took := c[1].at.Sub(c[0].at); took < 200*time.Millisecond || took > 900*time.Millisecond {
+			t.Fatalf("the early attempt came %s behind the first — want the first pause's end, about 300 ms", took.Round(time.Millisecond))
+		}
+	})
+	// Behind a failed early attempt the wait still LISTENS: the bench runs out,
+	// a slot is available — the scheduled attempt, at once.
+	t.Run("behind the early attempt a wake with a slot available is obeyed", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cp := saturated(ctx, 8, failing, rowOfPauses(7)...)
+		seen, done := bootstrapUnderTest(cp, ctx, throughThePool)
+		if c := waitFor(seen, 2, 2*time.Second); len(c) != 2 {
+			t.Fatalf("the precondition: %d attempts, want the first and the early one", len(c))
+		}
+		time.Sleep(700 * time.Millisecond) // two more pauses run out meanwhile: wakes with nothing available
+		before := time.Now()
+		benchEnds(cp)
+		c := waitFor(seen, 3, 2*time.Second)
+		stop(t, cancel, done)
+		if len(c) != 3 {
+			t.Fatalf("%d attempts — the bench ran out behind a failed early attempt and the wait did not hear it", len(c))
+		}
+		if took := c[2].at.Sub(before); c[2].err != nil || took > 500*time.Millisecond {
+			t.Fatalf("the attempt behind the bench's end: %s on, %v — want it at once, with a seat", took.Round(time.Millisecond), c[2].err)
+		}
+	})
+	// A wake that brings an available slot is no early attempt: it is not held
+	// under the floor, though the failure before it was the network's.
+	t.Run("a wake with a slot available is not held under the floor", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cp := saturated(ctx, 2, failing, time.Minute)
+		seen, done := bootstrapUnderTest(cp, ctx, throughThePool)
+		c := waitFor(seen, 1, 2*time.Second)
+		if len(c) != 1 || !isNetworkClassFailure(c[0].err) {
+			t.Fatalf("the precondition: want one attempt ended in the mint's failure, got %v", c)
+		}
+		benchEnds(cp)
+		c = waitFor(seen, 2, 2*time.Second)
+		stop(t, cancel, done)
+		if len(c) != 2 || c[1].err != nil {
+			t.Fatalf("the bench ran out: %v — want a second attempt with a seat", c)
+		}
+		if took := c[1].at.Sub(c[0].at); took > 200*time.Millisecond {
+			t.Fatalf("the attempt behind the bench's end came %s behind the failure — held under the floor (250 ms); this wake is what the wait is for", took.Round(time.Millisecond))
+		}
+	})
+	// The early attempt behind a network-class failure IS held under the floor.
+	t.Run("the early attempt is held under the floor", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		var n atomic.Int32
+		cp := saturated(ctx, 2, func(bool, int) (string, *TURNCreds, error) {
+			if n.Add(1) == 1 {
+				time.Sleep(150 * time.Millisecond)
+				return "", nil, down
+			}
+			return relayB, &TURNCreds{Username: futureUser("minted"), Password: "p", Address: relayB, Addresses: []string{relayB}}, nil
+		}, 50*time.Millisecond) // slot 1's pause is out during the first mint: the wake at once
+		seen, done := bootstrapUnderTest(cp, ctx, throughThePool)
+		c := waitFor(seen, 2, 3*time.Second)
+		stop(t, cancel, done)
+		if len(c) != 2 || !errors.Is(c[0].err, down) || c[1].err != nil {
+			t.Fatalf("want the failed mint, then the early attempt seated: %v", c)
+		}
+		if took := c[1].at.Sub(c[0].at); took < 200*time.Millisecond {
+			t.Fatalf("the early attempt came %s behind a network-class failure — want it held to the floor (250 ms)", took.Round(time.Millisecond))
+		}
+	})
+	// Behind a wake the pool's current channel is taken FIRST and its state
+	// asked behind it — a broadcast between the two would otherwise close a
+	// channel nobody holds. A matter of order no timing test can pin: a scan.
+	t.Run("the channel is taken before the state is asked (a scan)", func(t *testing.T) {
+		body := goFuncBody(t, "proxy.go", "func (p *Proxy) startConnections() error {")
+		if !strings.Contains(body, "\t\t\t\tslotCh = p.wakeChannelFor(nil)\n\t\t\t\tif now, _, _ := p.credPool.snapshotSize(); now > 0 {\n") {
+			t.Fatal("behind a wake the saturated pool's wait does not take the pool's channel right before it asks what is available")
+		}
+	})
+	t.Run("a captcha on the early attempt", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var n atomic.Int32
+		cp := saturated(ctx, 2, func(bool, int) (string, *TURNCreds, error) {
+			if n.Add(1) == 1 {
+				return "", nil, down
+			}
+			return "", nil, &CaptchaRequiredError{SID: "s"}
+		}, 300*time.Millisecond)
+		seen, done := bootstrapUnderTest(cp, ctx, throughThePool)
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("a captcha-pending start returns nil, got %v", err)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("the early attempt met a captcha and the bootstrap went on waiting")
+		}
+		if c := seen(); len(c) != 2 {
+			t.Fatalf("%d attempts — want two: the failed mint and the early attempt that met the captcha", len(c))
+		}
+	})
+}

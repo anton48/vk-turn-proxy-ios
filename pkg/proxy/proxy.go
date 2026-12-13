@@ -1035,10 +1035,18 @@ func (p *Proxy) startConnections() error {
 	defer boot.end()
 	var bootFloor retryFloor // the bootstrap's own streak of network-class failures — what a pool wake is held back under
 	err := spawnConn0()
+attempts:
 	for attempt := 1; err != nil && attempt < maxBootstrapAttempts; attempt++ {
 		var captchaErr *CaptchaRequiredError
 		if errors.As(err, &captchaErr) {
 			break
+		}
+		// The bootstrap's streak of network-class failures: what an EARLY
+		// attempt — one the pool's wake brings, in either wait below — is held
+		// back under, as a connection's own retry is (retryfloor.go).
+		floored := isNetworkClassFailure(err)
+		if floored {
+			bootFloor.noteNetworkFailure(time.Now())
 		}
 
 		// Adaptive backoff: when NO slots are usable (either all in 486
@@ -1078,18 +1086,68 @@ func (p *Proxy) startConnections() error {
 			log.Printf("proxy: bootstrap attempt %d/%d failed (%v), %d/%d slots saturated, 0 available — waiting up to %s for slot-available signal",
 				attempt, maxBootstrapAttempts, err, saturated, total, waitFor.Round(time.Second))
 			slotCh := p.wakeChannelFor(err)
-			select {
-			case <-slotCh:
-				log.Printf("proxy: bootstrap attempt %d/%d woken by slot-available signal, retrying immediately",
-					attempt, maxBootstrapAttempts)
-			case <-time.After(waitFor):
-				log.Printf("proxy: bootstrap attempt %d/%d slot-wait timed out after %s, retrying",
-					attempt, maxBootstrapAttempts, waitFor.Round(time.Second))
-			case <-p.ctx.Done():
-				return p.ctx.Err()
+			// 🚫 Not every wake of the pool is an attempt. This wait is FOR a wake
+			// that leaves a slot available — a bench ran out, a fill landed: that
+			// is the scheduled attempt, taken at once, as ever. A wake that leaves
+			// NOTHING available (a mint pause's end, a relay clock's) is EARLY: it
+			// brings ONE extra attempt an interval, beside the seven and held under
+			// the retry floor behind a network-class failure — and the wait goes on
+			// listening to its own deadline. With every wake an attempt, a row of
+			// mint pauses running out while the network was down spent the seven in
+			// under two seconds, where a bench of ten minutes was being waited out.
+			// (The backoff's wait below may go deaf behind its early attempt; this
+			// one may not — a SHORTER bench's end is the very event it exists for.)
+			due := time.Now().Add(waitFor)
+			early := false // this interval's one early attempt has been made
+		waiting:
+			for {
+				select {
+				case <-slotCh:
+				case <-time.After(time.Until(due)):
+					log.Printf("proxy: bootstrap attempt %d/%d slot-wait timed out after %s, retrying",
+						attempt, maxBootstrapAttempts, waitFor.Round(time.Second))
+					break waiting
+				case <-p.ctx.Done():
+					return p.ctx.Err()
+				}
+				// A wake. The pool's CURRENT channel first, its state behind it:
+				// whatever is broadcast from here on — while the state is read,
+				// under the floor, during the early attempt — closes this channel,
+				// and the next turn asks the state again.
+				slotCh = p.wakeChannelFor(nil)
+				if now, _, _ := p.credPool.snapshotSize(); now > 0 {
+					log.Printf("proxy: bootstrap attempt %d/%d woken by slot-available signal, retrying immediately",
+						attempt, maxBootstrapAttempts)
+					break waiting
+				}
+				if early {
+					continue // nothing available, the early attempt spent: go on listening
+				}
+				early = true
+				if floored {
+					held, werr := p.waitRetry(p.ctx, 0, time.Until(due), closedWakeCh, &bootFloor, true)
+					if werr != nil {
+						return werr
+					}
+					if held == retryWakeTimer {
+						break waiting // the interval ran out under the floor: the scheduled attempt
+					}
+				}
+				log.Printf("proxy: bootstrap attempt %d/%d — the pool signalled with no slot available: one early attempt, the wait goes on to its deadline in %s",
+					attempt, maxBootstrapAttempts, time.Until(due).Round(time.Second))
+				if err = spawnConn0(); err == nil {
+					log.Printf("proxy: bootstrap succeeded on the early attempt behind attempt %d/%d (a saturated pool)", attempt, maxBootstrapAttempts)
+					break attempts
+				}
+				if errors.As(err, &captchaErr) {
+					break attempts // a captcha ends the attempts, as at the loop's head
+				}
+				log.Printf("proxy: bootstrap early attempt behind attempt %d/%d failed: %v — waiting on for a slot or the deadline in %s",
+					attempt, maxBootstrapAttempts, err, time.Until(due).Round(time.Second))
 			}
 		} else {
 			backoff := bootstrapBackoff(attempt)
+			due := time.Now().Add(backoff) // the next SCHEDULED attempt: it keeps this moment whatever the pool signals meanwhile
 			log.Printf("proxy: bootstrap attempt %d/%d failed (%v), retrying conn 0 after %s",
 				attempt, maxBootstrapAttempts, err, backoff)
 			// The backoff is the UPPER bound when the failure was the pool's own
@@ -1102,21 +1160,42 @@ func (p *Proxy) startConnections() error {
 			// says nothing about it. Behind a network-class failure waitRetry
 			// holds the wake back under the retry floor, as in a connection's
 			// own retry (retryfloor.go).
+			//
+			// 🚫 The attempt a wake brings is EXTRA — ONE inside the interval,
+			// beside the seven — and when it fails too, the scheduled attempt
+			// keeps its time (`due`) and nothing more is listened for. With
+			// every wake spending one of the seven, a row of mint pauses
+			// running out while the network was still down used the budget up
+			// in ten seconds (attempts at 0, 1, 2, 3, 4, 6, 10 s) where the
+			// plain backoff waits four minutes for the network: the floor
+			// bounds how OFTEN, not for how LONG the bootstrap keeps trying.
 			var slotCh <-chan struct{}
 			if isPoolRefusal(err) {
 				slotCh = p.wakeChannelFor(err)
-			}
-			floored := isNetworkClassFailure(err)
-			if floored {
-				bootFloor.noteNetworkFailure(time.Now())
 			}
 			woke, werr := p.waitRetry(p.ctx, 0, backoff, slotCh, &bootFloor, floored)
 			if werr != nil {
 				return werr
 			}
 			if woke == retryWakeSignal {
-				log.Printf("proxy: bootstrap attempt %d/%d — the pool signalled before the backoff ran out, retrying now",
-					attempt, maxBootstrapAttempts)
+				log.Printf("proxy: bootstrap attempt %d/%d — the pool signalled before the backoff ran out: one early attempt, the scheduled one stays due in %s",
+					attempt, maxBootstrapAttempts, time.Until(due).Round(time.Second))
+				if err = spawnConn0(); err == nil {
+					log.Printf("proxy: bootstrap succeeded on the early attempt behind attempt %d/%d", attempt, maxBootstrapAttempts)
+					break
+				}
+				if errors.As(err, &captchaErr) {
+					break // a captcha ends the attempts, as at the loop's head
+				}
+				log.Printf("proxy: bootstrap early attempt behind attempt %d/%d failed: %v — the scheduled attempt stays due in %s",
+					attempt, maxBootstrapAttempts, err, time.Until(due).Round(time.Second))
+				if rest := time.Until(due); rest > 0 {
+					select {
+					case <-time.After(rest):
+					case <-p.ctx.Done():
+						return p.ctx.Err()
+					}
+				}
 			}
 		}
 
