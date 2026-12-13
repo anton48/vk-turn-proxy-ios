@@ -1634,12 +1634,40 @@ func TestTheBootstrapsWaitSaysHowItEnded(t *testing.T) {
 	}
 	closed := func() <-chan struct{} { c := make(chan struct{}); close(c); return c }
 	in := func(d time.Duration) time.Time { return time.Now().Add(d) }
-	never := func() error { panic("the wait made an attempt it had no reason for") }
+	// never: a spawn for the waits that must make no attempt. Counted, not a
+	// panic — the wait runs on a goroutine of its own (below).
+	var unexpected atomic.Int32
+	never := func() error { unexpected.Add(1); return errors.New("an attempt the wait had no reason for") }
+	// wait runs bootstrapWait under a cap of the test's own: a wait that never
+	// ends (a mutation that makes it spin, or never reach its soft end) FAILS
+	// here in eight seconds — it does not hang the run to its timeout.
+	wait := func(t *testing.T, p *Proxy, w bootWait, spawn func() error) (bootWaitEnd, error, error) {
+		t.Helper()
+		type result struct {
+			end        bootWaitEnd
+			early, err error
+		}
+		ch := make(chan result, 1)
+		go func() {
+			end, early, err := p.bootstrapWait(w, spawn)
+			ch <- result{end, early, err}
+		}()
+		select {
+		case r := <-ch:
+			if n := unexpected.Swap(0); n != 0 {
+				t.Fatalf("the wait made %d attempt(s) it had no reason for", n)
+			}
+			return r.end, r.early, r.err
+		case <-time.After(8 * time.Second):
+			t.Fatal("bootstrapWait did not end in 8 s")
+			return 0, nil, nil
+		}
+	}
 
 	t.Run("nothing heard: the deadline", func(t *testing.T) {
 		p, cp := newWait(t)
 		start := time.Now()
-		end, _, err := p.bootstrapWait(bootWait{slotCh: cp.slotAvailableChannel(), hardEnd: in(200 * time.Millisecond), softEnd: in(200 * time.Millisecond)}, never)
+		end, _, err := wait(t, p, bootWait{slotCh: cp.slotAvailableChannel(), hardEnd: in(200 * time.Millisecond), softEnd: in(200 * time.Millisecond)}, never)
 		if end != bootWaitDeadline || err != nil || time.Since(start) < 150*time.Millisecond {
 			t.Fatalf("end %d, %v after %s — want the deadline at 200 ms", end, err, time.Since(start).Round(time.Millisecond))
 		}
@@ -1647,7 +1675,7 @@ func TestTheBootstrapsWaitSaysHowItEnded(t *testing.T) {
 	t.Run("the early attempt comes up", func(t *testing.T) {
 		p, _ := newWait(t)
 		calls := 0
-		end, earlyErr, err := p.bootstrapWait(bootWait{slotCh: closed(), hardEnd: in(time.Minute), softEnd: in(time.Minute)}, func() error { calls++; return nil })
+		end, earlyErr, err := wait(t, p, bootWait{slotCh: closed(), hardEnd: in(time.Minute), softEnd: in(time.Minute)}, func() error { calls++; return nil })
 		if end != bootWaitEarlyUp || earlyErr != nil || err != nil || calls != 1 {
 			t.Fatalf("end %d, early %v, %v, %d attempts — want the early attempt's success, one attempt", end, earlyErr, err, calls)
 		}
@@ -1655,7 +1683,7 @@ func TestTheBootstrapsWaitSaysHowItEnded(t *testing.T) {
 	t.Run("the early attempt meets a captcha", func(t *testing.T) {
 		p, _ := newWait(t)
 		captcha := &CaptchaRequiredError{SID: "s"}
-		end, earlyErr, err := p.bootstrapWait(bootWait{slotCh: closed(), hardEnd: in(time.Minute), softEnd: in(time.Minute)}, func() error { return fmt.Errorf("session: %w", captcha) })
+		end, earlyErr, err := wait(t, p, bootWait{slotCh: closed(), hardEnd: in(time.Minute), softEnd: in(time.Minute)}, func() error { return fmt.Errorf("session: %w", captcha) })
 		if end != bootWaitEarlyCaptcha || !errors.Is(earlyErr, captcha) || err != nil {
 			t.Fatalf("end %d, early %v, %v — want the captcha's end with its error", end, earlyErr, err)
 		}
@@ -1673,7 +1701,7 @@ func TestTheBootstrapsWaitSaysHowItEnded(t *testing.T) {
 	t.Run("a mint open from the start: the soft end, with no wake at all", func(t *testing.T) {
 		p, cp := newWait(t)
 		start := time.Now()
-		end, _, err := p.bootstrapWait(bootWait{slotCh: cp.slotAvailableChannel(), hardEnd: in(time.Minute), softEnd: in(150 * time.Millisecond), mintOpen: true}, never)
+		end, _, err := wait(t, p, bootWait{slotCh: cp.slotAvailableChannel(), hardEnd: in(time.Minute), softEnd: in(150 * time.Millisecond), mintOpen: true}, never)
 		if end != bootWaitMintOpen || err != nil {
 			t.Fatalf("end %d, %v — want the end brought forward for a mint", end, err)
 		}
@@ -1691,7 +1719,7 @@ func TestTheBootstrapsWaitSaysHowItEnded(t *testing.T) {
 		cp.mu.Unlock()
 		calls := 0
 		start := time.Now()
-		end, earlyErr, err := p.bootstrapWait(bootWait{slotCh: closed(), hardEnd: in(time.Minute), softEnd: in(150 * time.Millisecond)}, func() error {
+		end, earlyErr, err := wait(t, p, bootWait{slotCh: closed(), hardEnd: in(time.Minute), softEnd: in(150 * time.Millisecond)}, func() error {
 			calls++
 			cp.mu.Lock()
 			cp.pool[1].fetching = false // the other fetch failed meanwhile: nothing announces that
@@ -1719,7 +1747,7 @@ func TestTheBootstrapsWaitSaysHowItEnded(t *testing.T) {
 			cp.mu.Unlock()
 			cp.broadcastSlotAvailable()
 		}()
-		end, earlyErr, err := p.bootstrapWait(bootWait{slotCh: closed(), hardEnd: in(time.Minute), softEnd: in(50 * time.Millisecond)}, func() error { calls++; return refused(cp) })
+		end, earlyErr, err := wait(t, p, bootWait{slotCh: closed(), hardEnd: in(time.Minute), softEnd: in(50 * time.Millisecond)}, func() error { calls++; return refused(cp) })
 		if end != bootWaitMintOpen || !errors.Is(earlyErr, down) || err != nil || calls != 1 {
 			t.Fatalf("end %d, early %v, %v, %d attempts — want the end brought forward, one attempt", end, earlyErr, err, calls)
 		}
@@ -1734,7 +1762,7 @@ func TestTheBootstrapsWaitSaysHowItEnded(t *testing.T) {
 		bothPaused(cp)
 		go func() { time.Sleep(100 * time.Millisecond); cp.broadcastSlotAvailable() }()
 		start := time.Now()
-		end, _, err := p.bootstrapWait(bootWait{slotCh: closed(), hardEnd: in(400 * time.Millisecond), softEnd: in(50 * time.Millisecond)}, func() error { return refused(cp) })
+		end, _, err := wait(t, p, bootWait{slotCh: closed(), hardEnd: in(400 * time.Millisecond), softEnd: in(50 * time.Millisecond)}, func() error { return refused(cp) })
 		if end != bootWaitDeadline || err != nil || time.Since(start) < 350*time.Millisecond {
 			t.Fatalf("end %d, %v after %s — want the hard end, 400 ms", end, err, time.Since(start).Round(time.Millisecond))
 		}
@@ -1749,7 +1777,7 @@ func TestTheBootstrapsWaitSaysHowItEnded(t *testing.T) {
 		calls := 0
 		go func() { time.Sleep(100 * time.Millisecond); cp.broadcastSlotAvailable() }()
 		start := time.Now()
-		end, earlyErr, err := p.bootstrapWait(bootWait{slotCh: closed(), hardEnd: in(time.Minute), softEnd: in(300 * time.Millisecond)}, func() error {
+		end, earlyErr, err := wait(t, p, bootWait{slotCh: closed(), hardEnd: in(time.Minute), softEnd: in(300 * time.Millisecond)}, func() error {
 			calls++
 			cp.mu.Lock()
 			cp.placeLocked(0, credPoolEntry{addr: relayA, addrs: []string{relayA}, creds: &TURNCreds{Username: futureUser("minted"), Password: "p", Address: relayA, Addresses: []string{relayA}}, ts: time.Now()})
@@ -1767,6 +1795,79 @@ func TestTheBootstrapsWaitSaysHowItEnded(t *testing.T) {
 			t.Fatalf("ended after %s — want the soft end, 300 ms: neither its own broadcast nor the one at 100 ms cuts it", took.Round(time.Millisecond))
 		}
 	})
+	// Behind its seat the early attempt got an ANSWER — the relay refused the
+	// allocation (486), or the credential (401), or the server refused us
+	// through it: the pool acts on each, so the wait listens on. Its own
+	// broadcast is no news (no seat: the wait goes on) — a seat that appears
+	// LATER is taken.
+	answers := map[string]error{
+		"a 486":                errors.New("TURN allocate: Allocate error response (error 486: Allocation Quota Reached)"),
+		"a 401":                errors.New("TURN allocate: Allocate error response (error 401: Unauthorized)"),
+		"the server's refusal": errors.New("SRTP setup: " + permissionErrorResponse + " (error 403: Forbidden)"),
+	}
+	for name, answer := range answers {
+		t.Run("an early attempt answered with "+name+": a later seat is heard", func(t *testing.T) {
+			if isNetworkClassFailure(answer) || isPoolRefusal(answer) {
+				t.Fatalf("the precondition: %v must be an answer — not the network's class, not the pool's refusal", answer)
+			}
+			p, cp := newWait(t)
+			bothPaused(cp)
+			calls := 0
+			go func() {
+				time.Sleep(200 * time.Millisecond)
+				cp.mu.Lock()
+				cp.placeLocked(1, credPoolEntry{addr: relayB, addrs: []string{relayB}, creds: &TURNCreds{Username: futureUser("other"), Password: "p", Address: relayB, Addresses: []string{relayB}}, ts: time.Now()})
+				cp.mu.Unlock()
+				cp.broadcastSlotAvailable()
+			}()
+			start := time.Now()
+			end, earlyErr, err := wait(t, p, bootWait{slotCh: closed(), hardEnd: in(time.Minute), softEnd: in(time.Minute)}, func() error {
+				calls++
+				cp.broadcastSlotAvailable() // the attempt's own: its mint landed, its seat came back
+				return answer
+			})
+			if end != bootWaitSeat || earlyErr == nil || err != nil || calls != 1 {
+				t.Fatalf("end %d, early %v, %v, %d attempts — want the seat that appeared behind the answer, one attempt", end, earlyErr, err, calls)
+			}
+			if took := time.Since(start); took < 150*time.Millisecond || took > time.Second {
+				t.Fatalf("ended after %s — want it when the other slot became usable (200 ms), not at the attempt's own broadcast", took.Round(time.Millisecond))
+			}
+		})
+	}
+	// …and a seat that is there right behind the answer (another slot's: the
+	// refused one is benched) is found by the look the wait makes at once.
+	t.Run("an early attempt answered with a 486: a seat already there is taken at once", func(t *testing.T) {
+		p, cp := newWait(t)
+		bothPaused(cp)
+		start := time.Now()
+		end, _, err := wait(t, p, bootWait{slotCh: closed(), hardEnd: in(time.Minute), softEnd: in(time.Minute)}, func() error {
+			cp.mu.Lock()
+			cp.placeLocked(1, credPoolEntry{addr: relayB, addrs: []string{relayB}, creds: &TURNCreds{Username: futureUser("other"), Password: "p", Address: relayB, Addresses: []string{relayB}}, ts: time.Now()})
+			cp.mu.Unlock()
+			return answers["a 486"]
+		})
+		if end != bootWaitSeat || err != nil || time.Since(start) > 300*time.Millisecond {
+			t.Fatalf("end %d, %v after %s — want the seat at once", end, err, time.Since(start).Round(time.Millisecond))
+		}
+	})
+	// The wait's first end, for the wait and for the line that announces it.
+	t.Run("the first end", func(t *testing.T) {
+		hard, soft := in(11*time.Minute), in(10*time.Second)
+		for _, c := range []struct {
+			name string
+			w    bootWait
+			want time.Time
+			why  bootWaitEnd
+		}{
+			{"no mint open: the hard end", bootWait{hardEnd: hard, softEnd: soft}, hard, bootWaitDeadline},
+			{"a mint open: the soft end", bootWait{hardEnd: hard, softEnd: soft, mintOpen: true}, soft, bootWaitMintOpen},
+			{"a mint open, the two ends one (the backoff's own wait)", bootWait{hardEnd: soft, softEnd: soft, mintOpen: true}, soft, bootWaitDeadline},
+		} {
+			if got, why := c.w.firstEnd(); !got.Equal(c.want) || why != c.why {
+				t.Errorf("%s: the end in %s, kind %d — want in %s, kind %d", c.name, time.Until(got).Round(time.Second), why, time.Until(c.want).Round(time.Second), c.why)
+			}
+		}
+	})
 	// The interval runs out while the early attempt is held under the floor:
 	// no early attempt, the scheduled one.
 	t.Run("the interval runs out under the floor", func(t *testing.T) {
@@ -1776,7 +1877,7 @@ func TestTheBootstrapsWaitSaysHowItEnded(t *testing.T) {
 			floor.noteNetworkFailure(time.Now()) // six in a row: the floor at its cap, 8 s
 		}
 		start := time.Now()
-		end, _, err := p.bootstrapWait(bootWait{slotCh: closed(), hardEnd: in(300 * time.Millisecond), softEnd: in(300 * time.Millisecond), floored: true, floor: &floor}, never)
+		end, _, err := wait(t, p, bootWait{slotCh: closed(), hardEnd: in(300 * time.Millisecond), softEnd: in(300 * time.Millisecond), floored: true, floor: &floor}, never)
 		if end != bootWaitDeadline || err != nil || time.Since(start) < 250*time.Millisecond {
 			t.Fatalf("end %d, %v after %s — want the deadline at 300 ms and no early attempt", end, err, time.Since(start).Round(time.Millisecond))
 		}
@@ -1786,7 +1887,7 @@ func TestTheBootstrapsWaitSaysHowItEnded(t *testing.T) {
 		cp := newCredPool(ctx, 2, 2*time.Minute, "", nil)
 		p := &Proxy{ctx: ctx, sessCtx: ctx, credPool: cp}
 		go func() { time.Sleep(50 * time.Millisecond); cancel() }()
-		if _, _, err := p.bootstrapWait(bootWait{slotCh: cp.slotAvailableChannel(), hardEnd: in(time.Minute), softEnd: in(time.Minute)}, never); !errors.Is(err, context.Canceled) {
+		if _, _, err := wait(t, p, bootWait{slotCh: cp.slotAvailableChannel(), hardEnd: in(time.Minute), softEnd: in(time.Minute)}, never); !errors.Is(err, context.Canceled) {
 			t.Fatalf("the wait's error is %v, want the context's", err)
 		}
 	})
@@ -2005,6 +2106,7 @@ func TestTheBootstrapsWaitTakesNoNewsFromItsOwnAttempt(t *testing.T) {
 		if os.Getenv("VKTP_SLOW") == "" {
 			t.Skip("waits the bootstrap's own 10-s backoff: set VKTP_SLOW=1 (tools/test.sh and the sabotage runner do)")
 		}
+		say := captureLog(t)
 		ctx, cancel := context.WithCancel(context.Background())
 		cp := newCredPool(ctx, 4, 2*time.Minute, "", minted)
 		cp.setColdStartTarget(40)
@@ -2035,6 +2137,57 @@ func TestTheBootstrapsWaitTakesNoNewsFromItsOwnAttempt(t *testing.T) {
 		}
 		if took := c[1].at.Sub(c[0].at); took < 9500*time.Millisecond || took > 11*time.Second {
 			t.Fatalf("the second attempt came %s behind the refusal — want the ordinary backoff's 10 s", took.Round(time.Millisecond))
+		}
+		// …and the wait says how long it will REALLY wait: the bench's eleven
+		// minutes were printed while the wait was bounded to ten seconds.
+		out := say()
+		if regexp.MustCompile(`waiting up to 1[01]m`).MatchString(out) {
+			t.Error("the wait announced the bench's eleven minutes though a slot open for a mint bounded it to the backoff")
+		}
+		if !regexp.MustCompile(`waiting up to (9|10)s for slot-available signal`).MatchString(out) {
+			t.Error("the wait did not announce its effective length (10 s)")
+		}
+	})
+	// The early attempt gets its credential and the RELAY refuses the
+	// allocation (a 486): the pool benches that slot — and now another slot's
+	// readiness is exactly what matters. Behind such an answer the wait must
+	// go on hearing the pool; it went deaf as behind a handshake's timeout.
+	t.Run("an early attempt refused by the relay: the wait still hears the pool", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cp := newCredPool(ctx, 2, 2*time.Minute, "", func(bool, int) (string, *TURNCreds, error) { return relayA, cred("minted", relayA), nil })
+		cp.setColdStartTarget(20)
+		cp.mu.Lock()
+		cp.pool[0].cooldownUntil = time.Now().Add(300 * time.Millisecond)
+		cp.placeLocked(1, credPoolEntry{addr: relayB, addrs: []string{relayB}, creds: cred("pending", relayB), ts: time.Now()})
+		cp.histPtrLocked(1, relayB).availableAt = time.Now().Add(1200 * time.Millisecond)
+		cp.mu.Unlock()
+		var calls atomic.Int32
+		seen, done := bootstrapUnderTest(cp, ctx, func(p *Proxy) error {
+			addr, creds, slot, _, err := p.resolveTURNAddr(context.Background(), 0, false)
+			if err != nil {
+				return err
+			}
+			if calls.Add(1) == 1 { // the early attempt's allocation: refused by the relay
+				p.credPool.markSaturated(slot, creds, addr)
+				p.credPool.release(slot, creds, addr)
+				return errors.New("TURN allocate: Allocate error response (error 486: Allocation Quota Reached)")
+			}
+			return nil
+		})
+		var c []bootAttempt
+		for deadline := time.Now().Add(3 * time.Second); time.Now().Before(deadline) && len(c) < 3; time.Sleep(5 * time.Millisecond) {
+			c = seen()
+		}
+		stop(t, cancel, done)
+		var park *poolParkError
+		if len(c) < 2 || !errors.As(c[0].err, &park) || !isQuotaError(c[1].err) {
+			t.Fatalf("the precondition: want a park, then the early attempt refused with a 486 — got %v", c)
+		}
+		if len(c) != 3 {
+			t.Fatal("behind an early attempt the RELAY refused, the other slot became usable and the bootstrap did not hear it")
+		}
+		if took := c[2].at.Sub(c[0].at); c[2].err != nil || took < 900*time.Millisecond || took > 2*time.Second {
+			t.Fatalf("the third attempt: %s behind the first, %v — want it when the other slot becomes usable (about 1.2 s), seated", took.Round(time.Millisecond), c[2].err)
 		}
 	})
 }
