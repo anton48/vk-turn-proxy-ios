@@ -264,7 +264,7 @@ func TestACookiePoolsColdStartMovesToTheSecondRelayWithoutAskingVK(t *testing.T)
 		if addr != relayA {
 			t.Fatalf("fixture: conn 0 was handed %s first, want the seed's own relay", seedRelayNames[addr])
 		}
-		cp.noteRelayFailure(0, slot, creds, relayA, *clock, true)
+		cp.noteRelayFailure(0, slot, creds, relayA, *clock, true, 0)
 		cp.release(slot, creds, relayA)
 		next, creds2, slot2 := mustGet(t, cp, 0)
 		if next != relayB {

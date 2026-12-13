@@ -376,19 +376,29 @@ func (cp *credPool) relayParkLocked(connIdx, slot int) *poolParkError {
 // answer; the attempt began at start. The connection's cursor moves on; the
 // address is marked only with evidence that the network works (relayhealth.go).
 func (cp *credPool) noteRelayUnanswered(connIdx, slot int, creds *TURNCreds, addr string, start time.Time) {
-	cp.noteRelayFailure(connIdx, slot, creds, addr, start, false)
+	cp.noteRelayFailure(connIdx, slot, creds, addr, start, false, 0)
 }
 
 // noteRelayFailure is noteRelayUnanswered with the failure's kind — silent
 // (a timeout) or the path's own answer (an errno) — which the health reads
-// (relayhealth.go, failed).
-func (cp *credPool) noteRelayFailure(connIdx, slot int, creds *TURNCreds, addr string, start time.Time, silent bool) {
+// (relayhealth.go, failed) — and the hand-out the dial was made ON:
+// generation is the stamp the session got with its address and carries (0: the
+// caller names none). The connection's "latest hand-out left unanswered"
+// (relayMiss) is written only when that IS the connection's latest hand-out.
+// 🚫 Never stamped with whatever the table holds when the failure arrives: a
+// dial outlives its session's context, and after a Resume the old conn 0's
+// timeout came back while the new conn 0 held an allocation — the new
+// session's failure behind that allocation was then read as this relay's
+// silence (stampHandOutLocked tells the same story of the same table).
+func (cp *credPool) noteRelayFailure(connIdx, slot int, creds *TURNCreds, addr string, start time.Time, silent bool, generation uint64) {
 	if cp == nil || addr == "" {
 		return
 	}
 	cp.mu.Lock()
 	cp.cursor[connIdx]++
-	cp.relayMiss[connIdx] = relayMiss{addr: addr, hand: cp.handStamp[connIdx]}
+	if generation != 0 && generation == cp.handStamp[connIdx] {
+		cp.relayMiss[connIdx] = relayMiss{addr: addr, hand: generation}
+	}
 	before := cp.deadAddrsLocked()
 	marked := cp.health.failed(addr, start, silent)
 	switch {

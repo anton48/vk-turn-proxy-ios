@@ -214,7 +214,7 @@ func TestASingleRelayComesBackAfterAnUnconfirmedTimeout(t *testing.T) {
 	// The attempt on A begins 5 s after the mint's answer and times out 8 s
 	// later; nothing else has answered meanwhile.
 	*clock = clock.Add(13 * time.Second)
-	cp.noteRelayFailure(0, slot, creds, relayA, clock.Add(-8*time.Second), true)
+	cp.noteRelayFailure(0, slot, creds, relayA, clock.Add(-8*time.Second), true, 0)
 	// The network recovers: VK's API answers a mint begun after the failure.
 	*clock = clock.Add(20 * time.Second)
 	cp.mu.Lock()
@@ -246,7 +246,7 @@ func TestETIMEDOUTIsSilenceThroughTheRelayLeg(t *testing.T) {
 	cp.release(slot, creds, "")
 	*clock = T.Add(38 * time.Second)
 	var err error = &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ETIMEDOUT}}
-	if got := p.relayUnanswered(0, slot, creds, relayA, T.Add(30*time.Second), err); got != err {
+	if got := p.relayUnanswered(0, slot, 0, creds, relayA, T.Add(30*time.Second), err); got != err {
 		t.Fatal("the error did not come back as it was")
 	}
 	if cp.health.isDead(relayA) {

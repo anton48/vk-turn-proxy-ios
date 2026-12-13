@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"regexp"
 	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -2297,12 +2299,12 @@ func TestASilentRelayDoesNotDeafenTheBootstrapsWait(t *testing.T) {
 	}
 	dialing := func(record func(dial)) func(p *Proxy) error {
 		return func(p *Proxy) error {
-			addr, creds, slot, _, err := p.resolveTURNAddr(context.Background(), 0, false)
+			addr, creds, slot, gen, err := p.resolveTURNAddr(context.Background(), 0, false)
 			if err != nil {
 				return err
 			}
 			if addr == relayA {
-				p.credPool.noteRelayFailure(0, slot, creds, addr, time.Now(), true)
+				p.credPool.noteRelayFailure(0, slot, creds, addr, time.Now(), true, gen)
 				p.credPool.release(slot, creds, addr)
 				record(dial{addr, silent})
 				return silent
@@ -2469,7 +2471,7 @@ func TestASilentRelayDoesNotDeafenTheBootstrapsWait(t *testing.T) {
 		if _, ok := cp.relayLeftUnanswered(0); ok {
 			t.Fatal("a hand-out nobody reported is on record as unanswered")
 		}
-		cp.noteRelayFailure(0, slot, creds, addr, time.Now(), true)
+		cp.noteRelayFailure(0, slot, creds, addr, time.Now(), true, cp.handStampOf(0))
 		cp.release(slot, creds, addr)
 		if got, ok := cp.relayLeftUnanswered(0); !ok || got != relayA {
 			t.Fatalf("the unanswered relay: %q, %v — want relay A", got, ok)
@@ -2538,7 +2540,7 @@ func TestBehindAScheduledAttemptTheBootstrapHearsThePool(t *testing.T) {
 		return func(p *Proxy, slot int, creds *TURNCreds, addr string) error {
 			for _, d := range dead {
 				if addr == d {
-					p.credPool.noteRelayFailure(0, slot, creds, addr, time.Now(), true)
+					p.credPool.noteRelayFailure(0, slot, creds, addr, time.Now(), true, p.credPool.handStampOf(0))
 					return silent
 				}
 			}
@@ -2672,4 +2674,279 @@ func TestBehindAScheduledAttemptTheBootstrapHearsThePool(t *testing.T) {
 			t.Fatalf("the fourth dial went to the relay the third had just found silent")
 		}
 	})
+}
+
+// A relay that was silent in a wait is not dialled again in it — and when it
+// is all the pool has for conn 0, the wait is the plain backoff's.
+//
+//   - A saturated pool, the user's own relay as the list's one entry: the
+//     early attempt mints, its dial times out, and the pool offers the same
+//     address again. No seat (it was silent) and no slot open for a mint (the
+//     credential is there) — the wait sat the bench's eleven minutes out,
+//     where the code before the silent-relay rule made its scheduled attempt
+//     at the backoff's moment.
+//   - A wake that brings the silent address again (a second credential for the
+//     same relay) was taken for "no seat" and spent the interval's early
+//     attempt on a second dial of it.
+func TestARelaySilentInThisWaitIsNotOfferedAgain(t *testing.T) {
+	silent := errors.New("SRTP setup: TURN dial: dial tcp: i/o timeout")
+	noMint := func(bool, int) (string, *TURNCreds, error) { return "", nil, errors.New("mint: the network is down") }
+	listed := func(cp *credPool, slot int, tag string) {
+		c := &TURNCreds{Username: futureUser(tag), Password: "p", Address: relayC, Addresses: []string{relayC}}
+		cp.mu.Lock()
+		cp.pool[slot].cooldownUntil = time.Time{}
+		cp.placeLocked(slot, credPoolEntry{addr: relayC, addrs: cp.candidatesForSlot(slot, c), creds: c, ts: time.Now()})
+		cp.mu.Unlock()
+	}
+	// dialSilent: one attempt of conn 0 — its seat, a dial nobody answers, the
+	// pool told as the relay leg tells it, the seat given back.
+	dialSilent := func(p *Proxy, dials *atomic.Int32) error {
+		addr, creds, slot, gen, err := p.resolveTURNAddr(context.Background(), 0, false)
+		if err != nil {
+			return err
+		}
+		dials.Add(1)
+		noteSilentRelay(p.credPool, 0, slot, creds, addr, gen)
+		p.credPool.release(slot, creds, addr)
+		return silent
+	}
+
+	t.Run("the pool offers only the silent relay: the end moves to the backoff's moment", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cp := newCredPool(ctx, 2, 2*time.Minute, "", noMint)
+		cp.setColdStartTarget(20)
+		cp.setOverride(turnOverride{servers: []string{relayA}})
+		cp.mu.Lock()
+		cp.pool[0].cooldownUntil, cp.pool[1].cooldownUntil = time.Now().Add(time.Minute), time.Now().Add(time.Minute)
+		cp.mu.Unlock()
+		p := &Proxy{ctx: ctx, sessCtx: ctx, credPool: cp}
+		var dials atomic.Int32
+		woke := make(chan struct{})
+		close(woke)
+		type result struct {
+			end bootWaitEnd
+			err error
+		}
+		ch := make(chan result, 1)
+		start := time.Now()
+		go func() {
+			end, _, err := p.bootstrapWait(bootWait{slotCh: woke, hardEnd: start.Add(time.Minute), softEnd: start.Add(400 * time.Millisecond), floor: &retryFloor{}}, func() error {
+				listed(cp, 0, "minted") // the early attempt's mint lands…
+				return dialSilent(p, &dials)
+			})
+			ch <- result{end, err}
+		}()
+		select {
+		case r := <-ch:
+			if r.end != bootWaitBehindSeat || r.err != nil || dials.Load() != 1 {
+				t.Fatalf("end %d, %v, %d dials — want the backoff's moment behind ONE dial", r.end, r.err, dials.Load())
+			}
+			if took := time.Since(start); took < 350*time.Millisecond || took > 2*time.Second {
+				t.Fatalf("ended after %s — want the soft end (0.4 s)", took.Round(time.Millisecond))
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("the wait did not end in 5 s (%d dials) — the pool offers conn 0 the relay that was silent, no slot is open for a mint, and the wait keeps the bench's end (a minute here, eleven in the field)", dials.Load())
+		}
+	})
+
+	t.Run("a wake that brings the silent relay again spends no early attempt on it", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cp := newCredPool(ctx, 2, 2*time.Minute, "", noMint)
+		cp.setColdStartTarget(20)
+		cp.setOverride(turnOverride{servers: []string{relayA}})
+		listed(cp, 0, "first")
+		cp.mu.Lock()
+		cp.pool[1].cooldownUntil = time.Now().Add(10 * time.Minute)
+		cp.mu.Unlock()
+		var dials atomic.Int32
+		_, done := bootstrapUnderTest(cp, ctx, func(p *Proxy) error { return dialSilent(p, &dials) })
+		time.Sleep(400 * time.Millisecond)
+		listed(cp, 1, "second") // a second credential for the same relay becomes usable
+		cp.broadcastSlotAvailable()
+		time.Sleep(2600 * time.Millisecond)
+		n := dials.Load()
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("the bootstrap did not return after its context ended")
+		}
+		if n != 1 {
+			t.Fatalf("%d dials in 3 s — the relay was silent at 0 s, and the wake that brought a second credential for the SAME relay made the wait dial it again before the backoff's end (10 s)", n)
+		}
+	})
+
+	// Through the whole loop, in its own time: the seed is refused with a 486
+	// (its slot benched for minutes), the other slot's pause runs out, the
+	// early attempt mints and its dial is not answered. The next scheduled
+	// attempt comes at the backoff's moment, 10 s — not at the bench's end.
+	t.Run("a saturated pool and one silent relay: the scheduled attempt at the backoff's moment", func(t *testing.T) {
+		if os.Getenv("VKTP_SLOW") == "" {
+			t.Skip("waits the bootstrap's own 10-s backoff: set VKTP_SLOW=1 (tools/test.sh and the sabotage runner do)")
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		var mints atomic.Int32
+		cp := newCredPool(ctx, 2, 2*time.Minute, "", func(bool, int) (string, *TURNCreds, error) {
+			n := mints.Add(1)
+			return relayC, &TURNCreds{Username: futureUser(fmt.Sprintf("minted%d", n)), Password: "p", Address: relayC, Addresses: []string{relayC}}, nil
+		})
+		cp.setColdStartTarget(20)
+		cp.setOverride(turnOverride{servers: []string{relayA}})
+		listed(cp, 0, "seed")
+		cp.mu.Lock()
+		cp.pool[1].cooldownUntil = time.Now().Add(400 * time.Millisecond)
+		cp.mu.Unlock()
+		var calls atomic.Int32
+		var dials atomic.Int32
+		seen, done := bootstrapUnderTest(cp, ctx, func(p *Proxy) error {
+			switch calls.Add(1) {
+			case 1: // the seed: the relay refuses its allocation
+				addr, creds, slot, _, err := p.resolveTURNAddr(context.Background(), 0, false)
+				if err != nil {
+					return err
+				}
+				p.credPool.markSaturated(slot, creds, addr)
+				return errors.New("TURN allocate: Allocate error response (error 486: Allocation Quota Reached)")
+			case 2: // the early attempt: it mints, and nobody answers its dial
+				return dialSilent(p, &dials)
+			default: // the relay answers again
+				_, _, _, _, err := p.resolveTURNAddr(context.Background(), 0, false)
+				return err
+			}
+		})
+		var c []bootAttempt
+		for deadline := time.Now().Add(13 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+			if c = seen(); len(c) >= 3 {
+				break
+			}
+		}
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("the bootstrap did not return after its context ended")
+		}
+		if sat, _, longest := cp.saturationSnapshot(); sat != 1 || longest < time.Minute {
+			t.Fatalf("the precondition: %d saturated slots, the longest bench %s — want the seed's slot benched for minutes", sat, longest)
+		}
+		if len(c) != 3 || dials.Load() != 1 || c[2].err != nil {
+			t.Fatalf("%d attempts in 13 s (%d silent dials) — the early attempt's dial went unanswered at ≈0.4 s and the scheduled attempt did not come at the backoff's moment (10 s): the wait kept the bench's end", len(c), dials.Load())
+		}
+		if early, third := c[1].at.Sub(c[0].at), c[2].at.Sub(c[0].at); early > 2*time.Second || third < 9500*time.Millisecond || third > 11500*time.Millisecond {
+			t.Fatalf("the early attempt %s and the third %s behind the first — want ≈0.4 s and the backoff's 10 s", early.Round(time.Millisecond), third.Round(time.Millisecond))
+		}
+	})
+}
+
+// noteSilentRelay tells the pool what the relay leg tells it of a dial nobody
+// answered: the connection, its seat, and the hand-out the dial was made on.
+func noteSilentRelay(cp *credPool, connIdx, slot int, creds *TURNCreds, addr string, generation uint64) {
+	cp.noteRelayFailure(connIdx, slot, creds, addr, time.Now(), true, generation)
+}
+
+// A relay's silence is recorded for the hand-out it was dialled ON — the
+// generation the session carries — never for whatever hand-out is the
+// connection's latest when the timeout comes back. A dial outlives its
+// session's context: after a Resume the old conn 0's timeout on relay A
+// arrived while the new conn 0 held its allocation, and the new session's
+// own failure BEHIND that allocation was then read as relay A's silence — an
+// immediate extra attempt where the plain backoff was due.
+func TestARelaysSilenceBelongsToTheHandOutItWasDialledOn(t *testing.T) {
+	cred := &TURNCreds{Username: futureUser("two"), Password: "p", Address: relayA, Addresses: []string{relayA, relayB}}
+	pool := func(ctx context.Context) *credPool {
+		cp := newCredPool(ctx, 2, 2*time.Minute, "", func(bool, int) (string, *TURNCreds, error) { return "", nil, errors.New("mint: the network is down") })
+		cp.setColdStartTarget(20)
+		cp.mu.Lock()
+		cp.placeLocked(0, credPoolEntry{addr: relayA, addrs: []string{relayA, relayB}, creds: cred, ts: time.Now()})
+		cp.pool[1].cooldownUntil = time.Now().Add(10 * time.Minute)
+		cp.mu.Unlock()
+		return cp
+	}
+	t.Run("the pool: an older hand-out's silence says nothing of the latest", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cp := pool(ctx)
+		p := &Proxy{ctx: ctx, sessCtx: ctx, credPool: cp}
+		oldAddr, oldCreds, oldSlot, oldGen, err := p.resolveTURNAddr(ctx, 0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp.release(oldSlot, oldCreds, oldAddr) // the old session is over; its dial is still out
+		addr, creds, slot, gen, err := p.resolveTURNAddr(ctx, 0, false)
+		if err != nil || gen == oldGen {
+			t.Fatalf("the precondition: a second hand-out with a stamp of its own (%d, %d): %v", oldGen, gen, err)
+		}
+		noteSilentRelay(cp, 0, oldSlot, oldCreds, oldAddr, oldGen) // the old dial's timeout comes back
+		if at, unanswered := cp.relayLeftUnanswered(0); unanswered {
+			t.Fatalf("conn 0's latest hand-out (stamp %d) reads as left unanswered by %q — that was the dial of hand-out %d", gen, label(at), oldGen)
+		}
+		// …and its own — told the way the relay leg tells it, the session's
+		// generation in hand:
+		timeout := &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ETIMEDOUT}}
+		if got := p.relayUnanswered(0, slot, gen, creds, addr, time.Now(), timeout); got != error(timeout) {
+			t.Fatal("the error did not come back as it was")
+		}
+		if at, unanswered := cp.relayLeftUnanswered(0); !unanswered || at != addr {
+			t.Fatalf("the latest hand-out's own silence is not recorded (%v, %q)", unanswered, label(at))
+		}
+		// The old dial's timeout once more, BEHIND it: it does not write over
+		// what the latest hand-out left.
+		noteSilentRelay(cp, 0, oldSlot, oldCreds, relayC, oldGen)
+		if at, unanswered := cp.relayLeftUnanswered(0); !unanswered || at != addr {
+			t.Fatalf("an older hand-out's silence wrote over the latest one's (%v, %q)", unanswered, label(at))
+		}
+		// A caller that names no hand-out, for a connection that was handed
+		// nothing: no record.
+		cp.noteRelayUnanswered(7, slot, creds, addr, time.Now())
+		if at, unanswered := cp.relayLeftUnanswered(7); unanswered {
+			t.Fatalf("a connection that was handed nothing reads as left unanswered by %q", label(at))
+		}
+	})
+	t.Run("the bootstrap: the new session's failure behind its allocation is not the old dial's silence", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cp := pool(ctx)
+		old := &Proxy{ctx: ctx, sessCtx: ctx, credPool: cp}
+		oldAddr, oldCreds, oldSlot, oldGen, err := old.resolveTURNAddr(ctx, 0, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cp.release(oldSlot, oldCreds, oldAddr)
+		var calls atomic.Int32
+		_, done := bootstrapUnderTest(cp, ctx, func(p *Proxy) error {
+			calls.Add(1)
+			addr, creds, slot, _, err := p.resolveTURNAddr(context.Background(), 0, false)
+			if err != nil {
+				return err
+			}
+			noteSilentRelay(p.credPool, 0, oldSlot, oldCreds, oldAddr, oldGen) // the OLD session's dial times out now
+			p.credPool.release(slot, creds, addr)
+			return errors.New("SRTP setup: handshake timeout") // the new session's own failure, behind its allocation
+		})
+		time.Sleep(3 * time.Second)
+		n := calls.Load()
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("the bootstrap did not return after its context ended")
+		}
+		if n != 1 {
+			t.Fatalf("%d attempts in 3 s — the new session failed behind its allocation (the plain backoff, 10 s) and the wait took the old dial's timeout for its relay's silence", n)
+		}
+	})
+}
+
+func label(addr string) string {
+	switch addr {
+	case relayA:
+		return "A"
+	case relayB:
+		return "B"
+	case relayC:
+		return "C"
+	case "":
+		return "-"
+	}
+	return "other"
 }

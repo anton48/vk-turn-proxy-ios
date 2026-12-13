@@ -349,8 +349,8 @@ func TestEveryRelayLegFailureIsToldToTheRelayHealth(t *testing.T) {
 		calls      int
 		slot       string
 	}{
-		{turn, "runTURN", 4, "p.relayUnanswered(connIdx, slotIdx, creds, turnAddr, attempt, "},
-		{srtp, "setupSRTPSession", 3, "p.relayUnanswered(connIdx, credSlot, creds, turnAddr, attempt, "},
+		{turn, "runTURN", 4, "p.relayUnanswered(connIdx, slotIdx, generation, creds, turnAddr, attempt, "},
+		{srtp, "setupSRTPSession", 3, "p.relayUnanswered(connIdx, credSlot, generation, creds, turnAddr, attempt, "},
 	} {
 		if n := strings.Count(tc.body, tc.slot); n != tc.calls {
 			t.Errorf("%s: %d relay-leg failures told to the relay health, want %d", tc.name, n, tc.calls)
@@ -364,7 +364,7 @@ func TestEveryRelayLegFailureIsToldToTheRelayHealth(t *testing.T) {
 			t.Errorf("%s does not stamp when its relay attempt began", tc.name)
 		}
 	}
-	if !strings.Contains(code, "if isRelayUnanswered(err) {\n\t\tp.credPool.noteRelayFailure(connIdx, slot, creds, turnAddr, attempt, !pathSpoke(err))") {
+	if !strings.Contains(code, "if isRelayUnanswered(err) {\n\t\tp.credPool.noteRelayFailure(connIdx, slot, creds, turnAddr, attempt, !pathSpoke(err), generation)") {
 		t.Error("relayUnanswered does not hand an unanswered relay to the pool")
 	}
 	bridge, err := os.ReadFile("../../WireGuardBridge/csqtt_bridge.go")

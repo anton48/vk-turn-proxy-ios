@@ -1225,7 +1225,7 @@ type bootWaitEnd int
 const (
 	bootWaitDeadline     bootWaitEnd = iota // the interval's end: the scheduled attempt
 	bootWaitMintOpen                        // …brought forward to the ordinary backoff's moment: a slot is open for a mint
-	bootWaitBehindSeat                      // …or: an extra attempt failed BEHIND a seat — the rest was the plain backoff, deaf
+	bootWaitBehindSeat                      // …or: an extra attempt failed BEHIND a seat (deaf from there), or all the pool has for conn 0 is a relay that was silent in this wait — the plain backoff
 	bootWaitSeat                            // a WAKE of the pool brought a seat for conn 0: the scheduled attempt, now
 	bootWaitEarlyUp                         // an extra attempt of the wait's own brought conn 0 up
 	bootWaitEarlyCaptcha                    // an extra attempt met a captcha
@@ -1319,7 +1319,8 @@ func (w bootWait) firstEnd() (time.Time, bootWaitEnd) {
 //   - no answer, and it was the RELAY that gave none (the pool was told so
 //     for this hand-out — relayLeftUnanswered): one relay's silence. The
 //     wait listens on and looks at once, and takes no seat on that address
-//     again while it lasts;
+//     again while it lasts — when that address is all the pool offers, no
+//     attempt of any kind is made on it and the end is the soft one;
 //   - no answer at all BEHIND a made allocation — the transport's set-up
 //     failed (isNetworkClassFailure): the pool has nothing to say about
 //     that. The rest is the plain backoff: deaf, to the soft end (a
@@ -1415,7 +1416,20 @@ func (p *Proxy) bootstrapWait(w bootWait, spawn func() error) (bootWaitEnd, erro
 		// channel, and the next turn asks the state again.
 		slotCh = p.wakeChannelFor(nil)
 		seatOn, mint := p.credPool.lookForWaiterOn(0)
-		seat := seatOn != "" && !silent[seatOn]
+		if silent[seatOn] {
+			// What the pool has for conn 0 is the relay that did not answer
+			// in this wait (a list of one entry, a second credential for the
+			// same relay). That is no seat — and no ground for an attempt of
+			// any kind, the early one included: the hand-out would name the
+			// same address. Nor is it a ground to wait LONGER than the plain
+			// backoff: the credential is there, so no slot reads as open for
+			// a mint, and a saturated pool's wait had kept the bench's end —
+			// eleven minutes. The backoff's moment, and listen on: a seat on
+			// another address still cuts it short.
+			toSoftEnd(bootWaitBehindSeat)
+			continue
+		}
+		seat := seatOn != ""
 		switch {
 		case seat && woken:
 			// The pool's own news — a bench ran out, a clock, a fill landed:
@@ -2827,10 +2841,13 @@ func (p *Proxy) fetchFreshCreds(allowCaptchaBlock bool, slot int) (string, *TURN
 // relayUnanswered is the relay leg's way out on an Allocate that got NO
 // answer: the pool hears which relay, which credential and when the attempt
 // began (relayhealth.go decides whether that marks the relay), the error
-// goes back as it is. Any other error passes through untouched.
-func (p *Proxy) relayUnanswered(connIdx, slot int, creds *TURNCreds, turnAddr string, attempt time.Time, err error) error {
+// goes back as it is. Any other error passes through untouched. generation
+// is the session's own hand-out stamp, carried from its birth: a dial outlives
+// its session's context, and its timeout may come back when the connection's
+// index already names another session's hand-out (noteRelayFailure).
+func (p *Proxy) relayUnanswered(connIdx, slot int, generation uint64, creds *TURNCreds, turnAddr string, attempt time.Time, err error) error {
 	if isRelayUnanswered(err) {
-		p.credPool.noteRelayFailure(connIdx, slot, creds, turnAddr, attempt, !pathSpoke(err))
+		p.credPool.noteRelayFailure(connIdx, slot, creds, turnAddr, attempt, !pathSpoke(err), generation)
 	}
 	return err
 }
@@ -3924,11 +3941,11 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 	var turnConn net.PacketConn
 	if p.config.UseUDP {
 		if err := beforeDial(udpNetworkOf(turnUDPAddr), turnUDPAddr.String()); err != nil {
-			return p.relayUnanswered(connIdx, slotIdx, creds, turnAddr, attempt, fmt.Errorf("dial TURN UDP: %w", err))
+			return p.relayUnanswered(connIdx, slotIdx, generation, creds, turnAddr, attempt, fmt.Errorf("dial TURN UDP: %w", err))
 		}
 		udpConn, err := net.DialUDP("udp", nil, turnUDPAddr)
 		if err != nil {
-			return p.relayUnanswered(connIdx, slotIdx, creds, turnAddr, attempt, fmt.Errorf("dial TURN UDP: %w", err))
+			return p.relayUnanswered(connIdx, slotIdx, generation, creds, turnAddr, attempt, fmt.Errorf("dial TURN UDP: %w", err))
 		}
 		defer udpConn.Close()
 		turnConn = &connectedUDPConn{udpConn}
@@ -3938,7 +3955,7 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 		d := net.Dialer{Control: dialControl}
 		tcpConn, err := d.DialContext(tcpCtx, "tcp", turnAddr)
 		if err != nil {
-			return p.relayUnanswered(connIdx, slotIdx, creds, turnAddr, attempt, fmt.Errorf("dial TURN TCP: %w", err))
+			return p.relayUnanswered(connIdx, slotIdx, generation, creds, turnAddr, attempt, fmt.Errorf("dial TURN TCP: %w", err))
 		}
 		defer tcpConn.Close()
 		// Registered AFTER the Close defer, so LIFO runs unregister FIRST and
@@ -3977,7 +3994,7 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 	gave.lifeOf().fresh()
 	relayConn, err := client.Allocate()
 	if err != nil {
-		return p.relayUnanswered(connIdx, slotIdx, creds, turnAddr, attempt, fmt.Errorf("TURN allocate: %w", err))
+		return p.relayUnanswered(connIdx, slotIdx, generation, creds, turnAddr, attempt, fmt.Errorf("TURN allocate: %w", err))
 	}
 	gave.lifeOf().askMappingAtAllocate(client)
 	// The relay accepted this identity: mark it NOW, before anything
@@ -6225,7 +6242,7 @@ func (p *Proxy) setupSRTPSession(ctx context.Context, turnAddr string, creds *TU
 		// Unconnected: pion writes to the relay itself, so the hook is asked
 		// here, about the relay, before the socket exists.
 		if err := beforeDialUDP(turnAddr); err != nil {
-			return nil, p.relayUnanswered(connIdx, credSlot, creds, turnAddr, attempt, fmt.Errorf("udp to relay: %w", err))
+			return nil, p.relayUnanswered(connIdx, credSlot, generation, creds, turnAddr, attempt, fmt.Errorf("udp to relay: %w", err))
 		}
 		uc, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero, Port: 0})
 		if err != nil {
@@ -6236,7 +6253,7 @@ func (p *Proxy) setupSRTPSession(ctx context.Context, turnAddr string, creds *TU
 		dialer := net.Dialer{Timeout: 5 * time.Second, Control: dialControl}
 		tcp, err := dialer.Dial("tcp", turnAddr)
 		if err != nil {
-			return nil, p.relayUnanswered(connIdx, credSlot, creds, turnAddr, attempt, fmt.Errorf("dial tcp to relay: %w", err))
+			return nil, p.relayUnanswered(connIdx, credSlot, generation, creds, turnAddr, attempt, fmt.Errorf("dial tcp to relay: %w", err))
 		}
 		// 🚨 THE SECOND DIAL SITE, AND THE ONE THAT MATTERS. Build 233 registered
 		// only runTURN's socket and shipped: SRTP is the production transport and
@@ -6279,7 +6296,7 @@ func (p *Proxy) setupSRTPSession(ctx context.Context, turnAddr string, creds *TU
 	if err != nil {
 		tc.Close()
 		_ = ctlConn.Close()
-		return nil, p.relayUnanswered(connIdx, credSlot, creds, turnAddr, attempt, fmt.Errorf("turn allocate: %w", err))
+		return nil, p.relayUnanswered(connIdx, credSlot, generation, creds, turnAddr, attempt, fmt.Errorf("turn allocate: %w", err))
 	}
 	gave.lifeOf().askMappingAtAllocate(tc) // how the relay sees this socket while the allocation is fresh — outofreach.go
 	// The relay accepted this identity: mark it NOW, before the permission

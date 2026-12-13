@@ -275,7 +275,7 @@ func (p *CredPool) NoteAllocatedAt(slot int, creds *TURNCreds, addr string, star
 // the relay is marked unreachable only with evidence that the network works
 // (relayhealth.go).
 func (p *CredPool) NoteRelayUnanswered(connIdx, slot int, creds *TURNCreds, addr string, start time.Time, err error) {
-	p.cp.noteRelayFailure(connIdx, slot, creds, addr, start, !pathSpoke(err))
+	p.cp.noteRelayFailure(connIdx, slot, creds, addr, start, !pathSpoke(err), 0) // names no hand-out: nothing of this caller's reads relayLeftUnanswered
 }
 
 // IsRelayUnanswered reports an Allocate the relay never answered — a dial
