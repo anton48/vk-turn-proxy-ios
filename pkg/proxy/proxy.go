@@ -1073,6 +1073,9 @@ attempts:
 		// outage, ~4 min of which was waiting for the next watchdog
 		// tick after slots 0/2/4 had already cooled down at 21:29:00
 		// but no goroutine was listening for the broadcast.
+		// The pool's channel is taken BEFORE its state is asked: whatever is
+		// broadcast behind the look closes the channel the wait holds.
+		heard := p.wakeChannelFor(err)
 		saturated, total, longest := p.credPool.saturationSnapshot()
 		available, _, _ := p.credPool.snapshotSize()
 		// canWaitForCooldown requires longest > 0 — without an active
@@ -1088,23 +1091,26 @@ attempts:
 		canWaitForCooldown := total > 0 && available == 0 && !seatNow && longest > 0
 
 		// ONE wait for both cases (bootstrapWait): to its end, cut short by the
-		// pool only for a reason the pool gives — a seat for conn 0 (the
-		// scheduled attempt, now), or, once in the interval, anything else (one
-		// early attempt, beside the seven). The two cases differ in the END and
-		// in what they listen to:
+		// pool only for a reason the pool gives — a wake that brings a seat for
+		// conn 0 (the scheduled attempt, now), or, once in the interval, a wake
+		// that brings anything else (one early attempt, beside the seven). The
+		// two cases differ in the END:
 		//   - a saturated pool waits the longest bench out and listens whatever
 		//     the failure was; a slot that is open for a mint — from the start,
 		//     or later — brings its end forward to the ordinary backoff's moment;
-		//   - the backoff waits its own length, and listens only behind the
-		//     pool's own refusal — a park, or its failed mint: a broadcast of
-		//     the pool says nothing about any other failure.
+		//   - the backoff waits its own length.
+		// What either LISTENS to is decided by what the scheduled attempt's
+		// failure was — the same question, by the same function, as behind
+		// an attempt the wait makes itself (bootAttemptLeft): the backoff is
+		// deaf only behind a failure that left nothing in the pool to wait
+		// for; a saturated pool's wait listens whatever it was.
 		start := time.Now()
-		w := bootWait{attempt: attempt, of: maxBootstrapAttempts, floored: floored, floor: &bootFloor, softEnd: start.Add(bootstrapBackoff(attempt)), mintOpen: mintNow}
+		w := bootWait{attempt: attempt, of: maxBootstrapAttempts, floored: floored, floor: &bootFloor, softEnd: start.Add(bootstrapBackoff(attempt)), mintOpen: mintNow,
+			err: err, slotCh: heard}
 		var waitFor time.Duration
 		if canWaitForCooldown {
 			waitFor = longest + allSaturatedWaitSafety
-			w.slotCh = p.wakeChannelFor(err)
-			w.hardEnd = start.Add(waitFor)
+			w.hardEnd, w.listenAlways = start.Add(waitFor), true
 			// The line says the wait's REAL first end (firstEnd): with a slot open
 			// for a mint that is the backoff's moment, not the bench's — it had
 			// said "up to 11m5s" above a wait of ten seconds.
@@ -1115,9 +1121,6 @@ attempts:
 			backoff := bootstrapBackoff(attempt)
 			log.Printf("proxy: bootstrap attempt %d/%d failed (%v), retrying conn 0 after %s",
 				attempt, maxBootstrapAttempts, err, backoff)
-			if isPoolRefusal(err) {
-				w.slotCh = p.wakeChannelFor(err)
-			}
 			w.hardEnd, w.floorSeat = w.softEnd, true
 		}
 		end, earlyErr, werr := p.bootstrapWait(w, spawnConn0)
@@ -1125,7 +1128,7 @@ attempts:
 			return werr
 		}
 		switch end {
-		case bootWaitEarlyUp: // the early attempt brought conn 0 up: no scheduled attempt behind it
+		case bootWaitEarlyUp: // an extra attempt brought conn 0 up: no scheduled attempt behind it
 			err = nil
 			break attempts
 		case bootWaitEarlyCaptcha: // a captcha ends the attempts, as at the loop's head
@@ -1222,22 +1225,24 @@ type bootWaitEnd int
 const (
 	bootWaitDeadline     bootWaitEnd = iota // the interval's end: the scheduled attempt
 	bootWaitMintOpen                        // …brought forward to the ordinary backoff's moment: a slot is open for a mint
-	bootWaitBehindSeat                      // …or: the early attempt failed BEHIND a seat — the rest was the plain backoff, deaf
-	bootWaitSeat                            // the pool has a seat for conn 0: the scheduled attempt, now
-	bootWaitEarlyUp                         // the interval's early attempt brought conn 0 up
-	bootWaitEarlyCaptcha                    // the early attempt met a captcha
+	bootWaitBehindSeat                      // …or: an extra attempt failed BEHIND a seat — the rest was the plain backoff, deaf
+	bootWaitSeat                            // a WAKE of the pool brought a seat for conn 0: the scheduled attempt, now
+	bootWaitEarlyUp                         // an extra attempt of the wait's own brought conn 0 up
+	bootWaitEarlyCaptcha                    // an extra attempt met a captcha
 )
 
 // bootWait is one wait between two scheduled attempts of the bootstrap.
 type bootWait struct {
-	attempt, of int             // for the log
-	slotCh      <-chan struct{} // the pool's channel from the failed attempt's own moment; nil: this wait does not listen
-	hardEnd     time.Time       // the scheduled attempt's moment
-	softEnd     time.Time       // the ordinary backoff's moment — the end once a slot is open for a mint, or the early attempt failed behind a seat
-	mintOpen    bool            // a slot is open for a mint as the wait begins: nothing will announce what is already the case
-	floored     bool            // the failure before the wait was the network's class
-	floorSeat   bool            // a wake that brings a seat is held under the floor too (the backoff; a saturated pool takes it at once)
-	floor       *retryFloor
+	attempt, of  int             // for the log
+	slotCh       <-chan struct{} // the pool's channel from the failed attempt's own moment — the wait holds it only if that failure's kind says to listen
+	hardEnd      time.Time       // the scheduled attempt's moment
+	softEnd      time.Time       // the ordinary backoff's moment — the end once a slot is open for a mint, or the early attempt failed behind a seat
+	mintOpen     bool            // a slot is open for a mint as the wait begins: nothing will announce what is already the case
+	err          error           // what the scheduled attempt before this wait failed with: it decides what the wait listens to (bootAttemptLeft)
+	listenAlways bool            // a saturated pool's wait: it listens whatever that failure was
+	floored      bool            // the failure before the wait was the network's class
+	floorSeat    bool            // a wake that brings a seat is held under the floor too (the backoff; a saturated pool takes it at once)
+	floor        *retryFloor
 }
 
 // firstEnd is the end a wait has as it begins, and why: the soft end when a
@@ -1252,9 +1257,10 @@ func (w bootWait) firstEnd() (time.Time, bootWaitEnd) {
 }
 
 // bootstrapWait waits for the bootstrap's next scheduled attempt — to
-// w.hardEnd — and listens to the pool meanwhile (w.slotCh). Behind every wake
-// it takes the pool's CURRENT channel first and asks the pool's state behind
-// it (lookForWaiter — which also arms the pool's next wake):
+// w.hardEnd — and listens to the pool meanwhile, if the failure it begins
+// behind (w.err) left anything to listen for. Behind every wake it takes the
+// pool's CURRENT channel first and asks the pool's state behind it
+// (lookForWaiter — which also arms the pool's next wake):
 //
 //   - a SEAT for conn 0: the scheduled attempt, now;
 //   - anything else, the first time in the interval: ONE early attempt
@@ -1263,7 +1269,20 @@ func (w bootWait) firstEnd() (time.Time, bootWaitEnd) {
 //   - anything else behind that: passed over — but a slot that is OPEN FOR A
 //     MINT moves the end to w.softEnd, the ordinary backoff's moment.
 //
-// 🚫 Three shapes this replaced, each found by review:
+// And behind a failed attempt whose kind says so (below) it looks at the pool
+// AT ONCE, with no wake: a seat that look finds — the credential's next
+// relay, another slot's — is no news of the pool's, and is dialled as an
+// EXTRA attempt, beside the seven like the early one; the scheduled attempt
+// keeps its time. The extra attempts of one wait are bounded three ways: one
+// early attempt; no seat on a relay that was silent in this wait; and a cap.
+//
+// 🚫 The shapes this replaced, each found by review:
+//
+//   - deaf behind the SCHEDULED attempt unless the pool itself had refused:
+//     the backoff's wait took its channel only then, so a first attempt that
+//     timed out on the user's own relay was followed by the next relay ten
+//     seconds on, and a 486 by the other slot's seat as late — the line the
+//     wait drew behind its own early attempt had never been drawn here;
 //
 //   - every wake an attempt: a row of mint pauses running out with the network
 //     down spent the seven in seconds, where the plain backoff keeps trying
@@ -1291,20 +1310,24 @@ func (w bootWait) firstEnd() (time.Time, bootWaitEnd) {
 //     then failed behind its seat, "a wake, and a seat in the pool" ran the
 //     scheduled attempt at once.
 //
-// So behind a failed early attempt the wait asks what the failure WAS:
+// So behind a failed attempt — the scheduled one it begins behind, and every
+// one it makes itself — the wait asks what the failure WAS (bootAttemptLeft):
 //   - an ANSWER — the pool's own refusal (a park, its failed mint), or the
 //     relay's behind the seat (a 486, a 401 / 403, the server's refusal): it
 //     listens on and looks at once, on a channel taken anew, for a seat or a
 //     slot open for a mint;
 //   - no answer, and it was the RELAY that gave none (the pool was told so
 //     for this hand-out — relayLeftUnanswered): one relay's silence. The
-//     wait listens on and looks at once, and takes no seat on that address;
+//     wait listens on and looks at once, and takes no seat on that address
+//     again while it lasts;
 //   - no answer at all BEHIND a made allocation — the transport's set-up
 //     failed (isNetworkClassFailure): the pool has nothing to say about
-//     that. The rest is the plain backoff: deaf, to the soft end.
+//     that. The rest is the plain backoff: deaf, to the soft end (a
+//     saturated pool's wait, begun behind such a failure, listens all the
+//     same — w.listenAlways: it has no seat to have failed behind).
 //
-// The second result is the early attempt's error, when one was made and
-// failed; the third is the proxy's context's.
+// The second result is the latest extra attempt's error, when one was made
+// and failed; the third is the proxy's context's.
 func (p *Proxy) bootstrapWait(w bootWait, spawn func() error) (bootWaitEnd, error, error) {
 	end, ended := w.firstEnd()
 	toSoftEnd := func(why bootWaitEnd) bool {
@@ -1314,18 +1337,76 @@ func (p *Proxy) bootstrapWait(w bootWait, spawn func() error) (bootWaitEnd, erro
 		end, ended = w.softEnd, why
 		return true
 	}
-	slotCh, early := w.slotCh, false
-	var earlyErr error
-	avoid := ""    // the relay that left the early attempt unanswered: a seat on it is no seat
+	// The relays that did not answer in THIS wait — the scheduled attempt's
+	// own, and every extra attempt's: a seat on one of them is no seat until
+	// the wait is over (the next scheduled attempt begins anew).
+	silent := map[string]bool{}
+	var slotCh <-chan struct{}
+	var extraErr error // the latest extra attempt's failure
+	early, extras := false, 0
 	again := false // look at the pool once more without waiting for a wake
+
+	// behind: what the wait does behind a FAILED ATTEMPT — the scheduled one
+	// it begins behind, and every extra one it makes itself. ONE answer to
+	// "what did that failure leave to wait for" (bootAttemptLeft) for both:
+	// the same line had been drawn three times behind the early attempt and
+	// never behind the scheduled one, whose wait in the backoff heard the pool
+	// only behind the pool's own refusal.
+	behind := func(err error, scheduled bool) {
+		left, relay := p.bootAttemptLeft(err)
+		switch left {
+		case bootLeftRefusal:
+			// The pool's own refusal. Behind the scheduled attempt the channel
+			// that refusal carries is the wait's (the call site's look has told
+			// it of a mint already open); behind an extra attempt: look again.
+			if scheduled {
+				slotCh = w.slotCh
+				return
+			}
+			again = true
+		case bootLeftAnswer:
+			// The relay answered behind the seat (a 486: the slot is benched;
+			// a 401 / 403: the credential dropped; the server's refusal: the
+			// relay marked). The pool acted on it — look at once, on a channel
+			// taken anew, and listen on.
+			again = true
+		case bootLeftSilentRelay:
+			// The relay did not answer: this one relay. The pool has moved the
+			// connection's cursor on; no seat on that address again in this
+			// wait. The network's class of failure all the same: the floor
+			// counts it (the scheduled attempt's is counted at the loop's head).
+			silent[relay] = true
+			if !scheduled {
+				w.floored = true
+				w.floor.noteNetworkFailure(time.Now())
+			}
+			again = true
+		default: // bootLeftNothing
+			// It had its seat, the relay answered, and the failure came BEHIND
+			// the allocation — nobody answered: the pool has nothing to say
+			// about that. The plain backoff, deaf; a saturated pool's wait
+			// listens all the same (it has no seat to have failed behind).
+			if scheduled && w.listenAlways {
+				slotCh = w.slotCh
+				return
+			}
+			slotCh = nil
+			if !scheduled {
+				toSoftEnd(bootWaitBehindSeat)
+			}
+		}
+	}
+	behind(w.err, true)
+
 	for {
+		woken := !again
 		if !again {
 			select {
 			case <-slotCh:
 			case <-time.After(time.Until(end)):
-				return ended, earlyErr, nil
+				return ended, extraErr, nil
 			case <-p.ctx.Done():
-				return ended, earlyErr, p.ctx.Err()
+				return ended, extraErr, p.ctx.Err()
 			}
 		}
 		again = false
@@ -1334,88 +1415,106 @@ func (p *Proxy) bootstrapWait(w bootWait, spawn func() error) (bootWaitEnd, erro
 		// channel, and the next turn asks the state again.
 		slotCh = p.wakeChannelFor(nil)
 		seatOn, mint := p.credPool.lookForWaiterOn(0)
-		seat := seatOn != "" && seatOn != avoid
-		if seat {
+		seat := seatOn != "" && !silent[seatOn]
+		switch {
+		case seat && woken:
+			// The pool's own news — a bench ran out, a clock, a fill landed:
+			// the scheduled attempt, now.
 			if w.floorSeat {
 				if _, cerr := p.holdUnderBootFloor(w, end); cerr != nil {
-					return ended, earlyErr, cerr
+					return ended, extraErr, cerr
 				}
 			}
-			return bootWaitSeat, earlyErr, nil
-		}
-		if early {
+			return bootWaitSeat, extraErr, nil
+		case seat:
+			// No news of the pool's: a seat the wait's own look found behind a
+			// failed attempt — the next relay of the credential, another
+			// slot. Dialled at once, as an EXTRA attempt (below).
+		case !woken:
+			// The look the wait owed itself found no seat. A slot open for a
+			// mint is the soft end's affair; the early attempt is for a wake.
+			if mint {
+				toSoftEnd(bootWaitMintOpen)
+			}
+			continue
+		case early:
 			if mint && toSoftEnd(bootWaitMintOpen) {
 				log.Printf("proxy: bootstrap attempt %d/%d — a slot is open for a mint behind the early attempt: the scheduled attempt moves to the backoff's moment, in %s",
 					w.attempt, w.of, max(time.Until(end), 0).Round(time.Second))
 			}
 			continue
+		default:
+			early = true // a wake with no seat: the interval's one early attempt
 		}
-		early = true
+		// An EXTRA attempt — beside the bootstrap's seven, so that nothing the
+		// pool brings moves the scheduled attempts off the plain backoff's
+		// times. Bounded: one early attempt an interval; a relay that was
+		// silent is not dialled again in this wait; and a cap for whatever
+		// neither rule foresees.
+		if extras >= maxBootExtraAttempts {
+			continue
+		}
+		extras++
 		passed, cerr := p.holdUnderBootFloor(w, end)
 		if cerr != nil {
-			return ended, earlyErr, cerr
+			return ended, extraErr, cerr
 		}
 		if !passed {
-			return ended, earlyErr, nil // the interval ran out under the floor: the scheduled attempt
+			return ended, extraErr, nil // the interval ran out under the floor: the scheduled attempt
 		}
-		log.Printf("proxy: bootstrap attempt %d/%d — the pool signalled with no seat for conn 0: one early attempt, the scheduled one stays due in %s",
-			w.attempt, w.of, time.Until(end).Round(time.Second))
-		if earlyErr = spawn(); earlyErr == nil {
-			log.Printf("proxy: bootstrap succeeded on the early attempt behind attempt %d/%d", w.attempt, w.of)
+		if seat {
+			log.Printf("proxy: bootstrap attempt %d/%d — the pool has another seat for conn 0 behind the failed attempt: an extra attempt now, the scheduled one stays due in %s",
+				w.attempt, w.of, max(time.Until(end), 0).Round(time.Second))
+		} else {
+			log.Printf("proxy: bootstrap attempt %d/%d — the pool signalled with no seat for conn 0: one early attempt, the scheduled one stays due in %s",
+				w.attempt, w.of, max(time.Until(end), 0).Round(time.Second))
+		}
+		if extraErr = spawn(); extraErr == nil {
+			log.Printf("proxy: bootstrap succeeded on an extra attempt behind attempt %d/%d", w.attempt, w.of)
 			return bootWaitEarlyUp, nil, nil
 		}
 		var captcha *CaptchaRequiredError
-		if errors.As(earlyErr, &captcha) {
-			return bootWaitEarlyCaptcha, earlyErr, nil
+		if errors.As(extraErr, &captcha) {
+			return bootWaitEarlyCaptcha, extraErr, nil
 		}
-		if !isPoolRefusal(earlyErr) && isNetworkClassFailure(earlyErr) {
-			if silentAt, unanswered := p.credPool.relayLeftUnanswered(0); unanswered {
-				// Nobody answered — but it was the RELAY that did not: this
-				// one relay, at this address (the relay leg told the pool,
-				// which moved the connection's cursor on). Another relay may
-				// answer — the next candidate of the same credential, a slot
-				// that becomes usable, the entry behind this one in the
-				// user's own list. Taken for "the network failed behind the
-				// seat", a dial that timed out on relay A left the wait deaf
-				// to relay B's credential six seconds later. So: listen on
-				// and look at once — and take no seat on the address that has
-				// just been silent. It is the network's class all the same:
-				// the floor counts it, and holds whatever this wait still
-				// brings.
-				avoid = silentAt
-				w.floored = true
-				w.floor.noteNetworkFailure(time.Now())
-				log.Printf("proxy: bootstrap early attempt behind attempt %d/%d: the relay did not answer (%v) — listening on for another relay, the scheduled attempt due in %s",
-					w.attempt, w.of, earlyErr, max(time.Until(end), 0).Round(time.Second))
-				again = true
-				continue
-			}
-			// It had its seat, the relay answered, and the failure came
-			// BEHIND the allocation: the transport's set-up timed out, a
-			// socket died. Whatever the pool broadcast meanwhile was this
-			// attempt's own doing, and no broadcast to come says anything
-			// about such a failure.
-			slotCh = nil
-			toSoftEnd(bootWaitBehindSeat)
-			log.Printf("proxy: bootstrap early attempt behind attempt %d/%d failed behind its seat: %v — the plain backoff from here, the scheduled attempt due in %s",
-				w.attempt, w.of, earlyErr, max(time.Until(end), 0).Round(time.Second))
-			continue
-		}
-		// Somebody answered. The pool's own refusal (a park, its failed mint) —
-		// or, behind the seat, the RELAY's: it refused the allocation (a 486:
-		// the slot is benched now), the credential (a 401 / 403: it is
-		// dropped), or the server refused us through it (the relay is
-		// marked). The pool has acted on that answer, and another slot's
-		// readiness is exactly what matters now — taken for a transport
-		// failure, a 486 left the wait deaf to the slot that became usable
-		// eleven seconds later. So: listen on, and look at once, on a channel
-		// taken NOW — the attempt's own broadcasts (its mint, its seat's
-		// return) are behind it, and what the look finds is the pool's state
-		// behind the answer: a seat (another one), or a slot open for a mint.
-		log.Printf("proxy: bootstrap early attempt behind attempt %d/%d failed: %v — listening on, the scheduled attempt due in %s",
-			w.attempt, w.of, earlyErr, max(time.Until(end), 0).Round(time.Second))
-		again = true
+		log.Printf("proxy: bootstrap extra attempt behind attempt %d/%d failed: %v — the scheduled attempt due in %s",
+			w.attempt, w.of, extraErr, max(time.Until(end), 0).Round(time.Second))
+		behind(extraErr, false)
 	}
+}
+
+// maxBootExtraAttempts caps the extra attempts of ONE wait of the bootstrap —
+// for whatever its two own bounds do not foresee (a relay that answers a
+// refusal and leaves the pool as it was).
+const maxBootExtraAttempts = 6
+
+// bootLeft says what a failed attempt of conn 0 left to wait for.
+type bootLeft int
+
+const (
+	bootLeftNothing     bootLeft = iota // it failed behind a made allocation and nobody answered
+	bootLeftRefusal                     // the pool's own refusal: a park, its failed mint
+	bootLeftAnswer                      // the relay (or the server through it) answered behind the seat: the pool acted on it
+	bootLeftSilentRelay                 // the relay did not answer: one relay's silence
+)
+
+// bootAttemptLeft classifies a failed attempt of conn 0 along the attempt's
+// own steps — hand-out, dial, allocation, set-up — by what each leaves behind
+// in the pool: the pool refused (nothing was handed out); the relay did not
+// answer the dial (the pool was told, and names the relay); the relay
+// answered (not the network's class); or the failure came behind a made
+// allocation. For the caller that ran the attempt and has it back.
+func (p *Proxy) bootAttemptLeft(err error) (bootLeft, string) {
+	switch {
+	case err == nil, isPoolRefusal(err):
+		return bootLeftRefusal, ""
+	case !isNetworkClassFailure(err):
+		return bootLeftAnswer, ""
+	}
+	if relay, unanswered := p.credPool.relayLeftUnanswered(0); unanswered {
+		return bootLeftSilentRelay, relay
+	}
+	return bootLeftNothing, ""
 }
 
 // holdUnderBootFloor holds an attempt the pool's wake brought back under the
