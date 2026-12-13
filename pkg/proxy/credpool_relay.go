@@ -702,9 +702,60 @@ func (cp *credPool) wakeUnseatedAtNextEnd(connIdx int, asked time.Time, err erro
 		return // seated: this connection waits for nothing
 	}
 	cp.mu.Lock()
+	cp.armNextEndsLocked(connIdx, asked)
+	cp.mu.Unlock()
+}
+
+// armNextEndsLocked arms the pool's wake for the nearest end — of a relay
+// clock on the relay connIdx would dial, of a mint pause — that was still
+// running at `asked`. Whoever is left without a seat calls it: the hand-out's
+// end, and a waiter's look. Caller holds cp.mu.
+func (cp *credPool) armNextEndsLocked(connIdx int, asked time.Time) {
 	cp.armClockWakeLocked(connIdx, asked)
 	cp.armMintPauseWakeLocked(asked)
-	cp.mu.Unlock()
+}
+
+// lookForWaiter tells a waiter that is NOT asking for a hand-out now — the
+// bootstrap between its attempts — what a hand-out asked for connIdx this
+// moment would come to, and arms the pool's next wake as a hand-out that
+// seats nobody does.
+//
+//   - seat: the pool holds a credential that would seat THIS connection — the
+//     hand-out's own pick (pickAcquireSlotLocked: on the relay the connection's
+//     cursor names, by that relay's clock, bench and room), and none while the
+//     path-change pause runs. 🚫 Not snapshotSize's count, which judges a slot
+//     on the relay the SLOT dials first: one credential on two relays, the
+//     first benched, the connection's cursor on the second — "nothing
+//     available" with a seat in hand.
+//   - mint: with no seat, a slot is open for a mint — behind the hand-out's own
+//     gates, in its order: the relay-health park (asked as a parked hand-out
+//     asks it: its re-try's moment is armed), the breaker's pause, the mint
+//     target. The cold-start cap is not asked — it parks a connection to share
+//     what is in flight, and a waiter told "open" loses at most the attempt
+//     that finds the cap.
+//
+// 🚫 The arming is not a courtesy: the pool keeps ONE wake timer and only a
+// hand-out re-armed it. A waiter that passes a wake over without a hand-out
+// left the next end — another slot's clock, another pause — unannounced.
+func (cp *credPool) lookForWaiter(connIdx int) (seat, mint bool) {
+	asked := time.Now()
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	defer cp.armNextEndsLocked(connIdx, asked)
+	if asked.Before(cp.pauseAcquireUntil) {
+		return false, false // the pause's end has a timer of its own
+	}
+	ownSlot := cp.ownSlotLocked(connIdx)
+	if slot, _, _ := cp.pickAcquireSlotLocked(connIdx, ownSlot, false); slot >= 0 {
+		return true, false
+	}
+	if cp.healthParkLocked() != nil {
+		return false, false
+	}
+	if _, paused := cp.mintPausedLocked(asked); paused {
+		return false, false
+	}
+	return false, cp.mintTargetLocked(connIdx, ownSlot) >= 0
 }
 
 // beginMintPauseLocked is the ONE place a mint pause begins: a mint into slot

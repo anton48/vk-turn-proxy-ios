@@ -2459,6 +2459,90 @@ func (cp *credPool) pickAcquireSlotLocked(connIdx, ownSlot int, logSkips bool) (
 	return slots[i], addrs[i], kindOf(slots[i])
 }
 
+// ownSlotLocked is the slot connIdx prefers — N connections over ceil(N/10)
+// credential sets, ten apiece — bounded by the pool, and addressable. Caller
+// holds cp.mu.
+func (cp *credPool) ownSlotLocked(connIdx int) int {
+	ownSlot := connIdx / connsPerSlot
+	if ownSlot < 0 {
+		ownSlot = 0
+	}
+	if ownSlot >= cp.size {
+		ownSlot = cp.size - 1
+	}
+	// Make pool[ownSlot] addressable.
+	for len(cp.pool) <= ownSlot {
+		cp.pool = append(cp.pool, credPoolEntry{})
+	}
+	return ownSlot
+}
+
+// mintTargetLocked is the slot a mint made for connIdx would go into NOW, -1
+// when there is none: handOut's fetch target, and what a waiter that is not
+// asking for a hand-out is told (lookForWaiter) — ONE choice for both. Caller
+// holds cp.mu.
+func (cp *credPool) mintTargetLocked(connIdx, ownSlot int) int {
+	// candidatesOrdered enumerates pool slots starting with ownSlot
+	// (preference), then the others in index order. Used by Phase 2
+	// (fetch-target picking) below. Phase 1's acquire path uses
+	// pickAcquireSlotLocked instead — it implements compact-fill,
+	// which candidatesOrdered cannot express on its own.
+	candidatesOrdered := func() []int {
+		out := make([]int, 0, cp.size)
+		out = append(out, ownSlot)
+		for i := 0; i < cp.size; i++ {
+			if i != ownSlot {
+				out = append(out, i)
+			}
+		}
+		return out
+	}
+
+	now := time.Now()
+	target := -1
+	for _, slot := range candidatesOrdered() {
+		if cp.isFreshLocked(slot) {
+			continue // saturated-fresh, must not be replaced
+		}
+		if cp.pendingLocked(slot) {
+			continue // disk-loaded, waiting on saturation cooldown
+		}
+		if now.Before(cp.pool[slot].cooldownUntil) {
+			continue
+		}
+		if cp.pool[slot].fetching {
+			continue
+		}
+		target = slot
+		break
+	}
+
+	if target == -1 {
+		// Second pass: a VK-saturated slot that NO connection is bound to
+		// any more. The "must not be replaced" above protects the ten conns
+		// bound to a saturated cred; with active == 0 there are none — after a
+		// path-change restart that is every marked slot, and its allocations
+		// are dead at VK anyway. Replacing the cred forgets it on our side
+		// only; a fresh mint is a new identity with its own quota. Without
+		// this pass a full pool (every slot saturated or pending) has nowhere
+		// to mint and thirty connections wait out a 10-minute cooldown. The
+		// bench is read on the relay THIS connection would dial (the marks are
+		// the relay's): a slot free on a silent relay ahead of the cursor's is
+		// no use to it, and judged by that relay it was no target either (the
+		// stands, 2026-11-01).
+		for _, slot := range candidatesOrdered() {
+			e := cp.pool[slot]
+			blocked := e.creds != nil && !cp.health.hasCandidate(cp.candidatesLocked(slot)) // every relay it names is marked: a fresh mint may bring others
+			benched := e.creds != nil && now.Before(cp.markLocked(slot, cp.peekAddrLocked(slot, connIdx)))
+			if e.creds != nil && (benched || blocked) && e.active == 0 && !e.fetching && !now.Before(e.cooldownUntil) {
+				target = slot
+				break
+			}
+		}
+	}
+	return target
+}
+
 // poolParkError is get()'s "not now" answer — a path-change pause, the
 // cold-start cap, or no slot at all. It carries the slot-available channel
 // that was CURRENT under the pool's lock at the moment of the decision, so
@@ -2534,33 +2618,7 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (_ string, _ *T
 	// not a strict binding: if ownSlot isn't ready (empty, on cooldown,
 	// being fetched, or saturated), the conn happily uses any other
 	// slot with quota room.
-	ownSlot := connIdx / connsPerSlot
-	if ownSlot < 0 {
-		ownSlot = 0
-	}
-	if ownSlot >= cp.size {
-		ownSlot = cp.size - 1
-	}
-	// Make pool[ownSlot] addressable.
-	for len(cp.pool) <= ownSlot {
-		cp.pool = append(cp.pool, credPoolEntry{})
-	}
-
-	// candidatesOrdered enumerates pool slots starting with ownSlot
-	// (preference), then the others in index order. Used by Phase 2
-	// (fetch-target picking) below. Phase 1's acquire path uses
-	// pickAcquireSlotLocked instead — it implements compact-fill,
-	// which candidatesOrdered cannot express on its own.
-	candidatesOrdered := func() []int {
-		out := make([]int, 0, cp.size)
-		out = append(out, ownSlot)
-		for i := 0; i < cp.size; i++ {
-			if i != ownSlot {
-				out = append(out, i)
-			}
-		}
-		return out
-	}
+	ownSlot := cp.ownSlotLocked(connIdx)
 
 	// Phase 1: any fresh slot with quota room? Prefer ownSlot; when
 	// ownSlot isn't usable, fall back via compact-fill (consolidate
@@ -2709,48 +2767,7 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (_ string, _ *T
 	// pending slots avoids overwriting a disk-loaded cred that's about
 	// to become available on its own — a wasted VK fetch (and likely
 	// captcha attempt) for no benefit.
-	now := time.Now()
-	target := -1
-	for _, slot := range candidatesOrdered() {
-		if cp.isFreshLocked(slot) {
-			continue // saturated-fresh, must not be replaced
-		}
-		if cp.pendingLocked(slot) {
-			continue // disk-loaded, waiting on saturation cooldown
-		}
-		if now.Before(cp.pool[slot].cooldownUntil) {
-			continue
-		}
-		if cp.pool[slot].fetching {
-			continue
-		}
-		target = slot
-		break
-	}
-
-	if target == -1 {
-		// Second pass: a VK-saturated slot that NO connection is bound to
-		// any more. The "must not be replaced" above protects the ten conns
-		// bound to a saturated cred; with active == 0 there are none — after a
-		// path-change restart that is every marked slot, and its allocations
-		// are dead at VK anyway. Replacing the cred forgets it on our side
-		// only; a fresh mint is a new identity with its own quota. Without
-		// this pass a full pool (every slot saturated or pending) has nowhere
-		// to mint and thirty connections wait out a 10-minute cooldown. The
-		// bench is read on the relay THIS connection would dial (the marks are
-		// the relay's): a slot free on a silent relay ahead of the cursor's is
-		// no use to it, and judged by that relay it was no target either (the
-		// stands, 2026-11-01).
-		for _, slot := range candidatesOrdered() {
-			e := cp.pool[slot]
-			blocked := e.creds != nil && !cp.health.hasCandidate(cp.candidatesLocked(slot)) // every relay it names is marked: a fresh mint may bring others
-			benched := e.creds != nil && now.Before(cp.markLocked(slot, cp.peekAddrLocked(slot, connIdx)))
-			if e.creds != nil && (benched || blocked) && e.active == 0 && !e.fetching && !now.Before(e.cooldownUntil) {
-				target = slot
-				break
-			}
-		}
-	}
+	target := cp.mintTargetLocked(connIdx, ownSlot)
 	if target == -1 {
 		// Every slot is either saturated with conns still bound, pending, on
 		// cooldown, or being fetched by someone else. Return a descriptive

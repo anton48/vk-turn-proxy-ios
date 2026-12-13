@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -868,7 +869,7 @@ func TestASeatWhoseDeallocateWasAnswered437StaysCounted(t *testing.T) {
 	s.tap.remap(t, 0) // conn 0's socket reaches the relay from another mapping from now on
 	s.kill(0)
 	waitUntil(t, "the tap to answer conn 0's deallocate like the VK relay", 5*time.Second, func() bool { return s.tap.refusals.Load() >= 1 })
-	waitUntil(t, "conn 0 to be back", 10*time.Second, func() bool { return s.p.activeConns.Load() == int32(connsPerSlot) })
+	waitConn0Back(t, s, say, func() bool { return s.p.activeConns.Load() == int32(connsPerSlot) })
 	if n := s.liveOn(s.userA); n != connsPerSlot {
 		t.Fatalf("fixture: the relay holds %d allocation(s) of identity A, want %d — nine sessions and the one that lives on under the old mapping", n, connsPerSlot)
 	}
@@ -940,7 +941,7 @@ func TestARefreshGrantedWithItsAnswerLostStillHoldsTheSeat(t *testing.T) {
 	}
 	s.kill(0) // its lease is settled, and its re-dial seated, within milliseconds of this
 	waitUntil(t, "the tap to answer conn 0's deallocate like the VK relay", 5*time.Second, func() bool { return s.tap.refusals.Load() > refusedBefore })
-	waitUntil(t, "conn 0 to be back", 10*time.Second, func() bool {
+	waitConn0Back(t, s, say, func() bool {
 		return s.p.activeConns.Load() == int32(connsPerSlot) && s.begun(0) >= 2 && (s.liveOn(s.userB) == 1 || s.refused.Load() > 0)
 	})
 	if n := s.refused.Load(); n != 0 {
@@ -957,6 +958,65 @@ func TestARefreshGrantedWithItsAnswerLostStillHoldsTheSeat(t *testing.T) {
 	}
 	if out := say(); !strings.Contains(out, "credpool: slot 0 keeps a seat counted for ") {
 		t.Errorf("the pool did not say that it keeps the seat:\n%s", grepLines(out, "keeps a seat|NO allocation"))
+	}
+}
+
+// waitConn0Back is the stand tests' wait for conn 0 to be back behind a kill —
+// ten seconds for what takes milliseconds. Twice in seventeen runs of the whole
+// package (2026-12-12 / 13) it ran out, in two different tests, and said only
+// that: not reproduced since, alone or under load. So when it runs out it SAYS
+// what the stand and the pool held — the counts, and the log of the stand by
+// fixed labels (no line of it).
+func waitConn0Back(t *testing.T, s *outOfReachStand, say func() string, cond func() bool) {
+	t.Helper()
+	start := time.Now()
+	for !cond() {
+		if time.Since(start) > 10*time.Second {
+			labels := []struct{ sub, lab string }{
+				{"cold-start cap", "CAP"}, {"no slot available", "NOSLOT"}, {"paused for path-change", "PATHPAUSE"}, {"minting paused", "BREAKER"},
+				{"fresh credential is pending", "PENDING"}, {"dormant", "DORMANT"}, {"session ended", "ENDED"}, {"keeps a seat counted", "HELD"},
+				{"486", "Q486"}, {"saturated", "SAT"}, {"established", "UP"}, {"437", "A437"}, {"NO allocation", "NOALLOC"}, {"held back", "FLOORHOLD"},
+				{"unreachable", "UNREACH"}, {"unanswered", "UNANSW"}, {"timeout", "TIMEOUT"}, {"timed out", "TIMEDOUT"}, {"handshake", "HANDSHAKE"},
+				{"parking", "PARK"}, {"probe", "PROBE"}, {"mint", "MINT"}, {"restart", "RESTART"}, {"Allocate", "ALLOCATE"}, {"permission", "PERM"},
+			}
+			conn0 := regexp.MustCompile(`conn[ =#]?0\b`)
+			tally := map[string]int{}
+			var seq []string
+			for _, ln := range strings.Split(say(), "\n") {
+				if ln == "" {
+					continue
+				}
+				var labs []string
+				for _, l := range labels {
+					if strings.Contains(ln, l.sub) {
+						labs = append(labs, l.lab)
+					}
+				}
+				if len(labs) == 0 {
+					labs = []string{"OTHER"}
+				}
+				for _, l := range labs {
+					tally[l]++
+				}
+				if conn0.MatchString(ln) {
+					seq = append(seq, strings.Join(labs, "+"))
+				}
+			}
+			if len(seq) > 40 {
+				seq = seq[len(seq)-40:]
+			}
+			var parts []string
+			for k, n := range tally {
+				parts = append(parts, fmt.Sprintf("%s=%d", k, n))
+			}
+			sort.Strings(parts)
+			active0, live, _ := leaseCounts(s.p.credPool, 0)
+			active1, _, _ := leaseCounts(s.p.credPool, 1)
+			t.Fatalf("timed out waiting for conn 0 to be back: active sessions %d, conn 0 begun %d time(s), the relay holds %d of identity A and %d of B, refused %d, minted %d, the tap refused %d; seats counted on slot 0: %d, on slot 1: %d, leases out: %d\nthe log by labels: %s\nconn 0's last lines by labels: %s",
+				s.p.activeConns.Load(), s.begun(0), s.liveOn(s.userA), s.liveOn(s.userB), s.refused.Load(), s.minted.Load(), s.tap.refusals.Load(),
+				active0, active1, live, strings.Join(parts, " "), strings.Join(seq, " | "))
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }
 
