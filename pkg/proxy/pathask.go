@@ -126,9 +126,20 @@ func (cp *credPool) openPathAskLocked(slot int, relay string, event, now time.Ti
 // (pathAskNoteCloseLocked), never from the lease's end: a lease given back is
 // released seatCoolFor LATER already, and counted from there the second was
 // waited twice (a stand: all back at 3.8 s where 2.6 s was due). Caller holds
-// cp.mu; st.next is in range.
+// cp.mu; st.next is in range unless st is open.
+//
+// An OPEN state — the relay's latest answer was an acceptance — waits for no
+// point: its next ask is due at once (the zero time), the relay's second
+// aside. 🚫 Not "its point is past anyway": an earlier ask's late refusal
+// spends the points that have passed and leaves `next` at one seconds ahead,
+// or at none — and the acceptance that followed it then waited for the 30th
+// second at the 24th, or, with six points of six spent, asked no more and sat
+// the hold out.
 func (cp *credPool) askDueLocked(st *pathAsk) time.Time {
-	due := st.event.Add(tcpAskPoints[st.next]) // (behind an ACCEPTED ask this point is already past: only a refusal moves on to the next)
+	var due time.Time
+	if !st.open {
+		due = st.event.Add(tcpAskPoints[st.next])
+	}
 	if cooled := st.closed.Add(seatCoolFor); !st.closed.IsZero() && cooled.After(due) {
 		due = cooled
 	}
@@ -169,7 +180,7 @@ func (cp *credPool) askPeekLocked(connIdx int, now time.Time) (slot int, addr st
 			continue
 		}
 		st := cp.pathAsks[cp.seatsKeyLocked(i, e.creds.Username, relay)]
-		if st == nil || now.Before(st.outUntil) || st.next >= len(tcpAskPoints) { // (an open state has a point left: only a refusal spends one, and it closes the state)
+		if st == nil || now.Before(st.outUntil) || (!st.open && st.next >= len(tcpAskPoints)) { // (an open state asks on whatever the points say — askDueLocked)
 			continue
 		}
 		bound := st.event.Add(tcpLostPathWindow)
@@ -340,12 +351,18 @@ func (cp *credPool) pathAskClaimEndsLocked(slot int, relay string, over time.Tim
 }
 
 // seatsGivenLocked: the seats (seatsKeyLocked) on which the relay has accepted
-// an Allocate since the path change that benched them — read by the NEXT path
-// change, before it makes any state anew. Caller holds cp.mu.
-func (cp *credPool) seatsGivenLocked() map[string]bool {
+// an Allocate since the path change that benched them, and whose window is
+// still open at now — read by the NEXT path change, before it makes any state
+// anew. 🚫 A state past its window says nothing: it lies there until the next
+// change sweeps it, and what bars its seats by then may be a REAL cooldown — a
+// 486 behind the window is saturation. Taken for seats given, such a slot got
+// a new state, and the ask's choice — to which a mark that ends inside the
+// window IS the path's hold — handed a seat out against 147 s of cooldown.
+// Caller holds cp.mu.
+func (cp *credPool) seatsGivenLocked(now time.Time) map[string]bool {
 	var given map[string]bool
 	for k, st := range cp.pathAsks {
-		if st.seated {
+		if st.seated && now.Before(st.event.Add(tcpLostPathWindow)) {
 			if given == nil {
 				given = map[string]bool{}
 			}
@@ -372,7 +389,7 @@ func (cp *credPool) armPathAskWakeLocked(asked time.Time) {
 		}
 		if st.outUntil.After(asked) {
 			nearer(st.outUntil)
-		} else if st.next < len(tcpAskPoints) {
+		} else if st.open || st.next < len(tcpAskPoints) {
 			nearer(cp.askDueLocked(st))
 		}
 	}

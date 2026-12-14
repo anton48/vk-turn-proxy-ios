@@ -3427,9 +3427,9 @@ func (cp *credPool) MarkInUseSlotsForPathChange() {
 	// identity with no allocation at the relay — nothing there to bench.
 	live := len(cp.holders) > 0
 	// given: the seats on which the relay has accepted an Allocate since the
-	// path change that benched them (pathask.go) — read before any state is
-	// made anew below.
-	given := cp.seatsGivenLocked()
+	// path change that benched them, that change's window still open
+	// (pathask.go) — read before any state is made anew below.
+	given := cp.seatsGivenLocked(now)
 	for slot := 0; slot < cp.size && slot < len(cp.pool); slot++ {
 		e := cp.pool[slot]
 		// Skip empty/never-filled slots (no creds, no VK state)

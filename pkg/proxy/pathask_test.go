@@ -1323,3 +1323,135 @@ func TestAPathChangeBehindSeatsGivenAndARefusalBeginsTheHoldAnew(t *testing.T) {
 		t.Fatalf("behind the second change the ask's state is %v old at point %d — want a new one", time.Since(st.event).Round(time.Second), st.next)
 	}
 }
+
+// twoAsksOneLate: the first ask goes out `first` behind the path change and is
+// slow; its claim runs out and a second ask goes out; then the first one's 486
+// is heard (the points that have passed are spent), and the second ask — begun
+// behind that refusal — is accepted. Returns the relay, the second ask's lease
+// and the state.
+func twoAsksOneLate(t *testing.T, first time.Duration) (*credPool, string, askLease) {
+	t.Helper()
+	cookieTestMode(t)
+	cp, _ := askPool(t, true, false)
+	losePath(t, cp, 0)
+	cp.mu.Lock()
+	cp.pool[1].cooldownUntil = time.Now().Add(time.Hour) // one relay: nothing else to hand out
+	cp.mu.Unlock()
+	rewind(cp, first)
+	a1, c1, s1, err := cp.get(0, false)
+	if err != nil {
+		t.Fatalf("%v behind the change no ask was handed out: %v", first, err)
+	}
+	h1 := cp.handStampOf(0)
+	rewind(cp, tcpAskClaim+time.Second)
+	a2, c2, s2, err := cp.get(1, false)
+	if err != nil || a2 != a1 {
+		t.Fatalf("the second ask was not handed out: %q, %v", label(a2), err)
+	}
+	h2 := cp.handStampOf(1)
+	cp.markSaturatedAt(s1, c1, a1, time.Now().Add(-time.Second), h1) // the first ask's refusal, late
+	cp.release(s1, c1, a1)
+	time.Sleep(2 * time.Millisecond)
+	woke := cp.slotAvailableChannel()
+	cp.noteAllocatedAt(s2, c2, a2, time.Now(), h2) // the second ask, begun behind that refusal: accepted
+	if st := askOf(cp, a1); !st.open || !st.outUntil.IsZero() {
+		t.Fatalf("the second ask was accepted: open=%v, claim out=%v — want open and no claim", st.open, !st.outUntil.IsZero())
+	}
+	select {
+	case <-woke:
+	default:
+		t.Fatal("the second ask's acceptance woke nobody")
+	}
+	return cp, a1, askLease{s2, c2, a2}
+}
+
+// The relay's latest answer is an ACCEPTANCE: the next ask is due at once,
+// whatever the ask POINTS say. An earlier ask's late refusal had spent the
+// points that had passed — and the acceptance that followed it found the next
+// point seconds ahead (24 s behind the change: wait for the 30th), or none at
+// all (67 s behind it, six points of six spent: no ask again, the hold sat
+// out to its end).
+func TestBehindAnAcceptanceTheNextAskIsDueWhateverThePointsSay(t *testing.T) {
+	for _, c := range []struct {
+		name  string
+		first time.Duration
+		next  int
+	}{
+		{"the next point seconds ahead", 3 * time.Second, 3},
+		{"every point spent", 46 * time.Second, len(tcpAskPoints)},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cp, relay, _ := twoAsksOneLate(t, c.first)
+			if st := askOf(cp, relay); st.next != c.next {
+				t.Fatalf("the fixture: the late refusal left the state at point %d, want %d", st.next, c.next)
+			}
+			if a, _, _, err := cp.get(2, false); err != nil || a != relay {
+				t.Fatalf("behind an accepted ask the next one was not handed out (%q, %v): the state is open and waits for a point", label(a), err)
+			}
+			if a, _, _, err := cp.get(3, false); err == nil && a == relay {
+				t.Fatal("a second ask was handed out beside the one that is out")
+			}
+		})
+	}
+}
+
+// …and still not inside the relay's second behind a seat given back on those
+// seats: the ask waits it out, and the parked are woken at its end — with
+// every point spent too.
+func TestAnOpenStateWithEveryPointSpentWaitsOutTheRelaysSecondAndIsWoken(t *testing.T) {
+	cp, relay, lease := twoAsksOneLate(t, 46*time.Second)
+	cp.releaseGivenBack(lease.slot, lease.creds, lease.addr, time.Now()) // that session ended and gave its seat back
+	if a, _, _, err := cp.get(2, false); err == nil && a == relay {
+		t.Fatal("an ask was handed out inside the relay's second behind a seat given back")
+	}
+	cp.mu.Lock()
+	wakeAt := cp.healthWakeAt
+	cp.mu.Unlock()
+	if in := time.Until(wakeAt); wakeAt.IsZero() || in <= 0 || in > seatCoolFor+200*time.Millisecond {
+		t.Fatalf("the parked connection's wake is %v away (zero=%v), want the end of the relay's second (%v)", in.Round(10*time.Millisecond), wakeAt.IsZero(), seatCoolFor)
+	}
+}
+
+// A path change does not turn a REAL cooldown into a hold that may be asked
+// about. The relay gave a seat behind a first change; its window passed; a
+// 486 then was saturation and benched the seats for minutes. A second change
+// with 150 s of that cooldown left found the old state «seated», made a new
+// one — and the ask's choice, which takes a mark ending inside the window for
+// the path's hold, handed a seat out against 147 s of real cooldown.
+func TestAPathChangeBehindAnExpiredStateLeavesARealCooldownUnasked(t *testing.T) {
+	cookieTestMode(t)
+	cp, _ := askPool(t, true, false)
+	losePath(t, cp, 0)
+	cp.mu.Lock()
+	cp.pool[1].cooldownUntil = time.Now().Add(time.Hour)
+	cp.mu.Unlock()
+	rewind(cp, 3*time.Second)
+	leases := askAllBack(t, cp, 2)
+	rewind(cp, tcpLostPathWindow+time.Second) // the window is over, and the hold with it
+	l := leases[0]
+	cd := cp.markSaturatedAt(l.slot, l.creds, l.addr, time.Now(), 0) // saturation: a real cooldown
+	if cd < 170*time.Second {
+		t.Fatalf("the fixture's 486 behind the window benched the seats for %v — want a real cooldown of minutes", cd.Round(time.Second))
+	}
+	rewind(cp, cd-150*time.Second) // 150 s of it are left
+	cp.MarkInUseSlotsForPathChange()
+	for _, x := range leases {
+		cp.release(x.slot, x.creds, x.addr)
+	}
+	rewind(cp, 3*time.Second)         // the pause is over, the first ask point behind
+	barLeft := func() time.Duration { // the slot's own mark, or the relay's bench that carries it across a refill
+		cp.mu.Lock()
+		defer cp.mu.Unlock()
+		until := cp.markLocked(l.slot, l.addr)
+		if c := cp.clockLocked(l.slot, l.addr); c.After(until) {
+			until = c
+		}
+		return time.Until(until)
+	}
+	if left := barLeft(); left < 140*time.Second {
+		t.Fatalf("the real cooldown was cut down to %v", left.Round(time.Second))
+	}
+	if a, _, _, err := cp.get(5, false); err == nil && a == l.addr {
+		t.Fatalf("a seat on relay %s was handed out against a real cooldown with %v left", label(a), barLeft().Round(time.Second))
+	}
+}
