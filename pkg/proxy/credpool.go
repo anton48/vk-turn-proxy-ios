@@ -250,6 +250,13 @@ func (p *CredPool) MarkSaturated(slot int, creds *TURNCreds, addr string) time.D
 	return p.cp.markSaturated(slot, creds, addr)
 }
 
+// MarkSaturatedAt is MarkSaturated with the moment the refused Allocate BEGAN:
+// a 486 for an Allocate begun before the latest path change is counted and
+// changes nothing (markSaturatedAt).
+func (p *CredPool) MarkSaturatedAt(slot int, creds *TURNCreds, addr string, start time.Time) time.Duration {
+	return p.cp.markSaturatedAt(slot, creds, addr, start)
+}
+
 // NoteAllocated reports that the relay ACCEPTED an allocation on creds, the
 // credential the caller leased from slot — the breaker's success key. The
 // mark counts only while the slot still holds that credential: a late

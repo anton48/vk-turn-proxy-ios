@@ -289,7 +289,7 @@ func (cp *credPool) pathAskRefusedLocked(slot int, relay string, now time.Time) 
 	// The next ask's moment has moved — and the pool's wake with it: the
 	// connections parked behind this ask's claim were to be woken at the
 	// claim's end, twenty seconds on, past the ten-second point.
-	cp.armPathAskWakeLocked(now)
+	defer cp.armPathAskWakeLocked(now) // …behind whatever follows: armed before a lifted hold is put back, the wake's own walk passed this very relay over as lifted
 	if !st.lifted {
 		return time.Time{}
 	}

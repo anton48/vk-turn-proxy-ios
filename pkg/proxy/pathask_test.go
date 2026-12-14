@@ -737,3 +737,117 @@ func TestTheRelaysSecondIsCountedFromTheCloseOnce(t *testing.T) {
 		t.Fatalf("1.3 s behind the old sessions' close conn 0 parked (%v) — the relay's second is over, the ask was due", err)
 	}
 }
+
+// A 486 is ordered by when its Allocate BEGAN, as an acceptance is: one that
+// began before the latest path change is the old network's answer — an
+// Allocate outlives its session's end — and says nothing of the seats now. It
+// is counted, and changes nothing: heard BEFORE the new ask's acceptance it
+// barred the lift (the acceptance began before "the latest refusal"); heard
+// BEHIND it, it put the lifted hold back.
+func TestA486FromBeforeThePathChangeChangesNothing(t *testing.T) {
+	setup := func(t *testing.T) (*credPool, string, *TURNCreds, int, time.Time) {
+		cookieTestMode(t)
+		cp, _ := askPool(t, true, false)
+		old := time.Now() // an Allocate of the old network begins…
+		time.Sleep(2 * time.Millisecond)
+		losePath(t, cp, 0, 1) // …the path changes…
+		rewind(cp, 3*time.Second)
+		addr, creds, slot, err := cp.get(0, false) // …and the new network's ask goes out
+		if err != nil {
+			t.Fatalf("the precondition: an ask 3 s behind the change (%v)", err)
+		}
+		return cp, addr, creds, slot, old.Add(-3 * time.Second)
+	}
+	clockLeft := func(cp *credPool, addr string) time.Duration {
+		cp.mu.Lock()
+		defer cp.mu.Unlock()
+		until := cp.relayQuarantineUntilLocked(addr)
+		if until.IsZero() {
+			return 0
+		}
+		return time.Until(until)
+	}
+	t.Run("heard before the new acceptance", func(t *testing.T) {
+		cp, addr, creds, slot, old := setup(t)
+		begun := time.Now()
+		counted := func() int64 { cp.mu.Lock(); defer cp.mu.Unlock(); return int64(cp.quota.refusals) }
+		refusals := counted()
+		if cd := cp.markSaturatedAt(slot, creds, addr, old); cd != 0 {
+			t.Fatalf("the old network's 486 benched for %s", cd)
+		}
+		if got := counted(); got != refusals+1 {
+			t.Fatalf("the old network's 486 is not counted (%d → %d)", refusals, got)
+		}
+		if st := askOf(cp, addr); st.next != 0 || st.outUntil.IsZero() || !st.refused.IsZero() {
+			t.Fatalf("the old network's 486 changed the ask's state: %+v", st)
+		}
+		time.Sleep(2 * time.Millisecond)
+		cp.noteAllocatedAt(slot, creds, addr, begun)
+		if st := askOf(cp, addr); !st.lifted || clockLeft(cp, addr) != 0 {
+			t.Fatalf("the new ask's acceptance did not lift the hold behind the old network's 486 (lifted=%v, %s left)", st.lifted, clockLeft(cp, addr).Round(time.Second))
+		}
+	})
+	t.Run("heard behind the new acceptance", func(t *testing.T) {
+		cp, addr, creds, slot, old := setup(t)
+		cp.noteAllocatedAt(slot, creds, addr, time.Now())
+		if st := askOf(cp, addr); !st.lifted {
+			t.Fatal("the precondition: the ask lifted the hold")
+		}
+		cp.markSaturatedAt(slot, creds, addr, old)
+		if st := askOf(cp, addr); !st.lifted || clockLeft(cp, addr) != 0 {
+			t.Fatalf("the old network's 486 put the lifted hold back (lifted=%v, %s left)", st.lifted, clockLeft(cp, addr).Round(time.Second))
+		}
+	})
+	// The refused arm: a 486 for an Allocate begun BEHIND the path change is
+	// this network's, and acts as before; so does one whose caller names no
+	// start.
+	t.Run("this network's 486 acts", func(t *testing.T) {
+		for _, named := range []bool{true, false} {
+			cp, addr, creds, slot, _ := setup(t)
+			start := time.Time{}
+			if named {
+				start = time.Now()
+			}
+			cp.markSaturatedAt(slot, creds, addr, start)
+			if st := askOf(cp, addr); st.next != 1 || st.refused.IsZero() {
+				t.Fatalf("a 486 of this network (start named: %v) left the ask's state as it was: %+v", named, st)
+			}
+		}
+	})
+}
+
+// A refusal behind a LIFTED hold puts the hold back — and the wake for the
+// next ask point is armed for the relay it was put back on: armed before the
+// state said so, the wake's own walk passed that relay over as "lifted".
+func TestARefusalBehindALiftedHoldArmsTheNextAsk(t *testing.T) {
+	cookieTestMode(t)
+	cp, _ := askPool(t, true, false)
+	losePath(t, cp, 0) // one relay: nothing else arms a wake
+	cp.mu.Lock()
+	cp.pool[1].cooldownUntil = time.Now().Add(time.Hour)
+	cp.mu.Unlock()
+	rewind(cp, 3*time.Second)
+	addr, creds, slot, err := cp.get(0, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cp.noteAllocatedAt(slot, creds, addr, time.Now()) // the ask: accepted, the hold lifted
+	a2, c2, s2, err := cp.get(4, false)
+	if err != nil || a2 != addr {
+		t.Fatalf("the precondition: a seat behind the lifted hold (%q, %v)", label(a2), err)
+	}
+	cp.mu.Lock()
+	if cp.healthTimer != nil {
+		cp.healthTimer.Stop()
+	}
+	cp.healthTimer, cp.healthWakeAt = nil, time.Time{} // no wake stands
+	cp.mu.Unlock()
+	time.Sleep(2 * time.Millisecond)
+	cp.markSaturated(s2, c2, a2) // …refused: the hold is put back
+	cp.mu.Lock()
+	wakeAt := cp.healthWakeAt
+	cp.mu.Unlock()
+	if in := time.Until(wakeAt); wakeAt.IsZero() || in < 6*time.Second || in > 8*time.Second {
+		t.Fatalf("behind the refusal that put the hold back the pool's wake is %s away (zero: none) — want the next ask point, 10 s behind the change (about 7 s from here)", in.Round(100*time.Millisecond))
+	}
+}

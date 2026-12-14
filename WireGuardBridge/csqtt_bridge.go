@@ -437,7 +437,7 @@ func (a *csqttPoolAdapter) refused(workerID, connIdx, slot int, creds *proxy.TUR
 		// on the permission is no dead credential.
 		a.pool.NotePeerRefused(connIdx, addr, attempt)
 	case proxy.IsQuotaError(err):
-		cd := a.pool.MarkSaturated(slot, creds, addr)
+		cd := a.pool.MarkSaturatedAt(slot, creds, addr, attempt) // ordered by when the worker's dial began: the old network's 486 changes nothing
 		log.Printf("csqtt: worker %d: TURN allocate quota error (486) on slot %d (cooldown %s) — the next credential comes from another slot",
 			workerID, slot, cd.Round(time.Second))
 	case proxy.IsAuthError(err):

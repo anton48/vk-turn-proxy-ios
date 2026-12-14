@@ -300,13 +300,20 @@ func TestEveryLeaseHolderNamesItsCredential(t *testing.T) {
 			t.Errorf("proxy.go lacks %q", call)
 		}
 	}
-	if n := strings.Count(proxySrc, "markSaturated(credSlot, creds, turnAddr)"); n != 3 {
-		t.Errorf("proxy.go: %d markSaturated(credSlot, creds, turnAddr) calls, want 3 — a 486 names the relay it came from", n)
+	// …and when its Allocate began: the SRTP session's own start, the relay
+	// leg's in the two sessions that run one (markSaturatedAt orders a 486 by it).
+	for call, want := range map[string]int{"markSaturatedAt(credSlot, creds, turnAddr, sessStart)": 1, "markSaturatedAt(credSlot, creds, turnAddr, legStart)": 2} {
+		if n := strings.Count(proxySrc, call); n != want {
+			t.Errorf("proxy.go: %d × %s, want %d — a 486 names the relay it came from and when its Allocate began", n, call, want)
+		}
+	}
+	if n := strings.Count(proxySrc, "markSaturated(credSlot"); n != 0 {
+		t.Errorf("proxy.go: %d 486 call(s) that name no start", n)
 	}
 	if n := strings.Count(proxySrc, "invalidateEntry(credSlot, creds)"); n != 3 {
 		t.Errorf("proxy.go: %d invalidateEntry(credSlot, creds) calls, want 3", n)
 	}
-	for _, call := range []string{"a.pool.Release(slot, creds, addr)", "a.pool.MarkSaturated(slot, creds, addr)", "a.pool.InvalidateSlot(slot, creds)", "a.refused(workerID, idx, slot, creds, addr, began, err)"} {
+	for _, call := range []string{"a.pool.Release(slot, creds, addr)", "a.pool.MarkSaturatedAt(slot, creds, addr, attempt)", "a.pool.InvalidateSlot(slot, creds)", "a.refused(workerID, idx, slot, creds, addr, began, err)"} {
 		if !strings.Contains(bridge, call) {
 			t.Errorf("csqtt_bridge.go lacks %q — the adapter must hand the leased credential on", call)
 		}

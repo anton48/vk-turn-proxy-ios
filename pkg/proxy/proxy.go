@@ -2943,6 +2943,7 @@ func (p *Proxy) runDTLSSession(sessCtx context.Context, linkID string, readyCh c
 	// The relay leg runs in a goroutine of its own and is JOINED before this
 	// session returns (relayjoin.go). On its exit it always cancels the session:
 	// without TURN there's no DTLS transport, so the conn is dead either way.
+	legStart := time.Now() // when this relay leg's Allocate begins: a 486 is ordered by it (markSaturatedAt)
 	turnDone, _ := p.goRunTURN(connCtx, &leg, turnAddr, creds, conn2, connIdx, credSlot, sessGen, connCancel)
 	// Registered BEHIND the credential's release above, so it runs BEFORE it, and
 	// ahead of every return below — the early ones too: the session gives its
@@ -2981,7 +2982,7 @@ func (p *Proxy) runDTLSSession(sessCtx context.Context, linkID string, readyCh c
 					// path-change like vpn.wifi-lte-wifi.1.log). It logs
 					// its own decision; here we only log the proxy-side
 					// context (which conn, which slot).
-					cooldown := p.credPool.markSaturated(credSlot, creds, turnAddr)
+					cooldown := p.credPool.markSaturatedAt(credSlot, creds, turnAddr, legStart)
 					log.Printf("proxy: [conn %d] TURN allocate quota error (486) on slot %d (cooldown %s)",
 						connIdx, credSlot, cooldown.Round(time.Second))
 				} else if isAuthError(turnErr) {
@@ -3645,6 +3646,7 @@ func (p *Proxy) runWrapASession(sessCtx context.Context, linkID string, readyCh 
 	// second (relayjoin.go, seatcool.go).
 	var leg relayLeg
 	leg.gave.watch(connCancel, connIdx, p.config.UseUDP) // a session dead at the relay is ended at once — outofreach.go
+	legStart := time.Now()                               // before this session's relay leg begins its Allocate: a 486 is ordered by it (markSaturatedAt)
 	defer func() { p.releaseLease(currentSlot, currentCreds, currentAddr, &leg.gave) }()
 
 	// TURN relay underneath (conn2 ↔ VK relay). Same pattern as
@@ -3671,7 +3673,7 @@ func (p *Proxy) runWrapASession(sessCtx context.Context, linkID string, readyCh 
 				// Mirror runDTLSSession's error attribution so quota / auth
 				// failures land on the slot that actually carried the cred.
 				if isQuotaError(turnErr) {
-					cooldown := p.credPool.markSaturated(credSlot, creds, turnAddr)
+					cooldown := p.credPool.markSaturatedAt(credSlot, creds, turnAddr, legStart)
 					log.Printf("proxy: [conn %d] WRAP-A TURN allocate quota error (486) on slot %d (cooldown %s)",
 						connIdx, credSlot, cooldown.Round(time.Second))
 				} else if isAuthError(turnErr) {
@@ -5872,7 +5874,7 @@ func (p *Proxy) runSRTPSession(sessCtx context.Context, linkID string, readyCh c
 		// Mirror runDTLSSession's error attribution so quota / auth
 		// failures land on the correct slot.
 		if isQuotaError(err) {
-			cooldown := p.credPool.markSaturated(credSlot, creds, turnAddr)
+			cooldown := p.credPool.markSaturatedAt(credSlot, creds, turnAddr, sessStart)
 			log.Printf("proxy: [conn %d] SRTP TURN allocate quota error (486) on slot %d (cooldown %s)",
 				connIdx, credSlot, cooldown.Round(time.Second))
 		} else if isAuthError(err) {

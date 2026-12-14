@@ -3223,6 +3223,36 @@ func (cp *credPool) saturationSnapshot() (saturated, total int, longest time.Dur
 // a fresh identity for minutes, and the breaker would read the refusal against
 // the NEW entry's age and success count — a false "the relay refuses fresh
 // credentials". It is counted as a 486 the pool was told of, and dropped.
+// markSaturatedAt is markSaturated for a caller that knows when the refused
+// Allocate BEGAN (the zero time: it does not — markSaturated itself). A 486 is
+// ordered by its request, as an acceptance is (noteAllocatedAt): one whose
+// Allocate began before the latest path change is the old network's answer —
+// an Allocate outlives its session's end — and says nothing of the seats now.
+// It is counted with the 486s the pool was told of, and changes NOTHING: no
+// bench, no word to the breaker, no change to an ask of the relay (pathask.go)
+// — heard before a new ask's acceptance it barred the lift, heard behind it
+// it put the lifted hold back.
+func (cp *credPool) markSaturatedAt(slot int, creds *TURNCreds, addr string, start time.Time) time.Duration {
+	if cp.refusalOfAnOlderPath(slot, start) {
+		return 0
+	}
+	return cp.markSaturated(slot, creds, addr)
+}
+
+// refusalOfAnOlderPath counts and says a 486 whose Allocate began before the
+// latest path change; false for any other, and for a start not named.
+func (cp *credPool) refusalOfAnOlderPath(slot int, start time.Time) bool {
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	if start.IsZero() || !start.Before(cp.health.pathChangedAt) {
+		return false
+	}
+	cp.noteStaleQuotaRefusalLocked()
+	log.Printf("credpool: 486 on slot %d for an Allocate that began %s before the last path change — the old network's answer: counted, nothing marked",
+		slot, cp.health.pathChangedAt.Sub(start).Round(10*time.Millisecond))
+	return true
+}
+
 func (cp *credPool) markSaturated(slot int, creds *TURNCreds, addr string) time.Duration {
 	if slot < 0 {
 		return 0
