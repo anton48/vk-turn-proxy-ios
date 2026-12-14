@@ -800,6 +800,11 @@ func (cp *credPool) lookForWaiterOn(connIdx int) (seatOn string, mint bool) {
 	if slot, addr, _ := cp.pickAcquireSlotLocked(connIdx, ownSlot, false); slot >= 0 {
 		return addr, false
 	}
+	// …or the seat a hand-out would be given as an ask of the relay behind a
+	// path change (pathask.go) — the same choice, and no claim taken by a look.
+	if _, addr, _, ok := cp.askPeekLocked(connIdx, asked); ok {
+		return addr, false
+	}
 	if cp.healthParkLocked() != nil {
 		return "", false
 	}

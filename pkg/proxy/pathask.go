@@ -51,13 +51,12 @@ const tcpAskClaim = 20 * time.Second
 // pathAsk is what a path change left to ask about the seats of one identity on
 // one relay.
 type pathAsk struct {
-	since    time.Time // when the path change was noted: an Allocate that began before it proves nothing
 	event    time.Time // the moment the seats were last known to be in use — what the hold and the points are measured from
 	next     int       // the next ask point not yet spent
 	outUntil time.Time // an ask is out until then; zero: none
-	lifted   bool      // the relay accepted an Allocate begun behind `since`: the hold is lifted
-	slot     int       // where the seats' credential sits, and
-	relay    string    // the relay they are on — for asking when the old sessions ended there (askDueLocked)
+	lifted   bool      // the relay accepted an Allocate begun behind the path change: the hold is lifted
+	closed   time.Time // the latest moment an allocation on these seats was GIVEN BACK — a close that reached the relay (releaseGivenBack)
+	refused  time.Time // the latest 486 on these seats inside the window: an Allocate that began before it lifts nothing
 }
 
 // seatsKeyLocked names whose seats on relay slot's credential stands for: in
@@ -93,35 +92,50 @@ func (cp *credPool) openPathAskLocked(slot int, relay string, event, now time.Ti
 	if relay == "" {
 		relay = cp.dialNowLocked(slot)
 	}
-	cp.pathAsks[cp.seatsKeyLocked(slot, cp.pool[slot].creds.Username, relay)] = &pathAsk{since: now, event: event, slot: slot, relay: relay}
+	cp.pathAsks[cp.seatsKeyLocked(slot, cp.pool[slot].creds.Username, relay)] = &pathAsk{event: event}
 }
 
 // askDueLocked: when st's next ask is due — its point behind the event, and
-// never sooner than seatCoolFor behind the END of the old sessions on those
-// seats. The first point is "the close reached the relay": the relay keeps a
-// deallocated seat for one second more (seatcool.go), and that second runs
-// from the CLOSE, which comes behind the path event by as long as the
-// sessions took to end — a second on a phone. Asked by the event's clock
-// alone, a close that came 1.3 s behind it was answered with a refusal, and
-// the next point is eight seconds on. Caller holds cp.mu; st.next is in range.
+// never sooner than seatCoolFor behind the latest CLOSE of an old session on
+// those seats. The first point is "the close reached the relay": the relay
+// keeps a deallocated seat for one second more (seatcool.go), and that second
+// runs from the close, which comes behind the path event by as long as the
+// sessions took to end — a second on a phone. 🚫 From the CLOSE itself
+// (pathAskNoteCloseLocked), never from the lease's end: a lease given back is
+// released seatCoolFor LATER already, and counted from there the second was
+// waited twice (a stand: all back at 3.8 s where 2.6 s was due). Caller holds
+// cp.mu; st.next is in range.
 func (cp *credPool) askDueLocked(st *pathAsk) time.Time {
 	due := st.event.Add(tcpAskPoints[st.next])
-	ended := cp.histLocked(st.slot, st.relay).lastUsedAt
-	if cp.mode == credCacheModeCookie {
-		ended = cp.relayUsedAt[st.relay] // the relay's own stamp: moved only by a lease that HELD a seat there (tcphold.go)
-	}
-	if cooled := ended.Add(seatCoolFor); ended.After(st.since) && cooled.After(due) {
+	if cooled := st.closed.Add(seatCoolFor); !st.closed.IsZero() && cooled.After(due) {
 		due = cooled
 	}
 	return due
 }
 
-// askChoiceLocked picks the seat connIdx may be handed as an ASK at `now`, and
-// takes the claim: a slot barred by a path change's hold ALONE, whose next ask
-// point is due and has no ask out. ok=false: none. Caller holds cp.mu.
-func (cp *credPool) askChoiceLocked(connIdx int, now time.Time) (slot int, addr string, ok bool) {
+// pathAskNoteCloseLocked: an allocation on creds at relay was given back at
+// `at` — its close reached the relay. Kept for the seats' ask, if a path
+// change left one. Caller holds cp.mu.
+func (cp *credPool) pathAskNoteCloseLocked(slot int, creds *TURNCreds, relay string, at time.Time) {
+	if creds == nil || len(cp.pathAsks) == 0 {
+		return
+	}
+	if st := cp.pathAsks[cp.seatsKeyLocked(slot, creds.Username, relay)]; st != nil && at.After(st.closed) {
+		st.closed = at
+	}
+}
+
+// askPeekLocked names the seat connIdx would be handed as an ASK at `now` —
+// a slot barred by a path change's hold ALONE, whose next ask is due and has
+// none out — and takes nothing: the one choice behind the hand-out's ask
+// (askChoiceLocked) and behind a waiter's look (lookForWaiterOn). 🚫 The two
+// must not differ: the bootstrap's conn 0 runs alone, and an ask its look does
+// not see is an ask nobody makes — with relay A refusing and relay B's seats
+// free, B was not dialled once in two minutes. ok=false: none. Caller holds
+// cp.mu.
+func (cp *credPool) askPeekLocked(connIdx int, now time.Time) (slot int, addr string, st *pathAsk, ok bool) {
 	if !cp.pauseAcquireUntil.IsZero() && now.Before(cp.pauseAcquireUntil) {
-		return -1, "", false
+		return -1, "", nil, false
 	}
 	for i := 0; i < cp.size && i < len(cp.pool); i++ {
 		e := cp.pool[i]
@@ -150,12 +164,22 @@ func (cp *credPool) askChoiceLocked(connIdx int, now time.Time) (slot int, addr 
 		if !cp.roomOnLocked(i, relay) {
 			continue
 		}
-		st.outUntil = now.Add(tcpAskClaim)
-		log.Printf("credpool: conn %d asks the relay for a seat a path change benched (slot %d, ask %d of %d, %s behind the change) — everything else is held",
-			connIdx, i, st.next+1, len(tcpAskPoints), now.Sub(st.event).Round(100*time.Millisecond))
-		return i, relay, true
+		return i, relay, st, true
 	}
-	return -1, "", false
+	return -1, "", nil, false
+}
+
+// askChoiceLocked is askPeekLocked with the CLAIM taken: the seat connIdx is
+// handed as an ask at `now`. Caller holds cp.mu.
+func (cp *credPool) askChoiceLocked(connIdx int, now time.Time) (slot int, addr string, ok bool) {
+	i, relay, st, ok := cp.askPeekLocked(connIdx, now)
+	if !ok {
+		return -1, "", false
+	}
+	st.outUntil = now.Add(tcpAskClaim)
+	log.Printf("credpool: conn %d asks the relay for a seat a path change benched (slot %d, ask %d of %d, %s behind the change) — everything else is held",
+		connIdx, i, st.next+1, len(tcpAskPoints), now.Sub(st.event).Round(100*time.Millisecond))
+	return i, relay, true
 }
 
 // askBehindPark is handOut's last word: a hand-out that ended in a park takes
@@ -181,7 +205,7 @@ func (cp *credPool) askBehindPark(connIdx int, addr string, creds *TURNCreds, sl
 }
 
 // pathAskAcceptedLocked: the relay accepted an Allocate on creds at relay that
-// began at start. Behind a path change's `since` that is the relay having let
+// began at start. Behind the latest path change that is the relay having let
 // the old seats go: the hold is lifted. Reports whether it was — the caller
 // wakes the parked. Caller holds cp.mu.
 func (cp *credPool) pathAskAcceptedLocked(slot int, creds *TURNCreds, relay string, start time.Time) bool {
@@ -189,7 +213,18 @@ func (cp *credPool) pathAskAcceptedLocked(slot int, creds *TURNCreds, relay stri
 		return false
 	}
 	st := cp.pathAsks[cp.seatsKeyLocked(slot, creds.Username, relay)]
-	if st == nil || st.lifted || !start.After(st.since) {
+	if st == nil || st.lifted {
+		return false
+	}
+	// An Allocate that began before the LATEST path change proves nothing —
+	// the one that benched these seats, or a newer one that passed the benched
+	// slots over: its relay answered on a network that is gone (the relay
+	// health refuses that answer by the same moment). Nor does one that began
+	// before the latest
+	// REFUSAL on these seats: the relay let some go, this Allocate took the
+	// last of them itself, and heard behind the 486 it lifted what the 486
+	// had put back — eight more connections sent into refusals.
+	if start.Before(cp.health.pathChangedAt) || !start.After(st.refused) {
 		return false
 	}
 	now := time.Now()
@@ -247,10 +282,14 @@ func (cp *credPool) pathAskRefusedLocked(slot int, relay string, now time.Time) 
 	if st == nil {
 		return time.Time{}
 	}
-	st.outUntil = time.Time{}
+	st.outUntil, st.refused = time.Time{}, now
 	for st.next < len(tcpAskPoints) && !now.Before(st.event.Add(tcpAskPoints[st.next])) {
 		st.next++
 	}
+	// The next ask's moment has moved — and the pool's wake with it: the
+	// connections parked behind this ask's claim were to be woken at the
+	// claim's end, twenty seconds on, past the ten-second point.
+	cp.armPathAskWakeLocked(now)
 	if !st.lifted {
 		return time.Time{}
 	}
@@ -261,16 +300,24 @@ func (cp *credPool) pathAskRefusedLocked(slot int, relay string, now time.Time) 
 // pathAskClaimEndsLocked: a 486 on slot's seats at relay that says nothing of
 // the old seats — it came inside the relay's second behind a seat this side
 // gave back (seatcool.go), which is refused whatever the old seats are. If an
-// ask was out there it is over; its point is NOT spent, and the next hand-out
-// that parks asks again. Seen on a stand: read as an answer never given, such
+// ask was out there, its point is NOT spent and its claim is cut to the end of
+// that second (`over`): the next hand-out that parks behind it asks again. Seen on a stand: read as an answer never given, such
 // a refusal left the claim standing its twenty seconds and the ten-second
 // point was asked at the twenty-second. Caller holds cp.mu.
-func (cp *credPool) pathAskClaimEndsLocked(slot int, relay string) {
+func (cp *credPool) pathAskClaimEndsLocked(slot int, relay string, over time.Time) {
 	if slot < 0 || slot >= len(cp.pool) || cp.pool[slot].creds == nil || len(cp.pathAsks) == 0 {
 		return
 	}
-	if st := cp.pathAsks[cp.seatsKeyLocked(slot, cp.pool[slot].creds.Username, relay)]; st != nil {
-		st.outUntil = time.Time{}
+	if st := cp.pathAsks[cp.seatsKeyLocked(slot, cp.pool[slot].creds.Username, relay)]; st != nil && !st.outUntil.IsZero() {
+		// `over` is where the pool stops COUNTING the given-back seat; a 486
+		// on the credential goes on being read as the relay's second to
+		// seatLagGrace behind the give-back. The claim stands to there — cut
+		// sooner, every parked connection asked in turn and each drew the
+		// same refusal (a stand: ten in a second) — and the parked, who were
+		// to be woken at the old claim's end, are woken then.
+		until := over.Add(seatLagGrace - seatCoolFor)
+		st.outUntil = until
+		cp.armHealthWakeLocked(until)
 	}
 }
 

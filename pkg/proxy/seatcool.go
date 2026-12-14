@@ -278,6 +278,7 @@ func (cp *credPool) releaseGivenBack(slot int, creds *TURNCreds, addr string, at
 	wait := at.Add(seatCoolFor).Sub(now)
 	cp.mu.Lock()
 	cp.noteGiveBackLocked(slot, creds, at)
+	cp.pathAskNoteCloseLocked(slot, creds, addr, at) // behind a path change: the close an ask of the relay waits its second from (pathask.go)
 	cp.seat.cooled++
 	say := wait > 0 && now.Sub(cp.seat.lastCooledLog) > 5*time.Second
 	if say {

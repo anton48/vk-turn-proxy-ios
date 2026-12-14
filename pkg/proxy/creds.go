@@ -3245,7 +3245,7 @@ func (cp *credPool) markSaturated(slot int, creds *TURNCreds, addr string) time.
 	// (seatcool.go).
 	if over, ok := cp.relaysSecondLocked(slot, creds, time.Now()); ok {
 		cp.noteRelaysSecondLocked(slot, over, time.Now())
-		cp.pathAskClaimEndsLocked(slot, addr) // if that was an ask of the relay (pathask.go): it is over, and its point is not spent
+		cp.pathAskClaimEndsLocked(slot, addr, over) // if that was an ask of the relay (pathask.go): it is over, and its point is not spent
 		return 0
 	}
 
