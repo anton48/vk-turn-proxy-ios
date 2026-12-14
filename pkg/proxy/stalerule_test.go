@@ -110,12 +110,14 @@ func TestASessionIsNotEndedForASilenceOlderThanItself(t *testing.T) {
 	s.p.lastRecvTime.Store(time.Now().Add(-200 * time.Second).Unix())
 	waitUntil(t, "a reader to end its session as stale, no session having been made since", 40*time.Second, func() bool { return stale() >= 1 })
 	// This wait ran out once in a full run (2026-12-14) and said only that it had:
-	// when it does, it says what the stand held — by counts, of fixed labels.
+	// when it does, it says what the stand held — the relay's own count of the
+	// Allocates it refused (one 486 is three lines of the log), and counts of
+	// fixed labels.
 	for deadline := time.Now().Add(20 * time.Second); s.p.activeConns.Load() != int32(connsPerSlot); time.Sleep(10 * time.Millisecond) {
 		if time.Now().After(deadline) {
 			held := say()
-			t.Fatalf("timed out waiting for ten sessions again: %d active; the log holds %d stale verdicts, %d sessions ended, %d allocations, %d × 486, %d sleeps behind short failures",
-				s.p.activeConns.Load(), stale(), strings.Count(held, "session ended"), strings.Count(held, "TURN relay allocated"), strings.Count(held, "486"), strings.Count(held, "consecutive short failures"))
+			t.Fatalf("timed out waiting for ten sessions again: %d active; the relay refused %d Allocates; the log holds %d stale verdicts, %d sessions ended, %d allocations, %d sleeps behind short failures",
+				s.p.activeConns.Load(), s.relay.refused.Load(), stale(), strings.Count(held, "session ended"), strings.Count(held, "TURN relay allocated"), strings.Count(held, "consecutive short failures"))
 		}
 	}
 }

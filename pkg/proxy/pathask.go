@@ -33,21 +33,25 @@ package proxy
 // seat the relay gave — and the second ask is still out. Taken for the
 // current ask's answer it handed a third one out beside it.
 //
-// And what the relay gives are allocations of the NEW network: when the path
-// changes again they are lost as the first ones were. A state on whose seats
-// anything was given (seated) is made anew by that change — the hold, the
-// window, the points — and one on which nothing was given is left as it
-// stands (MarkInUseSlotsForPathChange).
+// Three things are kept APART here, and each was once read off another:
 //
-// 🚫 One acceptance does NOT open the hold to everybody. The first cut did:
-// the relay lets the old connections go one by one, and behind an ask that
-// found ONE seat free nine parked connections dialled at once and drew nine
-// refusals (a phone, build 515, twice in two runs).
+//   - CONFIRMED USE (seatsGiven): the relay accepted an Allocate on these
+//     seats since the last path change. Those are allocations of the network
+//     that is up now; the next change loses them, and benches them — whatever
+//     stands on the slot already, and however lately their sessions ended.
+//     It has no window: read off the ask's state it ran out with that state's
+//     180 s, and sessions that died a moment before the event of a change
+//     three or five minutes behind the last went unbenched.
+//   - THE PATH'S HOLD: tcpLostPathHold behind the loss, with this file's asks.
+//   - A QUOTA COOLDOWN (quotaUntil): a real 486's — saturation. No ask
+//     overcomes it while it stands; where it ends is not a reason to take it
+//     for the hold. It does not stop a hold from being set beside it: nine
+//     allocations lost with ninety seconds of a cooldown left are held by the
+//     relay PAST the cooldown's end.
 //
-// 🚫 A pool with anything else to hand out never asks: the ask is made behind
-// a hand-out that ended in a park, nowhere else. 🚫 Never inside the pause
-// that follows a path event. 🚫 Never on a seat barred by more than the hold
-// (a real 486's cooldown, a cache file's clock): those end beyond the window.
+// A path event with nothing confirmed since the last one leaves the hold as it
+// stands — the same trouble reported twice must not keep moving it
+// (MarkInUseSlotsForPathChange).
 
 import (
 	"log"
@@ -77,7 +81,6 @@ type pathAsk struct {
 	open     bool      // the latest answer on these seats was an ACCEPTANCE — the point the ask was made at is still the current one, so the next ask is due at once; a refusal closes it and moves to the next point
 	closed   time.Time // the latest moment an allocation on these seats was GIVEN BACK — a close that reached the relay (releaseGivenBack)
 	refused  time.Time // the latest 486 on these seats inside the window: an Allocate that began before it opens nothing
-	seated   bool      // the relay has ACCEPTED an Allocate on these seats that began behind the event: allocations of this network stand there, and the next path change benches them anew (seatsGivenLocked)
 	outHand  uint64    // the stamp of the hand-out the ask that is out was made on (handOutLocked): the claim is THAT ask's, and an answer that names another hand-out leaves it standing
 }
 
@@ -179,7 +182,11 @@ func (cp *credPool) askPeekLocked(connIdx int, now time.Time) (slot int, addr st
 		if relay == "" || cp.override.unlimited(relay) || cp.health.isDead(relay) {
 			continue
 		}
-		st := cp.pathAsks[cp.seatsKeyLocked(i, e.creds.Username, relay)]
+		key := cp.seatsKeyLocked(i, e.creds.Username, relay)
+		if now.Before(cp.quotaUntil[key]) {
+			continue // a real 486's cooldown stands on these seats: no ask overcomes it, whatever hold stands beside it
+		}
+		st := cp.pathAsks[key]
 		if st == nil || now.Before(st.outUntil) || (!st.open && st.next >= len(tcpAskPoints)) { // (an open state asks on whatever the points say — askDueLocked)
 			continue
 		}
@@ -275,9 +282,6 @@ func (cp *credPool) pathAskAcceptedLocked(slot int, creds *TURNCreds, relay stri
 	if start.Before(cp.health.pathChangedAt) {
 		return false
 	}
-	// Whatever it says of the OLD seats, it is an allocation of this network
-	// on them: the next path change loses it as the last one lost the others.
-	st.seated = true
 	now := time.Now()
 	wasOut := now.Before(st.outUntil)
 	out := st.answered(hand, now)
@@ -350,26 +354,50 @@ func (cp *credPool) pathAskClaimEndsLocked(slot int, relay string, over time.Tim
 	}
 }
 
-// seatsGivenLocked: the seats (seatsKeyLocked) on which the relay has accepted
-// an Allocate since the path change that benched them, and whose window is
-// still open at now — read by the NEXT path change, before it makes any state
-// anew. 🚫 A state past its window says nothing: it lies there until the next
-// change sweeps it, and what bars its seats by then may be a REAL cooldown — a
-// 486 behind the window is saturation. Taken for seats given, such a slot got
-// a new state, and the ask's choice — to which a mark that ends inside the
-// window IS the path's hold — handed a seat out against 147 s of cooldown.
+// noteSeatsGivenLocked: the relay accepted an Allocate on creds at relay that
+// began at start — CONFIRMED USE of those seats on the network that is up
+// (an Allocate begun before the latest path change confirms nothing: its
+// relay answered on a network that is gone). Noted whether or not a path
+// change has left an ask's state there: the FIRST change of a session asks it
+// too. 🚫 Over TCP alone — over UDP a path change keeps the rule it had.
 // Caller holds cp.mu.
-func (cp *credPool) seatsGivenLocked(now time.Time) map[string]bool {
-	var given map[string]bool
-	for k, st := range cp.pathAsks {
-		if st.seated && now.Before(st.event.Add(tcpLostPathWindow)) {
-			if given == nil {
-				given = map[string]bool{}
-			}
-			given[k] = true
+func (cp *credPool) noteSeatsGivenLocked(slot int, creds *TURNCreds, relay string, start time.Time) {
+	if !cp.controlTCP || creds == nil || start.Before(cp.health.pathChangedAt) {
+		return
+	}
+	if cp.seatsGiven == nil {
+		cp.seatsGiven = map[string]bool{}
+	}
+	cp.seatsGiven[cp.seatsKeyLocked(slot, creds.Username, relay)] = true
+}
+
+// takeSeatsGivenLocked hands a path change the seats confirmed since the last
+// one, and forgets them: what is accepted from here on is confirmed against
+// THIS change. Caller holds cp.mu.
+func (cp *credPool) takeSeatsGivenLocked() map[string]bool {
+	given := cp.seatsGiven
+	cp.seatsGiven = nil
+	return given
+}
+
+// noteQuotaCooldownLocked: a 486 that IS saturation benched slot's credential
+// on relay until `until` — kept for those seats apart from whatever mark
+// stands on them, so that an ask of the relay can tell it from the path's
+// hold (askPeekLocked — its one reader; over UDP nobody asks). creds is the
+// credential the slot holds (markSaturatedAt has checked). Caller holds cp.mu.
+func (cp *credPool) noteQuotaCooldownLocked(slot int, creds *TURNCreds, relay string, until time.Time) {
+	now := time.Now()
+	for k, t := range cp.quotaUntil {
+		if !now.Before(t) {
+			delete(cp.quotaUntil, k)
 		}
 	}
-	return given
+	if cp.quotaUntil == nil {
+		cp.quotaUntil = map[string]time.Time{}
+	}
+	if k := cp.seatsKeyLocked(slot, creds.Username, relay); until.After(cp.quotaUntil[k]) {
+		cp.quotaUntil[k] = until
+	}
 }
 
 // armPathAskWakeLocked arms the pool's wake for the nearest moment behind

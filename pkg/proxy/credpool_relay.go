@@ -490,6 +490,7 @@ func (cp *credPool) noteAllocatedAt(slot int, creds *TURNCreds, addr string, sta
 	}
 	cp.noteAllocated(slot, creds)
 	cp.mu.Lock()
+	cp.noteSeatsGivenLocked(slot, creds, addr, start)                  // confirmed use: the next path change benches these seats (pathask.go)
 	lifted := cp.pathAskAcceptedLocked(slot, creds, addr, start, hand) // behind a path change: the relay has let the old seats go (pathask.go)
 	before := cp.deadAddrsLocked()
 	cp.health.answered(addr, start)

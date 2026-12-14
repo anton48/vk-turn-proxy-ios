@@ -1249,6 +1249,13 @@ type credPool struct {
 	// pathAsks (TCP): what a path change left to ask the relay about the seats
 	// it benched, by their owner on a relay (pathask.go).
 	pathAsks map[string]*pathAsk
+	// seatsGiven (TCP): the seats — keyed as pathAsks — on which the relay has
+	// accepted an Allocate since the last path change: CONFIRMED USE, taken by
+	// the next change (pathask.go). No window, no ask state needed.
+	seatsGiven map[string]bool
+	// quotaUntil (TCP): seats → the end of a REAL 486's cooldown on them, kept
+	// apart from the marks so that an ask can tell it from the path's hold.
+	quotaUntil map[string]time.Time
 	// relayBenchUntil (cookie mode, TCP): relay → the bench a 486 inside that
 	// window left; relaySeated: relay → an allocation was accepted there since
 	// its clock last moved (tcphold.go).
@@ -3316,6 +3323,7 @@ func (cp *credPool) markSaturatedAt(slot int, creds *TURNCreds, addr string, sta
 
 	cp.applySaturationLocked(slot, addr, cooldown, reason)
 	cp.noteRelayRefusedLocked(slot, addr, time.Now(), cooldown) // cookie mode over TCP: the cooldown is the relay's too (tcphold.go)
+	cp.noteQuotaCooldownLocked(slot, creds, addr, time.Now().Add(cooldown)) // and no ask of the relay overcomes it: kept apart from the mark (pathask.go)
 	return cooldown
 }
 
@@ -3427,9 +3435,9 @@ func (cp *credPool) MarkInUseSlotsForPathChange() {
 	// identity with no allocation at the relay — nothing there to bench.
 	live := len(cp.holders) > 0
 	// given: the seats on which the relay has accepted an Allocate since the
-	// path change that benched them, that change's window still open
-	// (pathask.go) — read before any state is made anew below.
-	given := cp.seatsGivenLocked(now)
+	// last path change — confirmed use (pathask.go). Taken: what is accepted
+	// from here on is confirmed against this change.
+	given := cp.takeSeatsGivenLocked()
 	for slot := 0; slot < cp.size && slot < len(cp.pool); slot++ {
 		e := cp.pool[slot]
 		// Skip empty/never-filled slots (no creds, no VK state)
@@ -3453,16 +3461,21 @@ func (cp *credPool) MarkInUseSlotsForPathChange() {
 				continue
 			}
 			h := cp.histLocked(slot, relay)
-			// Seats the relay has GIVEN since the path change that benched them
-			// are allocations of the network that has just gone. The hold that
-			// stands on them is the PREVIOUS change's and says nothing of these:
-			// they are benched anew, with a window and asks of their own. Passed
-			// over as "benched already" — an accepted ask no longer drops the
-			// mark — the old hold ran out 49 s behind the second of a phone's
-			// two changes (81 s apart) and every seat was handed out at once;
-			// its window closed 99 s behind it, a 486 after that was eleven
-			// minutes of bench; and the first refused ask, 111 s behind the OLD
-			// event, had every ask point behind it.
+			// Seats the relay has GIVEN since the last path change are
+			// allocations of the network that has just gone, and they are
+			// benched — a hold, a window and asks of their own — WHATEVER stands
+			// on the slot:
+			//   - the previous change's hold says nothing of them (an accepted
+			//     ask does not drop it: passed over as "benched already", it ran
+			//     out 49 s behind the second of a phone's two changes and every
+			//     seat was handed out at once);
+			//   - nor does a real 486's cooldown: with ninety seconds of it left
+			//     the nine allocations lost are held by the relay past its end
+			//     (the hold is set beside it — never shortening it — and no ask
+			//     overcomes the cooldown: quotaUntil);
+			//   - nor a last use under two seconds old (below): that filter is
+			//     for acquire-and-fail cycles of a path already gone, and these
+			//     seats the relay ACCEPTED.
 			// 🚫 Only behind seats GIVEN: the same trouble reported twice, with
 			// nothing allocated in between, leaves the hold as it stands — moved
 			// at every event, it would never run out.
