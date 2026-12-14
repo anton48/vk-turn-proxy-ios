@@ -149,6 +149,22 @@ func (cp *credPool) askDueLocked(st *pathAsk) time.Time {
 	return due
 }
 
+// askReadyAtLocked: the earliest moment an ask may be handed for st's seats
+// (key), a claim aside — its due moment, and not before a real 486's cooldown
+// on those seats is over: no ask overcomes one. 🚫 The ONE answer, behind the
+// ask's choice (askPeekLocked) and behind the wake for the parked
+// (armPathAskWakeLocked): a bar the choice knew and the wake did not left a
+// parked connection asleep past the cooldown's end — the hold set beside the
+// cooldown replaces the cooldown's own timer — to the end of the hold.
+// Caller holds cp.mu; st.next is in range unless st is open.
+func (cp *credPool) askReadyAtLocked(key string, st *pathAsk) time.Time {
+	ready := cp.askDueLocked(st)
+	if until := cp.quotaUntil[key]; until.After(ready) {
+		ready = until
+	}
+	return ready
+}
+
 // pathAskNoteCloseLocked: an allocation on creds at relay was given back at
 // `at` — its close reached the relay. Kept for the seats' ask, if a path
 // change left one. Caller holds cp.mu.
@@ -183,16 +199,13 @@ func (cp *credPool) askPeekLocked(connIdx int, now time.Time) (slot int, addr st
 			continue
 		}
 		key := cp.seatsKeyLocked(i, e.creds.Username, relay)
-		if now.Before(cp.quotaUntil[key]) {
-			continue // a real 486's cooldown stands on these seats: no ask overcomes it, whatever hold stands beside it
-		}
 		st := cp.pathAsks[key]
 		if st == nil || now.Before(st.outUntil) || (!st.open && st.next >= len(tcpAskPoints)) { // (an open state asks on whatever the points say — askDueLocked)
 			continue
 		}
 		bound := st.event.Add(tcpLostPathWindow)
-		if now.Before(cp.askDueLocked(st)) || !now.Before(bound) {
-			continue
+		if now.Before(cp.askReadyAtLocked(key, st)) || !now.Before(bound) {
+			continue // not due yet, or a real 486's cooldown stands on these seats — whatever hold stands beside it
 		}
 		clock, mark := cp.clockLocked(i, relay), cp.markLocked(i, relay)
 		if !now.Before(clock) && !now.Before(mark) {
@@ -402,8 +415,8 @@ func (cp *credPool) noteQuotaCooldownLocked(slot int, creds *TURNCreds, relay st
 
 // armPathAskWakeLocked arms the pool's wake for the nearest moment behind
 // `asked` at which a parked connection may be handed an ask: the end of the
-// claim of an ask that is out, else the next ask's moment.
-// Caller holds cp.mu.
+// claim of an ask that is out, else the moment the next ask may be handed
+// (askReadyAtLocked — the choice's own answer). Caller holds cp.mu.
 func (cp *credPool) armPathAskWakeLocked(asked time.Time) {
 	var next time.Time
 	nearer := func(t time.Time) {
@@ -411,14 +424,17 @@ func (cp *credPool) armPathAskWakeLocked(asked time.Time) {
 			next = t
 		}
 	}
-	for _, st := range cp.pathAsks {
-		if !asked.Before(st.event.Add(tcpLostPathWindow)) {
+	for key, st := range cp.pathAsks {
+		bound := st.event.Add(tcpLostPathWindow)
+		if !asked.Before(bound) {
 			continue
 		}
 		if st.outUntil.After(asked) {
 			nearer(st.outUntil)
 		} else if st.open || st.next < len(tcpAskPoints) {
-			nearer(cp.askDueLocked(st))
+			if ready := cp.askReadyAtLocked(key, st); ready.Before(bound) { // (past the window no ask is handed: nothing to wake for)
+				nearer(ready)
+			}
 		}
 	}
 	cp.armHealthWakeLocked(next) // the zero time: nothing due, nothing armed

@@ -1690,3 +1690,65 @@ func TestAQuotaCooldownsRecordIsNeverShortened(t *testing.T) {
 		t.Fatalf("a record that had run out was kept: %d entries", len(cp.quotaUntil))
 	}
 }
+
+// cooldownThenPathChange: nine allocations work on one relay, a tenth is
+// refused (saturation), and with `left` of that cooldown to run the path
+// changes and the nine sessions end. Returns the pool three seconds behind the
+// change — the pause over, the first ask point behind.
+func cooldownThenPathChange(t *testing.T, left time.Duration) (*credPool, string) {
+	t.Helper()
+	cp, nine := freshSeats(t, true, connsPerSlot-1, true)
+	relay := nine[0].addr
+	addr, creds, slot, err := cp.get(9, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cd := cp.markSaturatedAt(slot, creds, addr, time.Now(), cp.handStampOf(9))
+	cp.release(slot, creds, addr)
+	if cd < 10*time.Minute {
+		t.Fatalf("the fixture's 486 with nine seats held benched the slot for %v, want eleven minutes", cd.Round(time.Second))
+	}
+	rewind(cp, cd-left)
+	cp.MarkInUseSlotsForPathChange()
+	for _, l := range nine {
+		cp.release(l.slot, l.creds, l.addr)
+	}
+	rewind(cp, 3*time.Second)
+	return cp, relay
+}
+
+// The cooldown's end is a moment an ask becomes possible — and the parked are
+// woken AT it. The ask's choice knew of the cooldown and the wake did not: the
+// hold set beside the cooldown had replaced the cooldown's own timer, a
+// connection that parked at the third second was to be woken at the hold's
+// end, and the seat the relay may have let go by the 90th second waited there
+// unasked. (The test of the two bars side by side asked at the 91st second
+// itself, and so saw nothing.)
+func TestAParkedConnectionIsWokenWhenACooldownEndsUnderThePathsHold(t *testing.T) {
+	cp, relay := cooldownThenPathChange(t, 90*time.Second)
+	if a, _, _, err := cp.get(20, false); err == nil {
+		t.Fatalf("a seat was handed out (%s) against a real cooldown", label(a))
+	}
+	cp.mu.Lock()
+	wakeAt := cp.healthWakeAt
+	cp.mu.Unlock()
+	if in := time.Until(wakeAt); wakeAt.IsZero() || in < 80*time.Second || in > 88*time.Second {
+		t.Fatalf("the parked connection's wake is %v away (zero=%v) — want the cooldown's end, 87 s on: relay %s may be asked then", in.Round(time.Second), wakeAt.IsZero(), label(relay))
+	}
+}
+
+// …and a cooldown that ends PAST the path's window is no moment for an ask:
+// the wake for asks arms nothing there.
+func TestTheAsksWakeArmsNothingForACooldownThatOutlivesTheWindow(t *testing.T) {
+	cp, _ := cooldownThenPathChange(t, 300*time.Second)
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	if cp.healthTimer != nil {
+		cp.healthTimer.Stop()
+	}
+	cp.healthTimer, cp.healthWakeAt = nil, time.Time{}
+	cp.armPathAskWakeLocked(time.Now())
+	if !cp.healthWakeAt.IsZero() {
+		t.Fatalf("the asks' wake is armed %v on — no ask can be handed there: the window closes first", time.Until(cp.healthWakeAt).Round(time.Second))
+	}
+}
