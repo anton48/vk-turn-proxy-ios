@@ -252,9 +252,10 @@ func (p *CredPool) MarkSaturated(slot int, creds *TURNCreds, addr string) time.D
 
 // MarkSaturatedAt is MarkSaturated with the moment the refused Allocate BEGAN:
 // a 486 for an Allocate begun before the latest path change is counted and
-// changes nothing (markSaturatedAt).
-func (p *CredPool) MarkSaturatedAt(slot int, creds *TURNCreds, addr string, start time.Time) time.Duration {
-	return p.cp.markSaturatedAt(slot, creds, addr, start)
+// changes nothing (markSaturatedAt). hand is the stamp of the hand-out the
+// Allocate was made on (HandStamp, read right behind Acquire; 0: not named).
+func (p *CredPool) MarkSaturatedAt(slot int, creds *TURNCreds, addr string, start time.Time, hand uint64) time.Duration {
+	return p.cp.markSaturatedAt(slot, creds, addr, start, hand)
 }
 
 // NoteAllocated reports that the relay ACCEPTED an allocation on creds, the
@@ -267,9 +268,10 @@ func (p *CredPool) NoteAllocated(slot int, creds *TURNCreds) { p.cp.noteAllocate
 // NoteAllocatedAt is NoteAllocated with the relay that answered and when the
 // attempt began: the relay health's evidence that the network works and that
 // addr is alive (an attempt begun before the last path change is no evidence),
-// and the host RelayIP reports from now on (relayhealth.go).
-func (p *CredPool) NoteAllocatedAt(slot int, creds *TURNCreds, addr string, start time.Time) {
-	p.cp.noteAllocatedAt(slot, creds, addr, start)
+// and the host RelayIP reports from now on (relayhealth.go). hand is the
+// stamp of the hand-out the Allocate was made on (HandStamp; 0: not named).
+func (p *CredPool) NoteAllocatedAt(slot int, creds *TURNCreds, addr string, start time.Time, hand uint64) {
+	p.cp.noteAllocatedAt(slot, creds, addr, start, hand)
 	if host, ok := relayHostToPublish(addr); ok { // an IP or nothing (#105)
 		p.relayIP.Store(host)
 	}

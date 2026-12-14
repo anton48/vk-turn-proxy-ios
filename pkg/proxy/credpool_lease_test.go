@@ -301,8 +301,9 @@ func TestEveryLeaseHolderNamesItsCredential(t *testing.T) {
 		}
 	}
 	// …and when its Allocate began: the SRTP session's own start, the relay
-	// leg's in the two sessions that run one (markSaturatedAt orders a 486 by it).
-	for call, want := range map[string]int{"markSaturatedAt(credSlot, creds, turnAddr, sessStart)": 1, "markSaturatedAt(credSlot, creds, turnAddr, legStart)": 2} {
+	// leg's in the two sessions that run one (markSaturatedAt orders a 486 by it)
+	// — and on which hand-out: the session's own generation.
+	for call, want := range map[string]int{"markSaturatedAt(credSlot, creds, turnAddr, sessStart, sessGen)": 1, "markSaturatedAt(credSlot, creds, turnAddr, legStart, sessGen)": 2} {
 		if n := strings.Count(proxySrc, call); n != want {
 			t.Errorf("proxy.go: %d × %s, want %d — a 486 names the relay it came from and when its Allocate began", n, call, want)
 		}
@@ -313,7 +314,7 @@ func TestEveryLeaseHolderNamesItsCredential(t *testing.T) {
 	if n := strings.Count(proxySrc, "invalidateEntry(credSlot, creds)"); n != 3 {
 		t.Errorf("proxy.go: %d invalidateEntry(credSlot, creds) calls, want 3", n)
 	}
-	for _, call := range []string{"a.pool.Release(slot, creds, addr)", "a.pool.MarkSaturatedAt(slot, creds, addr, attempt)", "a.pool.InvalidateSlot(slot, creds)", "a.refused(workerID, idx, slot, creds, addr, began, err)"} {
+	for _, call := range []string{"a.pool.Release(slot, creds, addr)", "a.pool.MarkSaturatedAt(slot, creds, addr, attempt, stamp)", "a.pool.NoteAllocatedAt(slot, creds, addr, began, stamp)", "a.pool.InvalidateSlot(slot, creds)", "a.refused(workerID, idx, slot, stamp, creds, addr, began, err)"} {
 		if !strings.Contains(bridge, call) {
 			t.Errorf("csqtt_bridge.go lacks %q — the adapter must hand the leased credential on", call)
 		}

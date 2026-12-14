@@ -123,7 +123,7 @@ func TestAnUnansweredRelayMovesTheConnectionOnAndIsMarkedByEvidence(t *testing.T
 		t.Fatalf("a connection with no failure of its own dials %q, want %q", addr, relayA)
 	}
 	// B answers: A, unanswered since before that answer, is marked now.
-	cp.noteAllocatedAt(slot, creds, relayB, time.Now())
+	cp.noteAllocatedAt(slot, creds, relayB, time.Now(), 0)
 	if !cp.health.isDead(relayA) || cp.health.isDead(relayB) {
 		t.Fatalf("after B answered: A dead %v (want true), B dead %v (want false)", cp.health.isDead(relayA), cp.health.isDead(relayB))
 	}
@@ -159,7 +159,7 @@ func TestAnUnansweredRelayIsMarkedOnlyWithEvidenceInsideTheWindow(t *testing.T) 
 func TestAPathChangeClearsTheRelayMarks(t *testing.T) {
 	cp, _, _ := relayPool(t, "", relayA, relayB)
 	_, creds, slot := mustGet(t, cp, 0)
-	cp.noteAllocatedAt(slot, creds, relayB, time.Now())
+	cp.noteAllocatedAt(slot, creds, relayB, time.Now(), 0)
 	cp.noteRelayUnanswered(1, slot, creds, relayA, time.Now())
 	if !cp.health.isDead(relayA) {
 		t.Fatal("precondition: A marked")
@@ -844,7 +844,7 @@ func TestALateFailureBehindARelaysOwnAnswerLeavesTheRelayStanding(t *testing.T) 
 		t.Fatalf("precondition: conn 0 dials %q, want A", addr)
 	}
 	begun := time.Now().Add(-5 * time.Second)
-	cp.noteAllocatedAt(slot, creds, relayA, time.Now())
+	cp.noteAllocatedAt(slot, creds, relayA, time.Now(), 0)
 	cp.noteRelayUnanswered(1, slot, creds, relayA, begun)
 	if cp.health.isDead(relayA) {
 		t.Fatal("a failure begun before A's own answer marked A")

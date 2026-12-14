@@ -2854,9 +2854,11 @@ func (p *Proxy) relayUnanswered(connIdx, slot int, generation uint64, creds *TUR
 
 // relayAllocatedAt: the relay at turnAddr accepted the credential — the pool's
 // quota mark and the relay health's evidence, and the host the app's next
-// connect names as serverAddress (TURNServerIP).
-func (p *Proxy) relayAllocatedAt(slot int, creds *TURNCreds, turnAddr string, attempt time.Time) {
-	p.credPool.noteAllocatedAt(slot, creds, turnAddr, attempt)
+// connect names as serverAddress (TURNServerIP). generation is the session's
+// own hand-out stamp, as in relayUnanswered: the pool's ask of the relay is
+// answered by the hand-out it was made on (pathask.go).
+func (p *Proxy) relayAllocatedAt(slot int, creds *TURNCreds, turnAddr string, attempt time.Time, generation uint64) {
+	p.credPool.noteAllocatedAt(slot, creds, turnAddr, attempt, generation)
 	if host, ok := relayHostToPublish(turnAddr); ok { // an IP or nothing: iOS refuses a name as the tunnel's address (#105)
 		p.turnServerIP.Store(host)
 	}
@@ -2982,7 +2984,7 @@ func (p *Proxy) runDTLSSession(sessCtx context.Context, linkID string, readyCh c
 					// path-change like vpn.wifi-lte-wifi.1.log). It logs
 					// its own decision; here we only log the proxy-side
 					// context (which conn, which slot).
-					cooldown := p.credPool.markSaturatedAt(credSlot, creds, turnAddr, legStart)
+					cooldown := p.credPool.markSaturatedAt(credSlot, creds, turnAddr, legStart, sessGen)
 					log.Printf("proxy: [conn %d] TURN allocate quota error (486) on slot %d (cooldown %s)",
 						connIdx, credSlot, cooldown.Round(time.Second))
 				} else if isAuthError(turnErr) {
@@ -3673,7 +3675,7 @@ func (p *Proxy) runWrapASession(sessCtx context.Context, linkID string, readyCh 
 				// Mirror runDTLSSession's error attribution so quota / auth
 				// failures land on the slot that actually carried the cred.
 				if isQuotaError(turnErr) {
-					cooldown := p.credPool.markSaturatedAt(credSlot, creds, turnAddr, legStart)
+					cooldown := p.credPool.markSaturatedAt(credSlot, creds, turnAddr, legStart, sessGen)
 					log.Printf("proxy: [conn %d] WRAP-A TURN allocate quota error (486) on slot %d (cooldown %s)",
 						connIdx, credSlot, cooldown.Round(time.Second))
 				} else if isAuthError(turnErr) {
@@ -4006,7 +4008,7 @@ func (p *Proxy) runTURN(ctx context.Context, turnAddr string, creds *TURNCreds, 
 	// while the relay's answer was in flight, and a late success of the old
 	// credential must not certify the new one (quotabreaker.go; builds 391
 	// and 392, both caught on the user's control stand).
-	p.relayAllocatedAt(slotIdx, creds, turnAddr, attempt)
+	p.relayAllocatedAt(slotIdx, creds, turnAddr, attempt, generation)
 	if p.directMode() {
 		// The direct session has nothing above the relay: the allocation is the
 		// session coming up — the retry floor's evidence that the network works
@@ -5874,7 +5876,7 @@ func (p *Proxy) runSRTPSession(sessCtx context.Context, linkID string, readyCh c
 		// Mirror runDTLSSession's error attribution so quota / auth
 		// failures land on the correct slot.
 		if isQuotaError(err) {
-			cooldown := p.credPool.markSaturatedAt(credSlot, creds, turnAddr, sessStart)
+			cooldown := p.credPool.markSaturatedAt(credSlot, creds, turnAddr, sessStart, sessGen)
 			log.Printf("proxy: [conn %d] SRTP TURN allocate quota error (486) on slot %d (cooldown %s)",
 				connIdx, credSlot, cooldown.Round(time.Second))
 		} else if isAuthError(err) {
@@ -6305,7 +6307,7 @@ func (p *Proxy) setupSRTPSession(ctx context.Context, turnAddr string, creds *TU
 	// and the SRTP handshake — the mark means the allocation, not the
 	// session, and names the credential, not the slot (quotabreaker.go; see
 	// runTURN).
-	p.relayAllocatedAt(credSlot, creds, turnAddr, attempt)
+	p.relayAllocatedAt(credSlot, creds, turnAddr, attempt, generation)
 	allocDur := time.Since(allocStart)
 	// Surface the TURN-allocate roundtrip to the UI / Stats endpoint
 	// — same field runDTLSSession populates at proxy.go:2706, so the

@@ -814,7 +814,7 @@ func TestASilentRelayWithoutAQuotaIsPassedUntilItAnswers(t *testing.T) {
 		t.Fatalf("mints %d — the ready credential has room on VK's relay", mints.Load())
 	}
 	// VK's relay answers: the evidence — O is marked now.
-	cp.noteAllocatedAt(0, held[0], where[0], time.Now())
+	cp.noteAllocatedAt(0, held[0], where[0], time.Now(), 0)
 	if !cp.health.isDead(relayO) {
 		t.Fatalf("O not marked after VK's relay answered")
 	}
@@ -889,7 +889,7 @@ func TestCookieModeASilentRelayWithoutAQuotaIsPassedUntilItAnswers(t *testing.T)
 	if len(perSlot) != 6 || perSlot[0] != 0 {
 		t.Fatalf("with the own relay silent the sixty sat on slots %v — want ten on each of the six VK slots, none on O", perSlot)
 	}
-	cp.noteAllocatedAt(firstSlot, first, firstAddr, time.Now())
+	cp.noteAllocatedAt(firstSlot, first, firstAddr, time.Now(), 0)
 	if !cp.health.isDead(relayO) {
 		t.Fatalf("O not marked after a VK relay answered")
 	}
@@ -934,7 +934,7 @@ func TestCookieModeASilentRelayWithoutAQuotaIsNotTakenFirst(t *testing.T) {
 		t.Fatalf("conn 0 with O silent under a fixed list: %q on slot %d — want the other entry's slot, its relay untried", addr, slot)
 	}
 	// E's answer is the evidence: O marked; conn 0 stays on E.
-	cp.noteAllocatedAt(1, c0, relayE, time.Now())
+	cp.noteAllocatedAt(1, c0, relayE, time.Now(), 0)
 	if !cp.health.isDead(relayO) {
 		t.Fatalf("O not marked after E answered")
 	}
@@ -975,7 +975,7 @@ func TestCookieModeASilentRelayWithoutAQuotaIsNotTakenFirst(t *testing.T) {
 	if slot != 1 || addr != relayE {
 		t.Fatalf("conn 0: %q on slot %d — want E's slot", addr, slot)
 	}
-	cp2.noteAllocatedAt(1, c, relayE, time.Now())
+	cp2.noteAllocatedAt(1, c, relayE, time.Now(), 0)
 	if !cp2.health.isDead(relayO) {
 		t.Fatalf("O not marked after E answered")
 	}

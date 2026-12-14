@@ -228,7 +228,7 @@ func TestAnEstablishedSessionOfTheSecondOwnerClearsTheMark(t *testing.T) {
 	if stamp == 0 || pool.HandStamp(7) != 0 {
 		t.Fatalf("the hand-out's stamp is %d, a connection never handed anything has %d", stamp, pool.HandStamp(7))
 	}
-	cp.noteAllocatedAt(slot, creds, relayA, *clock)
+	cp.noteAllocatedAt(slot, creds, relayA, *clock, 0)
 	if !cp.health.isPeerFailed(relayA) {
 		t.Fatal("an accepted allocation cleared the mark — the relay that refused the permission had accepted the allocation too")
 	}

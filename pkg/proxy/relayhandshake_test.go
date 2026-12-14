@@ -45,7 +45,7 @@ func TestPeerHandshakeMarkRequiresSuccessBeforeRetry(t *testing.T) {
 				failed()
 			} else {
 				failed()
-				cp.noteAllocatedAt(slotB, credsB, relayB, success.started)
+				cp.noteAllocatedAt(slotB, credsB, relayB, success.started, 0)
 				if cp.health.isDead(relayA) {
 					t.Fatal("an Allocate reply became peer reachability evidence")
 				}
@@ -75,7 +75,7 @@ func TestPeerHandshakeMarkRequiresSuccessBeforeRetry(t *testing.T) {
 			if !cp.health.isDead(relayA) || cp.health.isDead(relayB) || cp.peerMarks != 1 || cp.peerTimeouts != 1 {
 				t.Fatal("overlapping peer success did not produce one global mark")
 			}
-			cp.noteAllocatedAt(slotA, credsA, relayA, failure.started)
+			cp.noteAllocatedAt(slotA, credsA, relayA, failure.started, 0)
 			if !cp.health.isDead(relayA) {
 				t.Fatal("successful Allocate cleared a peer-handshake mark")
 			}
@@ -296,7 +296,7 @@ func TestPeerHandshakeMarkOverridesCookieAndUnlimitedPriorities(t *testing.T) {
 				}
 				cp.notePeerHandshakeResult(context.Background(), conn, cp.handStampOf(conn), addr, success, nil, nil)
 				cp.release(slot, creds, "")
-				cp.noteAllocatedAt(slotA, credsA, relayA, failure.started)
+				cp.noteAllocatedAt(slotA, credsA, relayA, failure.started, 0)
 				if !cp.health.isDead(relayA) || cp.peerMarks != 1 {
 					t.Fatal("a new session or Allocate reply reset the global peer mark")
 				}

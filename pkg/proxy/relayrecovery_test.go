@@ -37,7 +37,7 @@ func TestPeerRelayRecoveryUsesBackoffAndRequiresPeerSuccess(t *testing.T) {
 				t.Fatal("peeking did not select the due probe or consumed it")
 			}
 			probeCreds, probeSlot := get(1, relayA)
-			cp.noteAllocatedAt(probeSlot, probeCreds, relayA, *clock)
+			cp.noteAllocatedAt(probeSlot, probeCreds, relayA, *clock, 0)
 			before := cp.slotAvailableChannel()
 			otherCreds, otherSlot := get(2, relayB)
 			cp.release(otherSlot, otherCreds, relayB)

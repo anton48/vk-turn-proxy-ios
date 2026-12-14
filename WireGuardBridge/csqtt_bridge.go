@@ -383,12 +383,12 @@ func (a *csqttPoolAdapter) creds(ctx context.Context, workerID int) (csqtt.Crede
 						}
 					})
 				},
-				Failed: func(err error, began time.Time) { a.refused(workerID, idx, slot, creds, addr, began, err) },
+				Failed: func(err error, began time.Time) { a.refused(workerID, idx, slot, stamp, creds, addr, began, err) },
 				Allocated: func(began time.Time) {
 					madeAt.Store(a.wallNow().UnixNano())
 					dialBegan.Store(began.UnixNano())
 					allocated.Store(true)
-					a.pool.NoteAllocatedAt(slot, creds, addr, began)
+					a.pool.NoteAllocatedAt(slot, creds, addr, began, stamp)
 				},
 				OutOfReach: func(why string) { outOfReach.Store(&why) },
 				// The session is up: the server answered through this relay. A
@@ -425,7 +425,7 @@ func (a *csqttPoolAdapter) creds(ctx context.Context, workerID int) (csqtt.Crede
 // exhausted credential back to the same worker on every retry — its slot
 // selection cannot act on what it is not told (the user's review,
 // 2026-09-06: two 486s, one mint, zero saturated slots).
-func (a *csqttPoolAdapter) refused(workerID, connIdx, slot int, creds *proxy.TURNCreds, addr string, attempt time.Time, err error) {
+func (a *csqttPoolAdapter) refused(workerID, connIdx, slot int, stamp uint64, creds *proxy.TURNCreds, addr string, attempt time.Time, err error) {
 	switch {
 	case proxy.IsRelayUnanswered(err):
 		a.pool.NoteRelayUnanswered(connIdx, slot, creds, addr, attempt, err)
@@ -437,7 +437,7 @@ func (a *csqttPoolAdapter) refused(workerID, connIdx, slot int, creds *proxy.TUR
 		// on the permission is no dead credential.
 		a.pool.NotePeerRefused(connIdx, addr, attempt)
 	case proxy.IsQuotaError(err):
-		cd := a.pool.MarkSaturatedAt(slot, creds, addr, attempt) // ordered by when the worker's dial began: the old network's 486 changes nothing
+		cd := a.pool.MarkSaturatedAt(slot, creds, addr, attempt, stamp) // ordered by when the worker's dial began (the old network's 486 changes nothing), and the lease's own hand-out named
 		log.Printf("csqtt: worker %d: TURN allocate quota error (486) on slot %d (cooldown %s) — the next credential comes from another slot",
 			workerID, slot, cd.Round(time.Second))
 	case proxy.IsAuthError(err):

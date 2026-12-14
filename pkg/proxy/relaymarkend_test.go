@@ -129,7 +129,7 @@ func TestAMarkFiresTheHookOncePerRelayOutsideTheLock(t *testing.T) {
 		t.Fatalf("an unmarked relay fired the hook: %v", got)
 	}
 	addr, creds, slot := mustGet(t, cp, 4)
-	bounded("noteAllocatedAt", func() { cp.noteAllocatedAt(slot, creds, addr, time.Time{}) })
+	bounded("noteAllocatedAt", func() { cp.noteAllocatedAt(slot, creds, addr, time.Time{}, 0) })
 	if strings.Join(got, ",") != relayC {
 		t.Fatalf("after another relay's answer the hook saw %v, want %s once", got, relayC)
 	}
@@ -282,7 +282,7 @@ func TestTheNoticeCarriesTheStampReadAtTheMark(t *testing.T) {
 	if got := cp.handStampOf(3); got != 12 {
 		t.Fatalf("the hand-out's stamp is %d, want 12", got)
 	}
-	cp.noteAllocatedAt(slot, creds, addr, time.Time{})
+	cp.noteAllocatedAt(slot, creds, addr, time.Time{}, 0)
 	if s := take("neighbour"); s != 12 {
 		t.Fatalf("the neighbour's notice carries stamp %d, want 12 (the hand-out before it)", s)
 	}

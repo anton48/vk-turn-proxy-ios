@@ -481,14 +481,16 @@ func (cp *credPool) fireRelayMarked(addrs []string, stamp uint64) {
 // noteAllocatedAt: the relay at addr accepted slot's credential — the pool's
 // quota bookkeeping (noteAllocated) and the health's evidence: the address
 // is alive, the network works, and every address left unanswered since the
-// previous answer is marked now.
-func (cp *credPool) noteAllocatedAt(slot int, creds *TURNCreds, addr string, start time.Time) {
+// previous answer is marked now. hand is the stamp of the hand-out the
+// Allocate was made on (0: the caller names none): an ask of the relay is
+// answered by its own acceptance (pathask.go).
+func (cp *credPool) noteAllocatedAt(slot int, creds *TURNCreds, addr string, start time.Time, hand uint64) {
 	if cp == nil {
 		return
 	}
 	cp.noteAllocated(slot, creds)
 	cp.mu.Lock()
-	lifted := cp.pathAskAcceptedLocked(slot, creds, addr, start) // behind a path change: the relay has let the old seats go (pathask.go)
+	lifted := cp.pathAskAcceptedLocked(slot, creds, addr, start, hand) // behind a path change: the relay has let the old seats go (pathask.go)
 	before := cp.deadAddrsLocked()
 	cp.health.answered(addr, start)
 	newly := cp.newlyDeadLocked(before)

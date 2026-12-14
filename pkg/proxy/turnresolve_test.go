@@ -82,15 +82,15 @@ func TestNewProxyResolvesTheOverrideNamesBeforeThePool(t *testing.T) {
 func TestTheRelayHostPublishedIsAnIPOrNothing(t *testing.T) {
 	p := &Proxy{}
 	creds := &TURNCreds{Username: futureUser("x"), Password: "p", Address: nameRelay, Addresses: []string{nameRelay}}
-	p.relayAllocatedAt(0, creds, nameRelay, time.Now())
+	p.relayAllocatedAt(0, creds, nameRelay, time.Now(), 0)
 	if got := p.TURNServerIP(); got != "" {
 		t.Fatalf("a relay dialled by NAME published %q as the tunnel's remote address — iOS takes an IP only", got)
 	}
-	p.relayAllocatedAt(0, creds, "203.0.113.9:19302", time.Now())
+	p.relayAllocatedAt(0, creds, "203.0.113.9:19302", time.Now(), 0)
 	if got := p.TURNServerIP(); got != "203.0.113.9" {
 		t.Fatalf("an IP relay: %q", got)
 	}
-	p.relayAllocatedAt(0, creds, nameRelay, time.Now())
+	p.relayAllocatedAt(0, creds, nameRelay, time.Now(), 0)
 	if got := p.TURNServerIP(); got != "203.0.113.9" {
 		t.Fatalf("a later name must not replace the last IP: %q", got)
 	}
@@ -99,11 +99,11 @@ func TestTheRelayHostPublishedIsAnIPOrNothing(t *testing.T) {
 	defer cancel()
 	cp := NewCredPool(ctx, CredPoolConfig{NumConns: 1, Fetch: func(bool, int) (string, *TURNCreds, error) { return "", nil, errors.New("no") }})
 	defer cp.Close()
-	cp.NoteAllocatedAt(0, creds, nameRelay, time.Now())
+	cp.NoteAllocatedAt(0, creds, nameRelay, time.Now(), 0)
 	if got := cp.RelayIP(); got != "" {
 		t.Fatalf("CredPool published a name: %q", got)
 	}
-	cp.NoteAllocatedAt(0, creds, "203.0.113.9:19302", time.Now())
+	cp.NoteAllocatedAt(0, creds, "203.0.113.9:19302", time.Now(), 0)
 	if got := cp.RelayIP(); got != "203.0.113.9" {
 		t.Fatalf("CredPool with an IP relay: %q", got)
 	}

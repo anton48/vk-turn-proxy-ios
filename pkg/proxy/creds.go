@@ -3227,11 +3227,14 @@ func (cp *credPool) saturationSnapshot() (saturated, total int, longest time.Dur
 // This is the form for a caller that names no start of the refused Allocate;
 // the handler itself is markSaturatedAt.
 func (cp *credPool) markSaturated(slot int, creds *TURNCreds, addr string) time.Duration {
-	return cp.markSaturatedAt(slot, creds, addr, time.Time{})
+	return cp.markSaturatedAt(slot, creds, addr, time.Time{}, 0)
 }
 
 // markSaturatedAt is the 486's ONE handler, for a caller that knows when the
-// refused Allocate BEGAN (the zero time: it does not). A 486 is ordered by its
+// refused Allocate BEGAN (the zero time: it does not) and on which hand-out it
+// was made (hand, the hand-out's stamp; 0: it names none) — an ask of the
+// relay is answered by its OWN refusal, not by an earlier ask's that comes
+// late (pathask.go). A 486 is ordered by its
 // request, as an acceptance is (noteAllocatedAt): one whose Allocate began
 // before the latest path change is the old network's answer — an Allocate
 // outlives its session's end — and says nothing of the seats now. It is
@@ -3244,7 +3247,7 @@ func (cp *credPool) markSaturated(slot int, creds *TURNCreds, addr string) time.
 // of its own and handled in the next, a path change that came between the two
 // made the old 486 the NEW path's — written into the ask that change had just
 // made. Every access was under the mutex; nothing but the order was wrong.
-func (cp *credPool) markSaturatedAt(slot int, creds *TURNCreds, addr string, start time.Time) time.Duration {
+func (cp *credPool) markSaturatedAt(slot int, creds *TURNCreds, addr string, start time.Time, hand uint64) time.Duration {
 	if slot < 0 {
 		return 0
 	}
@@ -3272,7 +3275,7 @@ func (cp *credPool) markSaturatedAt(slot int, creds *TURNCreds, addr string, sta
 	// (seatcool.go).
 	if over, ok := cp.relaysSecondLocked(slot, creds, time.Now()); ok {
 		cp.noteRelaysSecondLocked(slot, over, time.Now())
-		cp.pathAskClaimEndsLocked(slot, addr, over) // if that was an ask of the relay (pathask.go): it is over, and its point is not spent
+		cp.pathAskClaimEndsLocked(slot, addr, over, hand) // if that was an ask of the relay (pathask.go): it is over, and its point is not spent
 		return 0
 	}
 
@@ -3288,7 +3291,7 @@ func (cp *credPool) markSaturatedAt(slot int, creds *TURNCreds, addr string, sta
 	// a short bench, and the breaker's freshness test does not see it
 	// (tcphold.go).
 	if now := time.Now(); cp.notLetGoYetLocked(slot, addr, now) {
-		return cp.noteNotLetGoLocked(slot, addr, now)
+		return cp.noteNotLetGoLocked(slot, addr, now, hand)
 	}
 	hist := cp.histLocked(slot, addr)
 	active := entry.active
@@ -3423,6 +3426,10 @@ func (cp *credPool) MarkInUseSlotsForPathChange() {
 	// reads the entry's own `active`, and rightly: a refilled slot holds a new
 	// identity with no allocation at the relay — nothing there to bench.
 	live := len(cp.holders) > 0
+	// given: the seats on which the relay has accepted an Allocate since the
+	// path change that benched them (pathask.go) — read before any state is
+	// made anew below.
+	given := cp.seatsGivenLocked()
 	for slot := 0; slot < cp.size && slot < len(cp.pool); slot++ {
 		e := cp.pool[slot]
 		// Skip empty/never-filled slots (no creds, no VK state)
@@ -3446,8 +3453,22 @@ func (cp *credPool) MarkInUseSlotsForPathChange() {
 				continue
 			}
 			h := cp.histLocked(slot, relay)
+			// Seats the relay has GIVEN since the path change that benched them
+			// are allocations of the network that has just gone. The hold that
+			// stands on them is the PREVIOUS change's and says nothing of these:
+			// they are benched anew, with a window and asks of their own. Passed
+			// over as "benched already" — an accepted ask no longer drops the
+			// mark — the old hold ran out 49 s behind the second of a phone's
+			// two changes (81 s apart) and every seat was handed out at once;
+			// its window closed 99 s behind it, a 486 after that was eleven
+			// minutes of bench; and the first refused ask, 111 s behind the OLD
+			// event, had every ask point behind it.
+			// 🚫 Only behind seats GIVEN: the same trouble reported twice, with
+			// nothing allocated in between, leaves the hold as it stands — moved
+			// at every event, it would never run out.
+			again := given[cp.seatsKeyLocked(slot, e.creds.Username, relay)]
 			// Skip already-saturated (re-marking is no-op but spams logs)
-			if !h.saturatedUntil.IsZero() && h.saturatedUntil.After(now) {
+			if !again && !h.saturatedUntil.IsZero() && h.saturatedUntil.After(now) {
 				continue
 			}
 			// Skip a relay already in load-from-disk pending state. Its
@@ -3463,7 +3484,7 @@ func (cp *credPool) MarkInUseSlotsForPathChange() {
 			// re-marked them saturated until 23:58:56 (~30s later than load-
 			// cooldown's natural expiry). No real harm but no real benefit
 			// either, and it makes the saturation count misleading.
-			if until := cp.clockLocked(slot, relay); !until.IsZero() && until.After(now) {
+			if until := cp.clockLocked(slot, relay); !again && !until.IsZero() && until.After(now) {
 				continue
 			}
 			active := e.active
@@ -3484,7 +3505,7 @@ func (cp *credPool) MarkInUseSlotsForPathChange() {
 				anchor = now
 				reason = fmt.Sprintf("path-change active-now (active=%d/%d, smart-pause)", active, cp.capOnLocked(relay))
 			} else if !h.lastUsedAt.IsZero() &&
-				now.Sub(h.lastUsedAt) > minRealUseAge &&
+				(again || now.Sub(h.lastUsedAt) > minRealUseAge) && // (seats the relay GAVE were held, however lately their sessions ended)
 				now.Sub(h.lastUsedAt) < activeAllocationsWindow {
 				anchor = h.lastUsedAt
 				age := now.Sub(h.lastUsedAt).Round(time.Second)
@@ -3503,7 +3524,11 @@ func (cp *credPool) MarkInUseSlotsForPathChange() {
 				continue
 			}
 
-			cp.applySaturationLocked(slot, relay, remaining, reason)
+			// 🚫 Never shortened: behind seats given a LONGER mark may stand — a
+			// real 486's cooldown — and it stays.
+			if now.Add(remaining).After(h.saturatedUntil) {
+				cp.applySaturationLocked(slot, relay, remaining, reason)
+			}
 			cp.openPathWindowLocked(slot, relay, anchor.Add(tcpLostPathWindow))
 			cp.openPathAskLocked(slot, relay, anchor, now)
 			markedSlots = append(markedSlots, slot)

@@ -312,8 +312,10 @@ func (cp *credPool) relayClockLocked(relay string, now time.Time) time.Time {
 // the slot is benched for tcpNotLetGoStep, not for minutes. 🚫 A longer mark
 // already standing on those seats is never shortened by it. In cookie mode the
 // step benches the RELAY too — the slot's refill would otherwise drop it.
-// Returns the bench that stands. Caller holds cp.mu.
-func (cp *credPool) noteNotLetGoLocked(slot int, relay string, now time.Time) time.Duration {
+// hand is the stamp of the hand-out the refused Allocate was made on (0: not
+// named) — the ask of the relay asks it. Returns the bench that stands. Caller
+// holds cp.mu.
+func (cp *credPool) noteNotLetGoLocked(slot int, relay string, now time.Time, hand uint64) time.Duration {
 	cp.quota.refusals++
 	cp.seat.pathRefusals++
 	left := cp.markLocked(slot, relay).Sub(now)
@@ -324,7 +326,7 @@ func (cp *credPool) noteNotLetGoLocked(slot int, relay string, now time.Time) ti
 		left = c // …nor has one that waits on the relay's clock: an ask refused there (pathask.go) benches nothing more
 	}
 	step := tcpNotLetGoStep
-	cp.pathAskRefusedLocked(slot, relay, now) // an ask of the relay hears of it: its point is spent, the next one waits (pathask.go)
+	cp.pathAskRefusedLocked(slot, relay, now, hand) // an ask of the relay hears of it: its point is spent, the next one waits (pathask.go)
 	if left >= step {
 		log.Printf("credpool: a 486 on slot %d inside a path change's window — the relay has not let the old seats go yet, not saturation: the mark already standing (%s more) is kept (%d such since the start)",
 			slot, left.Round(time.Second), cp.seat.pathRefusals)
