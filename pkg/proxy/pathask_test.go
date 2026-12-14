@@ -87,7 +87,8 @@ func rewind(cp *credPool, d time.Duration) {
 			m[k] = v.Add(-d)
 		}
 	}
-	cp.born = cp.born.Add(-d) // the stamps stay this process's own (a stamp from before the pool's birth reads as a cache file's)
+	back(&cp.health.pathChangedAt) // an Allocate is judged against it
+	cp.born = cp.born.Add(-d)      // the stamps stay this process's own (a stamp from before the pool's birth reads as a cache file's)
 	cp.pauseAcquireUntil = time.Time{}
 }
 
@@ -102,7 +103,10 @@ func askOf(cp *credPool, key string) pathAsk {
 
 // Cookie mode, one call, both relays' seats benched by a path change: a
 // connection that would park is handed ONE seat as an ask when an ask point is
-// due; the relay's acceptance lifts the hold for everybody.
+// due. The relay's acceptance does not open the hold to everybody — the relay
+// lets the old connections go one by one, and nine connections dialling behind
+// one free seat drew nine refusals: it makes the NEXT ask due at once. One
+// seat at a time, each acceptance releasing the next, the hold standing.
 func TestBehindAPathChangeAParkedConnectionAsksTheRelay(t *testing.T) {
 	cookieTestMode(t)
 	cp, _ := askPool(t, true, false)
@@ -119,41 +123,54 @@ func TestBehindAPathChangeAParkedConnectionAsksTheRelay(t *testing.T) {
 	if err != nil {
 		t.Fatalf("3 s behind the path change conn 0 parked (%v) — an ask of the relay was due", err)
 	}
-	if left := time.Until(func() time.Time { cp.mu.Lock(); defer cp.mu.Unlock(); return cp.clockLocked(slot, addr) }()); left < 100*time.Second {
-		t.Fatalf("the precondition: the seat conn 0 got is still held by the clock (%s left)", left.Round(time.Second))
+	clockLeft := func(relay string) time.Duration {
+		cp.mu.Lock()
+		defer cp.mu.Unlock()
+		return time.Until(cp.relayQuarantineUntilLocked(relay))
+	}
+	if left := clockLeft(addr); left < 100*time.Second {
+		t.Fatalf("the precondition: the seat conn 0 got is held by the relay's clock (%s left)", left.Round(time.Second))
 	}
 	// One ask out for these seats: the next connection is not handed a second
 	// one there. (It may ask the OTHER relay — its seats are another ask's.)
-	addr1, creds1, slot1, err := cp.get(1, false)
+	addr1, _, _, err := cp.get(1, false)
 	if err != nil || addr1 == addr {
 		t.Fatalf("conn 1 got %q, %v — want the other relay's ask, never a second one on %q", label(addr1), err, label(addr))
 	}
 	if a, _, _, err := cp.get(2, false); err == nil {
 		t.Fatalf("conn 2 was seated on %q with an ask out on both relays", label(a))
 	}
-	woke := cp.slotAvailableChannel()
-	cp.noteAllocatedAt(slot, creds, addr, time.Now()) // the relay accepts conn 0's Allocate
-	select {
-	case <-woke:
-	default:
-		t.Fatal("the relay accepted the ask and the parked connections were not woken")
-	}
-	cp.mu.Lock()
-	clock := cp.relayQuarantineUntilLocked(addr)
-	other := cp.relayQuarantineUntilLocked(addr1)
-	cp.mu.Unlock()
-	if !clock.IsZero() {
-		t.Fatalf("relay %q's clock still runs %s behind its acceptance", label(addr), time.Until(clock).Round(time.Second))
-	}
-	if other.IsZero() {
-		t.Fatalf("relay %q's hold was lifted by relay %q's answer", label(addr1), label(addr))
-	}
-	for conn := 2; conn < 2+connsPerSlot-1; conn++ { // the other nine seats there, at once
-		if a, _, _, err := cp.get(conn, false); err != nil || a != addr {
-			t.Fatalf("conn %d behind the lifted hold: %q, %v — want a seat on %q", conn, label(a), err, label(addr))
+	// The relay accepts: the parked are woken, the hold STANDS, and the next
+	// seat there is asked for at once — by one connection.
+	next := 2
+	for seat := 1; seat < connsPerSlot; seat++ {
+		woke := cp.slotAvailableChannel()
+		cp.noteAllocatedAt(slot, creds, addr, time.Now())
+		select {
+		case <-woke:
+		default:
+			t.Fatalf("seat %d on %q accepted and the parked connections were not woken", seat, label(addr))
 		}
+		if left := clockLeft(addr); left < 100*time.Second {
+			t.Fatalf("seat %d accepted and the hold on %q was opened to everybody (%s left) — one seat at a time", seat, label(addr), left.Round(time.Second))
+		}
+		a, c, sl, err := cp.get(next, false)
+		if err != nil || a != addr {
+			t.Fatalf("behind accepted seat %d conn %d got %q, %v — want the next seat on %q at once, no point waited for", seat, next, label(a), err, label(addr))
+		}
+		if b, _, _, err := cp.get(next+1, false); err == nil && b == addr {
+			t.Fatalf("behind accepted seat %d TWO connections were handed %q at once", seat, label(addr))
+		}
+		creds, slot = c, sl
+		next++
 	}
-	_, _ = creds1, slot1
+	cp.noteAllocatedAt(slot, creds, addr, time.Now()) // the tenth
+	if a, _, _, err := cp.get(next, false); err == nil && a == addr {
+		t.Fatalf("an eleventh seat was handed on %q", label(addr))
+	}
+	if st := askOf(cp, addr1); st.open {
+		t.Fatalf("relay %q's state was opened by relay %q's answers", label(addr1), label(addr))
+	}
 }
 
 // The relay refuses the ask: nothing is benched beyond what stands, the point
@@ -172,7 +189,7 @@ func TestARefusedAskWaitsForTheNextPoint(t *testing.T) {
 	if cd < 100*time.Second || cd > tcpLostPathHold {
 		t.Fatalf("a refused ask left a bench of %s — want what stood: the hold's rest (about %s)", cd.Round(time.Second), (tcpLostPathHold - 3*time.Second).Round(time.Second))
 	}
-	if st := askOf(cp, addr); st.next != 1 || !st.outUntil.IsZero() || st.lifted {
+	if st := askOf(cp, addr); st.next != 1 || !st.outUntil.IsZero() || st.open {
 		t.Fatalf("behind the refusal: %+v — want the first point spent, no ask out", st)
 	}
 	for conn := 2; conn < 5; conn++ {
@@ -191,36 +208,43 @@ func TestARefusedAskWaitsForTheNextPoint(t *testing.T) {
 	}
 }
 
-// The relay lets SOME of the old connections go: an ask is accepted, the hold
-// lifted, and a later Allocate there is refused. The hold goes back to its own
-// end — not fifteen seconds, not eleven minutes — and the asks go on.
-func TestARefusalBehindALiftedHoldPutsTheHoldBack(t *testing.T) {
+// The relay lets SOME of the old connections go: an ask is accepted, the next
+// one is asked at once — and refused. The state is no longer open: the ask
+// after that waits for the next point, and nothing was benched meanwhile.
+func TestARefusalClosesWhatAnAcceptanceOpened(t *testing.T) {
 	cookieTestMode(t)
 	cp, _ := askPool(t, true, false)
-	losePath(t, cp, 0, 1)
+	losePath(t, cp, 0)
+	cp.mu.Lock()
+	cp.pool[1].cooldownUntil = time.Now().Add(time.Hour) // one relay: nothing else to hand out
+	cp.mu.Unlock()
 	rewind(cp, 3*time.Second)
 	addr, creds, slot, err := cp.get(0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	cp.noteAllocatedAt(slot, creds, addr, time.Now())
+	if st := askOf(cp, addr); !st.open {
+		t.Fatal("the precondition: an accepted ask opens the next one")
+	}
 	a2, c2, s2, err := cp.get(4, false)
 	if err != nil || a2 != addr {
-		t.Fatalf("the precondition: a seat on %q behind the lifted hold (%q, %v)", label(addr), label(a2), err)
+		t.Fatalf("the precondition: the next seat on %q asked for at once (%q, %v)", label(addr), label(a2), err)
 	}
-	cd := cp.markSaturated(s2, c2, a2) // …refused: three of the ten are still held
+	cd := cp.markSaturated(s2, c2, a2) // …refused: the others are still held
 	cp.release(s2, c2, a2)
 	if cd < 100*time.Second || cd > tcpLostPathHold {
-		t.Fatalf("a refusal behind a lifted hold benched for %s — want the hold's own rest (about %s)", cd.Round(time.Second), (tcpLostPathHold - 3*time.Second).Round(time.Second))
+		t.Fatalf("that refusal left a bench of %s — want what stood: the hold's rest (about %s)", cd.Round(time.Second), (tcpLostPathHold - 3*time.Second).Round(time.Second))
 	}
-	cp.mu.Lock()
-	clock := cp.relayQuarantineUntilLocked(addr)
-	cp.mu.Unlock()
-	if left := time.Until(clock); left < 100*time.Second || left > tcpLostPathHold {
-		t.Fatalf("the relay's clock behind that refusal: %s — want the hold's rest (a refilled slot must wait it too)", left.Round(time.Second))
+	if st := askOf(cp, addr); st.open || st.next != 1 || !st.outUntil.IsZero() {
+		t.Fatalf("behind that refusal: %+v — want the state closed, the first point spent, no ask out", st)
 	}
-	if st := askOf(cp, addr); st.lifted || st.next != 1 {
-		t.Fatalf("behind that refusal: %+v — want the hold standing again, the next ask at the second point", st)
+	if a, _, _, err := cp.get(5, false); err == nil {
+		t.Fatalf("conn 5 was handed %q right behind the refusal — the next point is %s", label(a), tcpAskPoints[1])
+	}
+	rewind(cp, 8*time.Second) // eleven seconds behind the change: the second point
+	if a, _, _, err := cp.get(5, false); err != nil || a != addr {
+		t.Fatalf("11 s behind the change conn 5 got %q, %v — want the ask at the second point", label(a), err)
 	}
 }
 
@@ -259,7 +283,7 @@ func TestAnAskWithNoAnswerLeavesItsPointDue(t *testing.T) {
 
 // What an ask is NOT.
 func TestWhereNoAskIsMade(t *testing.T) {
-	t.Run("an Allocate begun before the path change lifts nothing", func(t *testing.T) {
+	t.Run("an Allocate begun before the path change opens nothing", func(t *testing.T) {
 		cookieTestMode(t)
 		cp, _ := askPool(t, true, false)
 		begun := time.Now()
@@ -271,8 +295,8 @@ func TestWhereNoAskIsMade(t *testing.T) {
 			t.Fatal(err)
 		}
 		cp.noteAllocatedAt(slot, creds, relayA, begun.Add(-3*time.Second)) // an old session's late answer
-		if st := askOf(cp, relayA); st.lifted {
-			t.Fatal("an Allocate that began before the path change lifted its hold")
+		if st := askOf(cp, relayA); st.open {
+			t.Fatal("an Allocate that began before the path change opened the next ask")
 		}
 	})
 	t.Run("a pool with another seat to hand out does not ask", func(t *testing.T) {
@@ -379,7 +403,7 @@ func TestWhereNoAskIsMade(t *testing.T) {
 			t.Fatal("an ask's claim was taken by a hand-out that has no session")
 		}
 	})
-	t.Run("a hold that has run out by itself is not lifted: nobody is woken", func(t *testing.T) {
+	t.Run("an acceptance behind a hold that has run out is no news: nobody is woken", func(t *testing.T) {
 		cookieTestMode(t)
 		cp, _ := askPool(t, true, false)
 		losePath(t, cp, 0, 1)
@@ -392,7 +416,7 @@ func TestWhereNoAskIsMade(t *testing.T) {
 		cp.noteAllocatedAt(slot, creds, addr, time.Now())
 		select {
 		case <-woke:
-			t.Fatal("an acceptance behind a hold that had already run out woke the pool as a lift does")
+			t.Fatal("an acceptance behind a hold that had already run out woke the pool")
 		default:
 		}
 	})
@@ -428,8 +452,8 @@ func TestAParkedConnectionIsWokenAtTheNextAskPoint(t *testing.T) {
 }
 
 // Not cookie mode: the seats are one credential's on one relay. With no mint
-// to be had, its slot is asked about; the acceptance lifts THAT credential's
-// mark and no other's.
+// to be had, its slot is asked about; the acceptance opens THAT credential's
+// next ask and no other's, and its mark stands.
 func TestOutsideCookieModeTheAskIsTheCredentials(t *testing.T) {
 	cp, mints := askPool(t, true, true) // the minter is down: nothing else to hand out
 	losePath(t, cp, 0, 1)
@@ -442,12 +466,19 @@ func TestOutsideCookieModeTheAskIsTheCredentials(t *testing.T) {
 		t.Fatal("the precondition: the hand-out tried its mint before it asked")
 	}
 	other := 1 - slot
+	otherRelay := []string{relayA, relayB}[other%2]
+	cp.mu.Lock()
+	otherKey := cp.seatsKeyLocked(other, cp.pool[other].creds.Username, otherRelay)
+	cp.mu.Unlock()
 	cp.noteAllocatedAt(slot, creds, addr, time.Now())
-	if left := markLeft(cp, slot, addr); left > 0 {
-		t.Fatalf("slot %d's mark stands %s behind the relay's acceptance", slot, left.Round(time.Second))
+	if left := markLeft(cp, slot, addr); left < 100*time.Second {
+		t.Fatalf("slot %d's mark was dropped by one acceptance (%s left) — one seat at a time", slot, left.Round(time.Second))
 	}
-	if left := markLeft(cp, other, []string{relayA, relayB}[other%2]); left < 100*time.Second {
-		t.Fatalf("the OTHER credential's mark was lifted too (%s left)", left.Round(time.Second))
+	if st := askOf(cp, creds.Username+"@"+addr); !st.open {
+		t.Fatal("the credential's own state is not open behind its acceptance")
+	}
+	if st := askOf(cp, otherKey); st.open || st.next != 0 {
+		t.Fatalf("the OTHER credential's ask state was touched: %+v", st)
 	}
 }
 
@@ -613,46 +644,50 @@ func TestTheWaitersLookSeesAnAskThatIsDue(t *testing.T) {
 	})
 }
 
-// A success that is OLDER than a refusal does not lift what the refusal put
-// back: the relay let two of ten go, the ask took one, the rush took the other
-// and drew a 486 — whichever answer is heard last, the hold stands.
-func TestAnAllocateBegunBeforeARefusalDoesNotLiftTheHold(t *testing.T) {
+// A success that is OLDER than a refusal opens nothing: two answers about the
+// same seats are ordered by when their Allocates began. An ask whose answer is
+// slow loses its claim; the next ask is refused; then the slow one's
+// acceptance arrives — it took the last free seat itself, and the state stays
+// closed.
+func TestAnAllocateBegunBeforeARefusalOpensNothing(t *testing.T) {
 	cookieTestMode(t)
 	cp, _ := askPool(t, true, false)
-	losePath(t, cp, 0, 1)
+	losePath(t, cp, 0)
+	cp.mu.Lock()
+	cp.pool[1].cooldownUntil = time.Now().Add(time.Hour)
+	cp.mu.Unlock()
 	rewind(cp, 3*time.Second)
-	addr, creds, slot, err := cp.get(0, false)
+	a1, c1, s1, err := cp.get(0, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	cp.noteAllocatedAt(slot, creds, addr, time.Now()) // the ask: accepted, the hold lifted
-	a1, c1, s1, err1 := cp.get(4, false)
-	begun1 := time.Now() // …its Allocate will be answered LATE
-	a2, c2, s2, err2 := cp.get(5, false)
-	if err1 != nil || err2 != nil || a1 != addr || a2 != addr {
-		t.Fatalf("the precondition: two more seats on %q behind the lifted hold (%q %v, %q %v)", label(addr), label(a1), err1, label(a2), err2)
+	begun1 := time.Now() // …its answer will be slow
+	rewind(cp, tcpAskClaim+time.Second)
+	begun1 = begun1.Add(-tcpAskClaim - time.Second)
+	a2, c2, s2, err := cp.get(1, false) // the claim ran out: the same ask again
+	if err != nil || a2 != a1 {
+		t.Fatalf("the precondition: a second ask on %q behind the first one's claim (%q, %v)", label(a1), label(a2), err)
 	}
-	time.Sleep(2 * time.Millisecond)
-	cp.markSaturated(s2, c2, a2) // the second one's 486 is heard first: the hold is back
+	cp.markSaturated(s2, c2, a2) // the second one's 486 is heard first
 	cp.release(s2, c2, a2)
-	if st := askOf(cp, addr); st.lifted {
-		t.Fatal("the precondition: the refusal put the hold back")
+	if st := askOf(cp, a1); st.open || st.refused.IsZero() {
+		t.Fatalf("the precondition: the refusal is on record (%+v)", st)
 	}
+	woke := cp.slotAvailableChannel()
 	cp.noteAllocatedAt(s1, c1, a1, begun1) // the first one's acceptance arrives now
-	if st := askOf(cp, addr); st.lifted {
-		t.Fatal("an Allocate that began BEFORE the refusal lifted the hold the refusal had put back — it took the last free seat itself")
+	if st := askOf(cp, a1); st.open {
+		t.Fatal("an Allocate that began BEFORE the refusal opened the next ask — it took the last free seat itself")
 	}
-	cp.mu.Lock()
-	clock := cp.relayQuarantineUntilLocked(addr)
-	cp.mu.Unlock()
-	if left := time.Until(clock); left < 100*time.Second {
-		t.Fatalf("the relay's clock behind that late acceptance: %s — want the hold's rest", left.Round(time.Second))
+	select {
+	case <-woke:
+		t.Fatal("…and woke the parked connections")
+	default:
 	}
 }
 
 // An ask begun before a NEWER path change proves nothing: its relay answered
 // on a network that is gone (the relay health refuses such an answer too).
-func TestAnAskBegunBeforeANewerPathChangeLiftsNothing(t *testing.T) {
+func TestAnAskBegunBeforeANewerPathChangeOpensNothing(t *testing.T) {
 	cookieTestMode(t)
 	cp, _ := askPool(t, true, false)
 	losePath(t, cp, 0, 1)
@@ -666,8 +701,8 @@ func TestAnAskBegunBeforeANewerPathChangeLiftsNothing(t *testing.T) {
 	cp.MarkInUseSlotsForPathChange() // the network changes again; the benched slots are passed over
 	woke := cp.slotAvailableChannel()
 	cp.noteAllocatedAt(slot, creds, addr, begun) // the previous network's answer
-	if st := askOf(cp, addr); st.lifted {
-		t.Fatal("an Allocate begun before the newer path change lifted the hold")
+	if st := askOf(cp, addr); st.open {
+		t.Fatal("an Allocate begun before the newer path change opened the next ask")
 	}
 	select {
 	case <-woke:
@@ -742,8 +777,8 @@ func TestTheRelaysSecondIsCountedFromTheCloseOnce(t *testing.T) {
 // began before the latest path change is the old network's answer — an
 // Allocate outlives its session's end — and says nothing of the seats now. It
 // is counted, and changes nothing: heard BEFORE the new ask's acceptance it
-// barred the lift (the acceptance began before "the latest refusal"); heard
-// BEHIND it, it put the lifted hold back.
+// barred the next ask's opening (the acceptance began before "the latest refusal"); heard
+// BEHIND it, it closed what the acceptance had opened.
 func TestA486FromBeforeThePathChangeChangesNothing(t *testing.T) {
 	setup := func(t *testing.T) (*credPool, string, *TURNCreds, int, time.Time) {
 		cookieTestMode(t)
@@ -757,15 +792,6 @@ func TestA486FromBeforeThePathChangeChangesNothing(t *testing.T) {
 			t.Fatalf("the precondition: an ask 3 s behind the change (%v)", err)
 		}
 		return cp, addr, creds, slot, old.Add(-3 * time.Second)
-	}
-	clockLeft := func(cp *credPool, addr string) time.Duration {
-		cp.mu.Lock()
-		defer cp.mu.Unlock()
-		until := cp.relayQuarantineUntilLocked(addr)
-		if until.IsZero() {
-			return 0
-		}
-		return time.Until(until)
 	}
 	t.Run("heard before the new acceptance", func(t *testing.T) {
 		cp, addr, creds, slot, old := setup(t)
@@ -783,19 +809,19 @@ func TestA486FromBeforeThePathChangeChangesNothing(t *testing.T) {
 		}
 		time.Sleep(2 * time.Millisecond)
 		cp.noteAllocatedAt(slot, creds, addr, begun)
-		if st := askOf(cp, addr); !st.lifted || clockLeft(cp, addr) != 0 {
-			t.Fatalf("the new ask's acceptance did not lift the hold behind the old network's 486 (lifted=%v, %s left)", st.lifted, clockLeft(cp, addr).Round(time.Second))
+		if st := askOf(cp, addr); !st.open {
+			t.Fatal("the new ask's acceptance did not open the next ask behind the old network's 486")
 		}
 	})
 	t.Run("heard behind the new acceptance", func(t *testing.T) {
 		cp, addr, creds, slot, old := setup(t)
 		cp.noteAllocatedAt(slot, creds, addr, time.Now())
-		if st := askOf(cp, addr); !st.lifted {
-			t.Fatal("the precondition: the ask lifted the hold")
+		if st := askOf(cp, addr); !st.open {
+			t.Fatal("the precondition: the accepted ask opened the next one")
 		}
 		cp.markSaturatedAt(slot, creds, addr, old)
-		if st := askOf(cp, addr); !st.lifted || clockLeft(cp, addr) != 0 {
-			t.Fatalf("the old network's 486 put the lifted hold back (lifted=%v, %s left)", st.lifted, clockLeft(cp, addr).Round(time.Second))
+		if st := askOf(cp, addr); !st.open || st.next != 0 {
+			t.Fatalf("the old network's 486 closed what the new acceptance had opened: %+v", st)
 		}
 	})
 	// The refused arm: a 486 for an Allocate begun BEHIND the path change is
@@ -816,10 +842,10 @@ func TestA486FromBeforeThePathChangeChangesNothing(t *testing.T) {
 	})
 }
 
-// A refusal behind a LIFTED hold puts the hold back — and the wake for the
-// next ask point is armed for the relay it was put back on: armed before the
-// state said so, the wake's own walk passed that relay over as "lifted".
-func TestARefusalBehindALiftedHoldArmsTheNextAsk(t *testing.T) {
+// A refusal behind an OPEN state closes it — and the wake for the next ask
+// point is armed BEHIND that: armed before the state said so, the wake's own
+// walk read the state as open ("due now, nothing to arm") and armed nothing.
+func TestARefusalBehindAnAcceptanceArmsTheNextAsk(t *testing.T) {
 	cookieTestMode(t)
 	cp, _ := askPool(t, true, false)
 	losePath(t, cp, 0) // one relay: nothing else arms a wake
@@ -831,10 +857,10 @@ func TestARefusalBehindALiftedHoldArmsTheNextAsk(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cp.noteAllocatedAt(slot, creds, addr, time.Now()) // the ask: accepted, the hold lifted
+	cp.noteAllocatedAt(slot, creds, addr, time.Now()) // accepted: the next ask is due at once
 	a2, c2, s2, err := cp.get(4, false)
 	if err != nil || a2 != addr {
-		t.Fatalf("the precondition: a seat behind the lifted hold (%q, %v)", label(a2), err)
+		t.Fatalf("the precondition: the next ask handed at once (%q, %v)", label(a2), err)
 	}
 	cp.mu.Lock()
 	if cp.healthTimer != nil {
@@ -843,12 +869,12 @@ func TestARefusalBehindALiftedHoldArmsTheNextAsk(t *testing.T) {
 	cp.healthTimer, cp.healthWakeAt = nil, time.Time{} // no wake stands
 	cp.mu.Unlock()
 	time.Sleep(2 * time.Millisecond)
-	cp.markSaturated(s2, c2, a2) // …refused: the hold is put back
+	cp.markSaturated(s2, c2, a2) // …refused
 	cp.mu.Lock()
 	wakeAt := cp.healthWakeAt
 	cp.mu.Unlock()
 	if in := time.Until(wakeAt); wakeAt.IsZero() || in < 6*time.Second || in > 8*time.Second {
-		t.Fatalf("behind the refusal that put the hold back the pool's wake is %s away (zero: none) — want the next ask point, 10 s behind the change (about 7 s from here)", in.Round(100*time.Millisecond))
+		t.Fatalf("behind the refusal that closed the state the pool's wake is %s away (zero: none) — want the next ask point, 10 s behind the change (about 7 s from here)", in.Round(100*time.Millisecond))
 	}
 }
 
@@ -879,5 +905,45 @@ func TestA486IsJudgedAndHandledUnderOneLock(t *testing.T) {
 	plain := goFuncBody(t, "creds.go", "func (cp *credPool) markSaturated(")
 	if !strings.Contains(plain, "return cp.markSaturatedAt(slot, creds, addr, time.Time{})") || strings.Contains(plain, "cp.mu") {
 		t.Fatal("markSaturated is not the one-line form of markSaturatedAt with no start named")
+	}
+}
+
+// The ask points cover the first minute: the relay lets the old connections go
+// one by one through it (a phone, build 515: between the thirtieth second and
+// the sixtieth), and with nothing asked between ten seconds and sixty the
+// seats stood free. Behind the pool's 30-s pause after a second path event the
+// first ask comes at the pause's end; its refusal leaves the next at 45 s.
+func TestTheAskPointsCoverTheFirstMinute(t *testing.T) {
+	want := []time.Duration{2200 * time.Millisecond, 10 * time.Second, 20 * time.Second, 30 * time.Second, 45 * time.Second, 60 * time.Second}
+	if len(tcpAskPoints) != len(want) {
+		t.Fatalf("%d ask points, want %d", len(tcpAskPoints), len(want))
+	}
+	for i, d := range want {
+		if tcpAskPoints[i] != d {
+			t.Fatalf("ask point %d is %s, want %s", i+1, tcpAskPoints[i], d)
+		}
+	}
+	cookieTestMode(t)
+	cp, _ := askPool(t, true, false)
+	losePath(t, cp, 0)
+	cp.mu.Lock()
+	cp.pool[1].cooldownUntil = time.Now().Add(time.Hour)
+	cp.mu.Unlock()
+	rewind(cp, 31*time.Second) // the pause behind a second path event has just ended
+	addr, creds, slot, err := cp.get(0, false)
+	if err != nil {
+		t.Fatalf("31 s behind the change conn 0 parked (%v) — the first ask was due long ago", err)
+	}
+	cp.markSaturated(slot, creds, addr)
+	cp.release(slot, creds, addr)
+	st := askOf(cp, addr)
+	if st.next >= len(tcpAskPoints) || tcpAskPoints[st.next] != 45*time.Second {
+		t.Fatalf("behind a refusal 31 s behind the change the next point is index %d — want the 45-s one", st.next)
+	}
+	cp.mu.Lock()
+	wakeAt := cp.healthWakeAt
+	cp.mu.Unlock()
+	if in := time.Until(wakeAt); in < 13*time.Second || in > 15*time.Second {
+		t.Fatalf("the wake for it is %s away — want 45 s behind the change (about 14 s from here)", in.Round(100*time.Millisecond))
 	}
 }
