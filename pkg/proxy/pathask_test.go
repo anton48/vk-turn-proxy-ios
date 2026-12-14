@@ -851,3 +851,33 @@ func TestARefusalBehindALiftedHoldArmsTheNextAsk(t *testing.T) {
 		t.Fatalf("behind the refusal that put the hold back the pool's wake is %s away (zero: none) — want the next ask point, 10 s behind the change (about 7 s from here)", in.Round(100*time.Millisecond))
 	}
 }
+
+// "Is this 486 the old network's" and "act on it" are ONE step under the
+// pool's lock. Judged in one critical section and handled in the next, a path
+// change that came between the two made the old 486 the new path's: it was
+// written into the ask the new change had just made. No detector sees that —
+// every access is under the mutex — and no test can hold the window open, so
+// the placement is pinned: the handler takes the lock once, asks the path
+// change's moment behind it, and delegates to nothing that locks again.
+func TestA486IsJudgedAndHandledUnderOneLock(t *testing.T) {
+	at := goFuncBody(t, "creds.go", "func (cp *credPool) markSaturatedAt(")
+	lock, judge := strings.Index(at, "cp.mu.Lock()"), strings.Index(at, "start.Before(cp.health.pathChangedAt)")
+	if n := strings.Count(at, "cp.mu.Lock()"); n != 1 || lock < 0 {
+		t.Fatalf("markSaturatedAt takes the pool's lock %d times, want once", n)
+	}
+	if judge < lock {
+		t.Fatalf("markSaturatedAt: the path change's moment is asked at %d, the lock taken at %d — it must be asked under the lock the 486 is handled under", judge, lock)
+	}
+	if strings.Contains(at, "cp.markSaturated(") || strings.Contains(at, "cp.mu.Unlock()\n\tcp.mu.Lock()") {
+		t.Fatal("markSaturatedAt hands the 486 on to a function that takes the lock anew — a path change fits between the two")
+	}
+	for _, step := range []string{"cp.holdsLocked(slot, creds)", "cp.relaysSecondLocked(slot, creds, time.Now())", "cp.notLetGoYetLocked(slot, addr, now)", "cp.noteQuotaRefusalLocked(slot, time.Now())"} {
+		if i := strings.Index(at, step); i < judge {
+			t.Fatalf("markSaturatedAt: %q at %d is not behind the old-network check (%d) in the same function", step, i, judge)
+		}
+	}
+	plain := goFuncBody(t, "creds.go", "func (cp *credPool) markSaturated(")
+	if !strings.Contains(plain, "return cp.markSaturatedAt(slot, creds, addr, time.Time{})") || strings.Contains(plain, "cp.mu") {
+		t.Fatal("markSaturated is not the one-line form of markSaturatedAt with no start named")
+	}
+}
