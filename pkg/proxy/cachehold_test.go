@@ -482,9 +482,13 @@ func TestAFileWithNoCredentialWritesAnEmptyList(t *testing.T) {
 func shrunkPoolFile(t *testing.T) (string, *TURNCreds) {
 	t.Helper()
 	now := time.Now()
+	var users [5]string // made ONCE: a name carries the second it was made in, and the seed must name slot 4's own
+	for slot := range users {
+		users[slot] = futureUser(fmt.Sprintf("slot-%d", slot))
+	}
 	entry := func(slot int, age time.Duration, relays ...string) map[string]any {
 		used := now.Add(-age).Unix()
-		return map[string]any{"slot": slot, "address": relays[0], "addresses": relays, "username": futureUser(fmt.Sprintf("slot-%d", slot)), "password": "p",
+		return map[string]any{"slot": slot, "address": relays[0], "addresses": relays, "username": users[slot], "password": "p",
 			"last_used_at": used, "used_on": map[string]int64{relays[0]: used}}
 	}
 	creds := []any{}
@@ -498,25 +502,38 @@ func shrunkPoolFile(t *testing.T) (string, *TURNCreds) {
 	if err := os.WriteFile(path, b, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return path, SeedCreds(relayA, futureUser("slot-4"), "p", nil)
+	return path, SeedCreds(relayA, users[4], "p", nil)
 }
 
 // poolsOfTenConnections: the two ways a pool is built in production — the
 // proxy's own and the csqtt bridge's — each over TCP on the cache at path,
-// with seed. Ten connections: four slots.
-func poolsOfTenConnections(t *testing.T, each func(t *testing.T, build func(path string, seed *TURNCreds) *credPool)) {
+// with seed. Ten connections: four slots. build is given the test that OWNS
+// the cache's directory: the pool is stopped, and its saver waited for, in
+// that test's cleanup — before the directory goes. A save that fails all the
+// same fails the test (a pool stopped by an outer test wrote into a directory
+// already removed — six «no such file» lines in a green run).
+func poolsOfTenConnections(t *testing.T, each func(t *testing.T, build func(t *testing.T, path string, seed *TURNCreds) *credPool)) {
+	stopped := func(t *testing.T, stop func()) {
+		logged := captureLog(t)
+		t.Cleanup(func() {
+			stop()
+			if n := strings.Count(logged(), "credpool: save: "); n > 0 {
+				t.Errorf("the pool's saver failed %d time(s) — the cache's directory was gone before the pool was stopped", n)
+			}
+		})
+	}
 	t.Run("the proxy's pool", func(t *testing.T) {
-		each(t, func(path string, seed *TURNCreds) *credPool {
+		each(t, func(t *testing.T, path string, seed *TURNCreds) *credPool {
 			p := NewProxy(Config{NumConns: 10, PeerAddr: silentPeer(t).String(), CredCachePath: path, SeededTURN: seed})
-			t.Cleanup(func() { p.cancel(); <-p.credPool.saverDone })
+			stopped(t, func() { p.cancel(); <-p.credPool.saverDone })
 			return p.credPool
 		})
 	})
 	t.Run("a pool of its own", func(t *testing.T) {
-		each(t, func(path string, seed *TURNCreds) *credPool {
+		each(t, func(t *testing.T, path string, seed *TURNCreds) *credPool {
 			down := func(bool, int) (string, *TURNCreds, error) { return "", nil, errors.New("the minter is down") }
 			p := NewCredPool(context.Background(), CredPoolConfig{NumConns: 10, CachePath: path, SeededTURN: seed, ControlTCP: true, Fetch: down})
-			t.Cleanup(func() { p.Close(); <-p.cp.saverDone }) // the saver's last write, before the directory goes
+			stopped(t, func() { p.Close(); <-p.cp.saverDone })
 			return p.cp
 		})
 	})
@@ -547,14 +564,14 @@ func seedAsPlaced(cp *credPool) (size int, user string, relays []string, usedAgo
 // VK named with it (nothing to fail over to), and no last use (the next file
 // said «never used», and a pool over UDP owed it 328 s more).
 func TestASeedFromBeyondAShrunkPoolKeepsItsRelaysAndItsHistory(t *testing.T) {
-	poolsOfTenConnections(t, func(t *testing.T, build func(string, *TURNCreds) *credPool) {
+	poolsOfTenConnections(t, func(t *testing.T, build func(*testing.T, string, *TURNCreds) *credPool) {
 		for _, legacy := range []bool{false, true} { // the entry's history by relay (used_on), or the one last use of an older file
 			t.Run(fmt.Sprintf("legacy=%v", legacy), func(t *testing.T) { seedFromBeyond(t, build, legacy) })
 		}
 	})
 }
 
-func seedFromBeyond(t *testing.T, build func(string, *TURNCreds) *credPool, legacy bool) {
+func seedFromBeyond(t *testing.T, build func(*testing.T, string, *TURNCreds) *credPool, legacy bool) {
 	{
 		path, seed := shrunkPoolFile(t)
 		if legacy {
@@ -565,7 +582,7 @@ func seedFromBeyond(t *testing.T, build func(string, *TURNCreds) *credPool, lega
 				t.Fatal(err)
 			}
 		}
-		cp := build(path, seed)
+		cp := build(t, path, seed)
 		size, user, relays, usedAgo := seedAsPlaced(cp)
 		if size != 4 {
 			t.Fatalf("the fixture: the pool has %d slots, want 4 — the file's slot 4 must lie beyond it", size)
@@ -608,10 +625,10 @@ func seedFromBeyond(t *testing.T, build func(string, *TURNCreds) *credPool, lega
 // the file knew of it reaches no other credential — a seed fresh from a probe
 // stays as the probe made it.
 func TestAnEntryBeyondAShrunkPoolIsNobodysButItsOwnSeeds(t *testing.T) {
-	poolsOfTenConnections(t, func(t *testing.T, build func(string, *TURNCreds) *credPool) {
+	poolsOfTenConnections(t, func(t *testing.T, build func(*testing.T, string, *TURNCreds) *credPool) {
 		path, beyond := shrunkPoolFile(t)
 		probe := SeedCreds(relayA, futureUser("a-fresh-probe"), "p", nil)
-		cp := build(path, probe)
+		cp := build(t, path, probe)
 		size, user, relays, usedAgo := seedAsPlaced(cp)
 		if user != probe.Username {
 			t.Fatalf("the fixture: slot 0 does not hold the probe's credential")
@@ -648,10 +665,19 @@ func TestAnEntryBeyondAShrunkPoolIsNobodysButItsOwnSeeds(t *testing.T) {
 // slots 0–3 are about to expire (neither the app nor the pool takes them), so
 // the seed's stamp is the only one the pool carries.
 func TestASeedsStampFromBeyondThePoolIsNotMadeTCPsByASave(t *testing.T) {
-	poolsOfTenConnections(t, func(t *testing.T, build func(string, *TURNCreds) *credPool) {
+	for _, legacy := range []bool{false, true} { // the stamp by relay (used_on), or an older file's one last use
+		t.Run(fmt.Sprintf("legacy=%v", legacy), func(t *testing.T) { seedsStampFromAnotherLeg(t, legacy) })
+	}
+}
+
+func seedsStampFromAnotherLeg(t *testing.T, legacy bool) {
+	poolsOfTenConnections(t, func(t *testing.T, build func(*testing.T, string, *TURNCreds) *credPool) {
 		path, seed := shrunkPoolFile(t)
 		f := readCacheJSON(t, path)
 		delete(f, "relay_leg")
+		if legacy {
+			delete(f["creds"].([]any)[4].(map[string]any), "used_on")
+		}
 		for i, e := range f["creds"].([]any)[:4] {
 			e.(map[string]any)["username"] = fmt.Sprintf("%d:about-to-expire-%d", time.Now().Add(10*time.Minute).Unix(), i)
 		}
@@ -659,7 +685,7 @@ func TestASeedsStampFromBeyondThePoolIsNotMadeTCPsByASave(t *testing.T) {
 		if err := os.WriteFile(path, b, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		cp := build(path, seed)
+		cp := build(t, path, seed)
 		if _, _, _, usedAgo := seedAsPlaced(cp); !near(usedAgo, 272*time.Second) {
 			t.Fatalf("the fixture: the seed's last use is not the file's (known: %v)", usedAgo >= 0)
 		}
@@ -668,6 +694,111 @@ func TestASeedsStampFromBeyondThePoolIsNotMadeTCPsByASave(t *testing.T) {
 			t.Fatalf("the saved file calls its stamps TCP's — the seed's came from a file of another leg and holds ten minutes")
 		}
 	})
+}
+
+// oneEntryBeyondFile: a cache with ONE credential, in slot 4 of a larger pool,
+// last used on relayA `age` ago — written over leg ("": a file that does not
+// say), its history by relay or (legacy) as an older file's one last use.
+func oneEntryBeyondFile(t *testing.T, leg string, age time.Duration, legacy bool) string {
+	t.Helper()
+	used := time.Now().Add(-age).Unix()
+	entry := map[string]any{"slot": 4, "address": relayA, "addresses": []string{relayA}, "username": futureUser("left-beyond"), "password": "p", "last_used_at": used}
+	if !legacy {
+		entry["used_on"] = map[string]int64{relayA: used}
+	}
+	f := map[string]any{"version": credCacheVersion, "saved_at": time.Now().Unix(), "mode": credCacheModeAnon, "creds": []any{entry}}
+	if leg != "" {
+		f["relay_leg"] = leg
+	}
+	b, _ := json.Marshal(f)
+	path := filepath.Join(t.TempDir(), "creds-pool.json")
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// An entry beyond the pool that NOBODY takes leaves nothing in the pool — and
+// nothing in what the pool says of its own stamps. The loader counted its
+// stamp as one «read from a file of another leg», so for ten minutes the file
+// this pool wrote named no leg although every stamp in it was the pool's own,
+// made over TCP: an old cache written over UDP (or one that does not say), a
+// start over TCP with fewer connections and a fresh credential from VK, and
+// the next start 272 s later waited 328 s more — the ten minutes that the 190
+// s were made to end.
+func TestAnEntryBeyondThePoolThatNobodyTakesLeavesTheNewFileItsLeg(t *testing.T) {
+	for _, c := range []struct {
+		leg    string
+		legacy bool
+	}{{"udp", false}, {"udp", true}, {"", false}, {"", true}, {"tcp", false}} {
+		t.Run(fmt.Sprintf("the old file's leg=%q legacy=%v", c.leg, c.legacy), func(t *testing.T) {
+			poolsOfTenConnections(t, func(t *testing.T, build func(*testing.T, string, *TURNCreds) *credPool) {
+				path := oneEntryBeyondFile(t, c.leg, 30*time.Second, c.legacy)
+				probe := SeedCreds(relayA, futureUser("a-fresh-probe"), "p", nil)
+				cp := build(t, path, probe)
+				if _, _, slot, err := cp.get(0, false); err != nil || slot != 0 {
+					t.Fatalf("the fixture: conn 0 was not seated on the fresh credential (slot %d, %v)", slot, err)
+				}
+				cp.saveToDisk() // the pool at work: its one credential in use, over TCP
+				f := readCacheJSON(t, path)
+				creds := f["creds"].([]any)
+				if len(creds) != 1 || creds[0].(map[string]any)["username"] != probe.Username {
+					t.Fatalf("the fixture: the saved file holds %d credentials, want the fresh one alone", len(creds))
+				}
+				saved := creds[0].(map[string]any)
+				if at, _ := saved["last_used_at"].(float64); at == 0 {
+					t.Fatalf("the fixture: the fresh credential's use is not in the saved file")
+				}
+				if leg, _ := f["relay_leg"].(string); leg != credCacheLegTCP {
+					t.Errorf("the file names its leg as %q, want tcp: every stamp in it is this pool's own", leg)
+				}
+				// …272 s later: the same file with its stamps that much older.
+				then := time.Now().Add(-272 * time.Second).Unix()
+				saved["last_used_at"] = then
+				if on, ok := saved["used_on"].(map[string]any); ok {
+					for relay := range on {
+						on[relay] = then
+					}
+				}
+				f["saved_at"] = then
+				b, _ := json.Marshal(f)
+				later := filepath.Join(filepath.Dir(path), "272-seconds-later.json")
+				if err := os.WriteFile(later, b, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				next := holdPool(t, 4, later, true)
+				if left := stampLeft(next); left != 0 {
+					t.Errorf("272 s later a pool over TCP holds the credential %v more, want none — 190 s behind a use over TCP", left.Round(time.Second))
+				}
+			})
+		})
+	}
+}
+
+// …and only what came from BEYOND the pool is counted at the seed: a twin the
+// seed finds IN the pool carries the pool's own stamps as well as the file's
+// (the file's were counted at the load) — a use this pool made over TCP is not
+// «read from a file of another leg», whoever's seed folds it.
+func TestASeedsTwinInThePoolIsNotCountedAsTheFiles(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "creds-pool.json") // no file: nothing read, the pool's stamps are all its own
+	cp := holdPool(t, 4, path, true)
+	user := futureUser("used-by-this-pool")
+	cp.seedSlot(1, relayA, SeedCreds(relayA, user, "p", nil))
+	cp.mu.Lock()
+	if c := cp.pool[1].creds; c == nil || c.Username != user {
+		cp.mu.Unlock()
+		t.Fatalf("the fixture: slot 1 does not hold the credential")
+	}
+	cp.histPtrLocked(1, relayA).lastUsedAt = time.Now() // this pool's own use, over TCP
+	cp.mu.Unlock()
+	cp.seedSlot(0, relayA, SeedCreds(relayA, user, "p", nil)) // the same credential as a seed: its twin is in the pool
+	if _, got, _, usedAgo := seedAsPlaced(cp); got != user || usedAgo < 0 {
+		t.Fatalf("the fixture: the seed did not take its twin's use (in slot 0: %v, a use known: %v)", got == user, usedAgo >= 0)
+	}
+	cp.saveToDisk()
+	if leg, _ := readCacheJSON(t, path)["relay_leg"].(string); leg != credCacheLegTCP {
+		t.Fatalf("the file names its leg as %q, want tcp: the pool read no stamp from any file", leg)
+	}
 }
 
 // The line a seed says of its wait names when the seats were last held — from

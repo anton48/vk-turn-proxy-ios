@@ -181,6 +181,18 @@ func (cp *credPool) noteFileStampLocked(at time.Time) {
 	}
 }
 
+// noteFileStampsOfLocked: the stamps of use the cache file held for one entry
+// — its own and each relay's — counted as noteFileStampLocked counts one (a
+// moment never set counts for nothing). For an entry the loader gave no slot
+// (cp.beyond) whose history a seed takes after all: its stamps come into the
+// pool at that moment, and not before. Caller holds cp.mu.
+func (cp *credPool) noteFileStampsOfLocked(e *credPoolEntry) {
+	cp.noteFileStampLocked(e.lastUsedAt)
+	for _, h := range e.on {
+		cp.noteFileStampLocked(h.lastUsedAt)
+	}
+}
+
 // legForFileLocked: the leg the file written at `now` names for its stamps —
 // none while it still carries another leg's. Caller holds cp.mu.
 func (cp *credPool) legForFileLocked(now time.Time) string {

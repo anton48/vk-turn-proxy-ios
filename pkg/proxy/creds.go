@@ -1637,11 +1637,14 @@ func (cp *credPool) seedSlot(slot int, addr string, creds *TURNCreds) {
 	if creds != nil && cp.mode != credCacheModeCookie {
 		// The twin is found in the pool — or, when the pool is smaller than the
 		// one that wrote the file, among the entries that got no slot.
-		for _, e := range append(append([]credPoolEntry{}, cp.pool...), beyond...) {
+		for i, e := range append(append([]credPoolEntry{}, cp.pool...), beyond...) {
 			if e.creds == nil || e.creds.Username != creds.Username {
 				continue
 			}
 			seedHist, seedOn = twinHistory(seedHist, seedOn, &e)
+			if i >= len(cp.pool) {
+				cp.noteFileStampsOfLocked(&e) // from beyond the pool: its stamps come into the pool only now
+			}
 			if len(e.creds.Addresses) > 0 {
 				creds.Addresses = dedupeAddrs(append(append([]string{}, creds.Addresses...), e.creds.Addresses...))
 				if creds.Address == "" {
@@ -2024,7 +2027,9 @@ func (cp *credPool) loadFromDisk() {
 				continue
 			}
 			h := &relayHist{lastUsedAt: time.Unix(unix, 0)}
-			cp.noteFileStampLocked(h.lastUsedAt)
+			if !beyond { // an entry given no slot: counted when a seed takes it, if one does (seedSlot)
+				cp.noteFileStampLocked(h.lastUsedAt)
+			}
 			if ready := h.lastUsedAt.Add(hold); now.Before(ready) {
 				h.availableAt = ready
 			}
@@ -2040,7 +2045,9 @@ func (cp *credPool) loadFromDisk() {
 		}
 		if len(on) == 0 && !star && entry.LastUsedAt > 0 {
 			lastUsed = time.Unix(entry.LastUsedAt, 0)
-			cp.noteFileStampLocked(lastUsed)
+			if !beyond {
+				cp.noteFileStampLocked(lastUsed)
+			}
 			ready := lastUsed.Add(hold)
 			if now.Before(ready) {
 				availableAt = ready
@@ -2064,6 +2071,11 @@ func (cp *credPool) loadFromDisk() {
 			// was slot 4 of a pool that now has four. Left out here, the seed
 			// was placed bare: one relay of the two VK named (nothing to fail
 			// over to) and no last use (the user's review of 0d8063b).
+			// 🚫 Its stamps are NOT counted here as «read from a file of another
+			// leg» (noteFileStampLocked): an entry nobody takes leaves nothing
+			// in the pool, and counted at the load it kept the file this pool
+			// wrote from naming its leg — every stamp in it the pool's own
+			// (the user's review of 0a7a6bd). The seed that takes it counts it.
 			cp.beyond = append(cp.beyond, credPoolEntry{
 				creds:     &TURNCreds{Username: creds.Username, Address: creds.Address, Addresses: creds.Addresses},
 				relayHist: relayHist{lastUsedAt: lastUsed, availableAt: availableAt},
