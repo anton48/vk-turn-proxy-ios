@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"log"
+	"slices"
 	"sort"
 	"time"
 )
@@ -121,6 +122,33 @@ func (cp *credPool) waitsOnItsClockLocked(slot int, now time.Time) (relay string
 	}
 	relay = cp.dialNowLocked(slot)
 	return relay, cp.clockLocked(slot, relay).Sub(now)
+}
+
+// longerWaitSlotLocked: where a credential the seed displaced may go in a pool
+// with no empty slot — the slot, other than the seed's, whose credential waits
+// LONGEST on its relay's clock (waitsOnItsClockLocked; no fetch in flight for
+// it), if that wait is longer than the displaced one's own `wait`. Only a
+// displaced credential the pool would hand out (credsValid), and only a slot
+// in which it would dial what it dialled in its own — under an override list
+// a slot's relay is the list's word. Equal waits: the lower number. -1: none
+// — the displaced credential is dropped, as it always was. Caller holds cp.mu.
+func (cp *credPool) longerWaitSlotLocked(seedSlot int, displaced *credPoolEntry, wait time.Duration) (slot int, relay string, longest time.Duration) {
+	slot, longest = -1, wait
+	if !credsValid(displaced.creds) {
+		return slot, "", 0
+	}
+	now := time.Now()
+	for i := range cp.pool {
+		if i == seedSlot || cp.pool[i].fetching {
+			continue
+		}
+		on, left := cp.waitsOnItsClockLocked(i, now)
+		if on == "" || left <= longest || !slices.Equal(cp.candidatesForSlot(i, displaced.creds), displaced.addrs) {
+			continue
+		}
+		slot, relay, longest = i, on, left
+	}
+	return slot, relay, longest
 }
 
 // dialsAnotherRelayLocked (cookie mode): slot's credential dials one relay and

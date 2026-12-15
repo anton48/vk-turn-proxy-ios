@@ -11,6 +11,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -536,34 +537,47 @@ func seatedNow(cp *credPool) int {
 	return n
 }
 
+// inFakeTime runs a case under a clock of its own (testing/synctest): «ten
+// seconds from usable» is ten seconds exactly, whatever part of a real second
+// the test starts in — a cache's stamps are whole seconds, and against the
+// real clock a wait of «a second» was anything from nothing to one — and
+// sleeping the wait out costs no time.
+func inFakeTime(t *testing.T, name string, f func(t *testing.T)) {
+	t.Run(name, func(t *testing.T) { synctest.Test(t, f) })
+}
+
+// The waits of a pool with the UDP windows (ten minutes behind a use): a
+// relay used `soon` ago is ten seconds from usable, one used `late` ago a
+// hundred and sixty.
+const soon, late = 590 * time.Second, 440 * time.Second
+
 // A seed the pool would never hand out takes nobody's place. The extension is
 // started by the system too — with the saved VPN configuration, whose seed is
 // as old as the last Connect: expired, or inside the half hour the pool keeps
-// clear of an expiry. Placed all the same, it took the slot of a credential a
-// second from usable (and, as a sibling, of one more) — and was then no use:
-// ten seats where the pool had twenty.
+// clear of an expiry. Placed all the same, it took the slot of a credential
+// ten seconds from usable (and, as a sibling, of one more) — and was then no
+// use: ten seats where the pool had twenty.
 func TestASeedThePoolWouldNotHandOutTakesNobodysPlace(t *testing.T) {
-	second := 599 * time.Second // the ten minutes of a UDP pool, less a second: usable within the second
 	for _, c := range []struct {
 		name string
 		left time.Duration
 	}{{"expired", -time.Minute}, {"twenty minutes left — inside the half hour kept clear", 20 * time.Minute}} {
-		t.Run("the seed's further relay: "+c.name, func(t *testing.T) {
-			cp := cookiePoolWithoutVK(t, cookieCacheOnClocks(t, []string{relayA, relayB}, map[string]time.Duration{relayB: second}), 2)
+		inFakeTime(t, "the seed's further relay: "+c.name, func(t *testing.T) {
+			cp := cookiePoolWithoutVK(t, cookieCacheOnClocks(t, []string{relayA, relayB}, map[string]time.Duration{relayB: soon}), 2)
 			cp.seedSlot(0, relayC, SeedCreds(relayC, userExpiring(c.left, "seed"), "pw", []string{relayC, relayE}))
 			wantSeedSlots(t, cp, "0:A:cached-A", "1:B:cached-B")
-			time.Sleep(1100 * time.Millisecond)
+			time.Sleep(11 * time.Second)
 			if n := seatedNow(cp); n != 2*connsPerSlot {
-				t.Fatalf("a second later the pool seats %d connections, want twenty — both cached credentials are good", n)
+				t.Fatalf("eleven seconds later the pool seats %d connections, want twenty — both cached credentials are good", n)
 			}
 		})
-		t.Run("the seed's own slot: "+c.name, func(t *testing.T) {
-			cp := cookiePoolWithoutVK(t, cookieCacheOnClocks(t, []string{relayA, relayB}, map[string]time.Duration{relayA: second, relayB: second}), 2)
+		inFakeTime(t, "the seed's own slot: "+c.name, func(t *testing.T) {
+			cp := cookiePoolWithoutVK(t, cookieCacheOnClocks(t, []string{relayA, relayB}, map[string]time.Duration{relayA: soon, relayB: soon}), 2)
 			cp.seedSlot(0, relayC, SeedCreds(relayC, userExpiring(c.left, "seed"), "pw", []string{relayC, relayE}))
 			wantSeedSlots(t, cp, "0:A:cached-A", "1:B:cached-B")
-			time.Sleep(1100 * time.Millisecond)
+			time.Sleep(11 * time.Second)
 			if n := seatedNow(cp); n != 2*connsPerSlot {
-				t.Fatalf("a second later the pool seats %d connections, want twenty — both cached credentials are good", n)
+				t.Fatalf("eleven seconds later the pool seats %d connections, want twenty — both cached credentials are good", n)
 			}
 		})
 	}
@@ -578,36 +592,146 @@ func TestASeedThePoolWouldNotHandOutTakesNobodysPlace(t *testing.T) {
 	})
 }
 
-// Of two slots that wait, the one with the LONGER wait gives way — whatever
-// their numbers. VK named A and C with the seed; A is ten seconds from
-// usable, B a hundred and sixty. Taken in the order of the slots, the seed's
-// own slot on A gave way to C and the pool was left with C and B: ten seats
-// for 160 s where A and C give twenty in ten — and none at all for that time
-// if C, a relay nobody has dialled yet, does not answer.
-func TestTheSlotWithTheLongerWaitGivesWayFirst(t *testing.T) {
-	short, long := 599*time.Second, 440*time.Second // a second, and 160 s, from usable
+// When a free relay comes into a FULL pool, what leaves is the credential
+// with the LONGEST wait — whatever its slot's number, and whichever of the
+// seed's relays VK happened to name first. A is ten seconds from usable, B a
+// hundred and sixty, and the seed brings a free C beside A:
+//   - named [A, C], the seed sits on A in slot 0, and taken by slot number
+//     its own slot gave way to C — the pool kept C and B;
+//   - named [C, A], the seed took slot 0 for C, and the credential standing
+//     there — A's, ten seconds from usable — had no free slot to move to and
+//     was dropped: C and B again.
+//
+// Ten seats for 160 s where A and C give twenty in ten — and none at all for
+// that time if C, a relay nobody has dialled yet, does not answer.
+func TestTheCredentialWithTheLongestWaitIsTheOneThatLeaves(t *testing.T) {
 	for _, c := range []struct {
-		name      string
-		a, b      time.Duration
-		want      []string
-		aSecondOn int
+		name  string
+		a, b  time.Duration
+		named []string
+		want  []string
 	}{
-		{"slot 0 waits a second, slot 1 long: slot 1 gives way", short, long, []string{"0:A:seed", "1:C:seed"}, 2 * connsPerSlot},
-		{"slot 0 waits long, slot 1 a second: slot 0 gives way", long, short, []string{"0:C:seed", "1:B:cached-B"}, 2 * connsPerSlot},
+		{"A soon, B late; VK names A first", soon, late, []string{relayA, relayC}, []string{"0:A:seed", "1:C:seed"}},
+		{"A soon, B late; VK names C first", soon, late, []string{relayC, relayA}, []string{"0:C:seed", "1:A:cached-A"}},
+		{"A late, B soon; VK names A first", late, soon, []string{relayA, relayC}, []string{"0:C:seed", "1:B:cached-B"}},
+		{"A late, B soon; VK names C first", late, soon, []string{relayC, relayA}, []string{"0:C:seed", "1:B:cached-B"}},
 	} {
-		t.Run(c.name, func(t *testing.T) {
+		inFakeTime(t, c.name, func(t *testing.T) {
 			cp := cookiePoolWithoutVK(t, cookieCacheOnClocks(t, []string{relayA, relayB}, map[string]time.Duration{relayA: c.a, relayB: c.b}), 2)
-			cp.seedSlot(0, relayA, SeedCreds(relayA, futureUser("seed"), "pw", []string{relayA, relayC}))
+			logged := captureLog(t)
+			cp.seedSlot(0, c.named[0], SeedCreds(c.named[0], futureUser("seed"), "pw", c.named))
 			wantSeedSlots(t, cp, c.want...)
+			if said, moved := strings.Count(logged(), " gives way to the one the seed displaced from slot 0"), c.want[1] == "1:A:cached-A"; (said == 1) != moved {
+				t.Fatalf("the displaced credential's move was said %d time(s); it moved: %v", said, moved)
+			}
 			if n := seatedNow(cp); n != connsPerSlot {
 				t.Fatalf("at the start the pool seats %d connections, want the ten of the free relay", n)
 			}
-			time.Sleep(1100 * time.Millisecond)
-			if n := connsPerSlot + seatedNow(cp); n != c.aSecondOn {
-				t.Fatalf("a second later %d connections are seated in all, want %d — the short wait is over", n, c.aSecondOn)
+			time.Sleep(11 * time.Second)
+			if n := connsPerSlot + seatedNow(cp); n != 2*connsPerSlot {
+				t.Fatalf("eleven seconds later %d connections are seated in all, want twenty — the short wait is over", n)
 			}
 		})
 	}
+	// The same in anonymous mode, where every credential is an identity of
+	// its own: the one the seed displaces from slot 0, ten seconds from
+	// usable, is kept in place of the one a hundred and sixty away.
+	inFakeTime(t, "anonymous mode: the displaced credential takes the slot of a longer wait", func(t *testing.T) {
+		path, _ := twoEntryFile(t, soon, late)
+		cp := holdPool(t, 2, path, false)
+		cp.seedSlot(0, relayA, SeedCreds(relayA, futureUser("seed"), "pw", nil))
+		wantSeedSlots(t, cp, "0:A:seed", "1:A:slot-zero")
+	})
+	inFakeTime(t, "anonymous mode: a longer wait displaced beside a shorter one is dropped, as it was", func(t *testing.T) {
+		path, _ := twoEntryFile(t, late, soon)
+		cp := holdPool(t, 2, path, false)
+		cp.seedSlot(0, relayA, SeedCreds(relayA, futureUser("seed"), "pw", nil))
+		wantSeedSlots(t, cp, "0:A:seed", "1:A:slot-one")
+	})
+}
+
+// The same through the pools production builds (the proxy's own and the csqtt
+// bridge's; the real clock — ten seconds against a hundred and sixty leaves
+// room for any part of a second): VK names the free relay FIRST, and the pool
+// keeps it and the credential ten seconds from usable.
+func TestAFullPoolLosesItsLongestWaitWhicheverRelayVKNamesFirst(t *testing.T) {
+	cookieTestMode(t)
+	for _, named := range [][]string{{relayC, relayA}, {relayA, relayC}} {
+		t.Run("VK names "+seedRelayNames[named[0]]+" first", func(t *testing.T) {
+			poolsOfConnections(t, 2*connsPerSlot, func(t *testing.T, build func(*testing.T, string, *TURNCreds) *credPool) {
+				path := cookieCacheOnClocks(t, []string{relayA, relayB}, map[string]time.Duration{relayA: soon, relayB: late})
+				cp := build(t, path, SeedCreds(named[0], futureUser("seed"), "pw", named))
+				relays := map[string]bool{}
+				for _, slot := range seedSlotsOf(t, cp) {
+					relays[strings.Split(slot, ":")[1]] = true
+				}
+				if len(relays) != 2 || !relays["A"] || !relays["C"] {
+					t.Fatalf("the pool dials %v, want A (ten seconds from usable) and C (free) — B, a hundred and sixty away, is the one to leave", seedSlotsOf(t, cp))
+				}
+			})
+		})
+	}
+}
+
+// …and nothing else leaves for it. The credential the seed displaces takes a
+// slot only from one that waits LONGER than itself, that nobody holds or is
+// refilling, in which it would dial its own relay — and only if the pool
+// would hand it out at all.
+func TestTheDisplacedCredentialTakesNoOtherSlot(t *testing.T) {
+	const justUsed = time.Second // ten minutes less a second from usable
+	for _, c := range []struct {
+		name  string
+		slots []string
+		used  map[string]time.Duration
+		seed  string // its one relay
+		spoil func(cp *credPool)
+		want  []string
+	}{
+		{"an equal wait stays: the displaced one is dropped, as it was", []string{relayA, relayB}, map[string]time.Duration{relayA: soon, relayB: soon}, relayC, nil,
+			[]string{"0:C:seed", "1:B:cached-B"}},
+		{"of two longer waits the LONGEST leaves", []string{relayA, relayB, relayE}, map[string]time.Duration{relayA: soon, relayB: 500 * time.Second, relayE: late}, relayC, nil,
+			[]string{"0:C:seed", "1:B:cached-B", "2:A:cached-A"}},
+		{"the seed itself waits longest: its slot is its own", []string{relayA, relayB}, map[string]time.Duration{relayA: soon, relayB: soon, relayE: justUsed}, relayE, nil,
+			[]string{"0:E:seed", "1:B:cached-B"}},
+		{"the displaced credential is itself too near its expiry", []string{relayA, relayB}, map[string]time.Duration{relayA: soon, relayB: late}, relayC,
+			func(cp *credPool) {
+				cp.pool[0].creds = &TURNCreds{Username: userExpiring(20*time.Minute, "cached-A"), Password: "p", Address: relayA, Addresses: []string{relayA}}
+			},
+			[]string{"0:C:seed", "1:B:cached-B"}},
+		{"a refill is in flight for the slot that waits longer", []string{relayA, relayB}, map[string]time.Duration{relayA: soon, relayB: late}, relayC,
+			func(cp *credPool) { cp.pool[1].fetching = true },
+			[]string{"0:C:seed", "1:B:cached-B"}},
+	} {
+		inFakeTime(t, c.name, func(t *testing.T) {
+			cp := cookiePoolWithoutVK(t, cookieCacheOnClocks(t, c.slots, c.used), len(c.slots))
+			if c.spoil != nil {
+				cp.mu.Lock()
+				c.spoil(cp)
+				cp.mu.Unlock()
+			}
+			cp.seedSlot(0, c.seed, SeedCreds(c.seed, futureUser("seed"), "pw", nil))
+			wantSeedSlots(t, cp, c.want...)
+		})
+	}
+	// Under a list a slot's relay is the list's word: a credential displaced
+	// from a slot behind `$vkurls` does not go into a slot with a fixed entry,
+	// however long that one waits — it takes the next longest that dials VK's.
+	inFakeTime(t, "a slot the list gives another relay", func(t *testing.T) {
+		cp := cookiePoolWithoutVK(t, cookieCacheOnClocks(t, nil, map[string]time.Duration{relayO: justUsed, relayA: soon, relayB: late}), 3)
+		cp.setOverride(turnOverride{servers: []string{relayO, TURNServersVK}})
+		cp.mu.Lock()
+		for slot, on := range []string{relayO, relayA, relayB} { // slot 0 on the list's fixed entry, 1 and 2 on VK's own
+			creds := &TURNCreds{Username: futureUser("cached-" + seedRelayNames[on]), Password: "p", Address: on, Addresses: []string{on}}
+			if slot == 0 {
+				creds.Address, creds.Addresses = relayF, []string{relayF} // what VK named; the list dials O
+			}
+			cp.placeLocked(slot, credPoolEntry{addr: creds.Address, addrs: cp.candidatesForSlot(slot, creds), creds: creds, ts: time.Now()})
+		}
+		cp.mu.Unlock()
+		wantSeedSlots(t, cp, "0:O:cached-O", "1:A:cached-A", "2:B:cached-B")
+		cp.seedSlot(1, relayC, SeedCreds(relayC, futureUser("seed"), "pw", nil))
+		wantSeedSlots(t, cp, "0:O:cached-O", "1:C:seed", "2:A:cached-A")
+	})
 }
 
 // A warm cache: slot 0 holds a fresh credential and the seed is ignored — the

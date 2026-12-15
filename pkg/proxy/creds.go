@@ -1625,9 +1625,11 @@ func (cp *credPool) seedSlot(slot int, addr string, creds *TURNCreds) {
 	// per relay VK named with it (seedsiblings.go), and a cached seed that is
 	// one of them must not overwrite its sibling on the other relay.
 	var displaced *credPoolEntry
+	var displacedWait time.Duration // how long it still waits on its relay's clock — asked while it stands in its slot
 	if entry := cp.pool[slot]; entry.creds != nil && (entry.creds.Username != creds.Username || cp.dialsAnotherRelayLocked(slot, creds)) {
 		copyEntry := entry
 		displaced = &copyEntry
+		displacedWait = time.Until(cp.clockLocked(slot, cp.dialNowLocked(slot)))
 	}
 	// The seed names ONE relay (the app's cache read hands over `address`); its
 	// twin loaded from disk — the same credential, found by username below and
@@ -1745,6 +1747,20 @@ func (cp *credPool) seedSlot(slot int, addr string, creds *TURNCreds) {
 			}
 		}
 	}
+	// No empty slot: a pool that is full loses the credential with the LONGEST
+	// wait, not the one that happened to stand in the seed's slot. With A ten
+	// seconds from usable in slot 0, B a hundred and sixty in slot 1 and a
+	// seed on a free C, A was dropped and the pool kept C and B — ten seats
+	// for 160 s, none if C stayed silent (the user's review of 5e6f6e1; for
+	// the seed's further relays the same choice is made in seedsiblings.go).
+	var outwaited seedSibling
+	if displaced != nil && relocatedTo < 0 {
+		if i, relay, wait := cp.longerWaitSlotLocked(slot, displaced, displacedWait); i >= 0 {
+			cp.placeLocked(i, *displaced)
+			relocatedTo = i
+			outwaited = seedSibling{slot: i, gaveWay: relay, wait: wait}
+		}
+	}
 	// Cookie mode: the seed's credential on every other relay VK named with it
 	// that nobody dials — behind the dedup passes and the relocation above, so
 	// that whatever they left in place is found there (seedsiblings.go).
@@ -1783,7 +1799,12 @@ func (cp *credPool) seedSlot(slot int, addr string, creds *TURNCreds) {
 		if relocatedTo >= 0 {
 			log.Printf("credpool: relocated pre-seed pending cred from slot %d to slot %d (will become usable when its saturation cooldown expires)",
 				slot, relocatedTo)
-		} else if displaced != nil {
+		}
+		if outwaited.gaveWay != "" {
+			log.Printf("credpool: slot %d: the credential waiting %s more on relay %s gives way to the one the seed displaced from slot %d, %s from usable (a full pool loses the longest wait)",
+				outwaited.slot, outwaited.wait.Round(time.Second), outwaited.gaveWay, slot, displacedWait.Round(time.Second))
+		}
+		if relocatedTo < 0 && displaced != nil {
 			log.Printf("credpool: pre-seed pending cred at slot %d had no empty slot to relocate to, dropped",
 				slot)
 		}
