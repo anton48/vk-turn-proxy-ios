@@ -1233,6 +1233,14 @@ type credPool struct {
 	fileLegTCP          bool
 	otherLegStampsUntil time.Time
 
+	// beyond: what the cache file knew of the credentials whose slot lies
+	// beyond this pool's size (Connections lowered between two starts) — the
+	// relays VK named with each and its history; no password, and no slot.
+	// The app picks its seed from the WHOLE file: a seed that is one of these
+	// takes what is its own (seedSlot), and the first seed placed drops the
+	// rest. Read by nobody else and written to no file.
+	beyond []credPoolEntry
+
 	// The relay health (relayhealth.go, credpool_relay.go): the standing of
 	// every relay address by host:port, the user's override setting, each
 	// connection's cursor among a credential's candidates, and the pause after
@@ -1577,6 +1585,8 @@ func poolSizeForNumConns(n int) int {
 // and seedSlot recognizes that and no-ops.
 func (cp *credPool) seedSlot(slot int, addr string, creds *TURNCreds) {
 	cp.mu.Lock()
+	beyond := cp.beyond // the file's entries from beyond this pool's size: this seed's to look through, once
+	cp.beyond = nil
 	if len(cp.pool) > slot && cp.isFreshLocked(slot) {
 		// The slot keeps its credential; the relays the seed names that nobody
 		// dials are still worth a slot each (cookie mode — seedsiblings.go).
@@ -1625,8 +1635,9 @@ func (cp *credPool) seedSlot(slot int, addr string, creds *TURNCreds) {
 	var seedHist relayHist
 	var seedOn map[string]*relayHist
 	if creds != nil && cp.mode != credCacheModeCookie {
-		for i := range cp.pool {
-			e := cp.pool[i]
+		// The twin is found in the pool — or, when the pool is smaller than the
+		// one that wrote the file, among the entries that got no slot.
+		for _, e := range append(append([]credPoolEntry{}, cp.pool...), beyond...) {
 			if e.creds == nil || e.creds.Username != creds.Username {
 				continue
 			}
@@ -1707,6 +1718,7 @@ func (cp *credPool) seedSlot(slot int, addr string, creds *TURNCreds) {
 		}
 	}
 	seedWait := cp.clockLocked(slot, cp.dialNowLocked(slot))
+	seedUsed := cp.lastUseSaidLocked(slot) // under the lock, and from the record the wait comes from
 	// Relocate the pre-seed pending cred (if any) into the first now-
 	// empty slot. We'd rather keep it pending and have it become
 	// usable in 10 min than discard a perfectly good cred and pay
@@ -1742,8 +1754,19 @@ func (cp *credPool) seedSlot(slot int, addr string, creds *TURNCreds) {
 				relayTwins, addr)
 		}
 		if now := time.Now(); seedWait.After(now) {
-			log.Printf("credpool: seeded slot %d is pending — its relay was used %s ago (the relay's clock) — usable in %s",
-				slot, now.Sub(cp.relayUsedAt[cp.candidatesLocked(slot)[0]]).Round(time.Second), seedWait.Sub(now).Round(time.Second))
+			// What is said of the last use comes from the record the wait comes
+			// from — the relay's clock in cookie mode, the credential's own
+			// history otherwise (that map is empty there: «2562047h ago»).
+			switch left := seedWait.Sub(now).Round(time.Second); {
+			case seedUsed.IsZero():
+				log.Printf("credpool: seeded slot %d is pending — usable in %s", slot, left)
+			case cp.mode == credCacheModeCookie:
+				log.Printf("credpool: seeded slot %d is pending — its relay was used %s ago (the relay's clock) — usable in %s",
+					slot, now.Sub(seedUsed).Round(time.Second), left)
+			default:
+				log.Printf("credpool: seeded slot %d is pending — its credential was last used %s ago — usable in %s",
+					slot, now.Sub(seedUsed).Round(time.Second), left)
+			}
 		}
 		if relocatedTo >= 0 {
 			log.Printf("credpool: relocated pre-seed pending cred from slot %d to slot %d (will become usable when its saturation cooldown expires)",
@@ -1910,7 +1933,8 @@ func (cp *credPool) runPeriodicSave(ctx context.Context) {
 // loadFromDisk populates the pool from cachePath (JSON written by a prior
 // process). Skips entries whose username-encoded expiry has elapsed
 // (with credExpiryBuffer margin), entries whose slot index exceeds the
-// current pool size (handles users shrinking NumConns between launches),
+// current pool size (handles users shrinking NumConns between launches —
+// what the file knew of those is kept aside for the seed: cp.beyond),
 // and the whole file on parse error or version mismatch — the pool just
 // stays empty in those cases and the normal fetch path takes over.
 //
@@ -1951,10 +1975,9 @@ func (cp *credPool) loadFromDisk() {
 	cp.fileLegTCP = f.RelayLeg == credCacheLegTCP // before any stamp is read: what a stamp of use holds depends on it (tcphold.go)
 	hold := cp.fileStampHoldLocked()
 	for _, entry := range f.Creds {
-		if entry.Slot < 0 || entry.Slot >= cp.size {
-			skipped++
-			continue
-		}
+		// A slot this pool does not have: the entry is given none — but it is
+		// read like the others, for the seed's sake (cp.beyond, below).
+		beyond := entry.Slot < 0 || entry.Slot >= cp.size
 		vk := dedupeAddrs(append([]string{entry.Address}, entry.Addresses...))
 		creds := &TURNCreds{
 			Username:  entry.Username,
@@ -2034,6 +2057,20 @@ func (cp *credPool) loadFromDisk() {
 		lastUsedSaid := said
 		if cp.mode == credCacheModeCookie {
 			lastUsed, availableAt, on = time.Time{}, time.Time{}, nil
+		}
+		if beyond {
+			// The app's seed may be this very credential — it reads the whole
+			// file, and with slots 0–3 on their clocks its first free entry
+			// was slot 4 of a pool that now has four. Left out here, the seed
+			// was placed bare: one relay of the two VK named (nothing to fail
+			// over to) and no last use (the user's review of 0d8063b).
+			cp.beyond = append(cp.beyond, credPoolEntry{
+				creds:     &TURNCreds{Username: creds.Username, Address: creds.Address, Addresses: creds.Addresses},
+				relayHist: relayHist{lastUsedAt: lastUsed, availableAt: availableAt},
+				on:        on,
+			})
+			skipped++
+			continue
 		}
 		for len(cp.pool) <= entry.Slot {
 			cp.pool = append(cp.pool, credPoolEntry{})

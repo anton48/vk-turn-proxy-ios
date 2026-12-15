@@ -201,6 +201,19 @@ func (cp *credPool) clockLocked(slot int, relay string) time.Time {
 	return cp.histLocked(slot, relay).availableAt
 }
 
+// lastUseSaidLocked: when the seats slot's credential dials for were last
+// held, for a line that explains a wait on the clock — read from the record
+// the clock itself comes from (clockLocked): the relay's in cookie mode
+// (relayUsedAt), the credential's history on the relay it dials otherwise.
+// Zero: the pool knows of no use. Caller holds cp.mu.
+func (cp *credPool) lastUseSaidLocked(slot int) time.Time {
+	relay := cp.dialNowLocked(slot)
+	if cp.mode == credCacheModeCookie {
+		return cp.relayUsedAt[relay]
+	}
+	return cp.histLocked(slot, relay).lastUsedAt
+}
+
 // markLocked: until when the credential in slot is benched ON relay (a 486
 // from it, a path change's smart-pause over the seats held there). A relay
 // without a quota is never benched. Zero: not benched. Caller holds cp.mu.
