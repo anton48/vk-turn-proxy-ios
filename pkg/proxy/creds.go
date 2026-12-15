@@ -1142,11 +1142,23 @@ type credCacheFile struct {
 	Version int              `json:"version"`
 	SavedAt int64            `json:"saved_at"`
 	Mode    string           `json:"mode,omitempty"` // credCacheModeAnon / credCacheModeCookie; absent in files from before it
+	// RelayLeg (since 2026-12-14): the relay leg the stamps below were made
+	// over — credCacheLegTCP / credCacheLegUDP. A stamp of USE written AND read
+	// over TCP holds tcpFileStampHold, not the ten minutes (tcphold.go). Absent:
+	// a file from before the field, or one that still carries another leg's
+	// stamps — every stamp in it keeps the ten minutes.
+	RelayLeg string `json:"relay_leg,omitempty"`
 	Creds   []credCacheEntry `json:"creds"`
 	// RelayUsedAt (cookie mode, since 2026-10-20): relay → the last moment a
 	// lease on it ended (Unix seconds) — the relay's quota clock, which is the
 	// RELAY's under one okcdn user id, not any slot's. Absent in older files.
 	RelayUsedAt map[string]int64 `json:"relay_used_at,omitempty"`
+	// RelayRefusedAt (cookie mode, since 2026-12-14): relay → the last 486 on
+	// it that was saturation (Unix seconds). The same moment stands in
+	// RelayUsedAt too — a reader that does not know this field holds it the
+	// ten minutes there; one that does tells a refusal, which keeps them, from
+	// a use, which over TCP does not.
+	RelayRefusedAt map[string]int64 `json:"relay_refused_at,omitempty"`
 }
 
 type credCacheEntry struct {
@@ -1213,6 +1225,13 @@ type credPool struct {
 	// was read from the cache file (relayClockHold).
 	controlTCP bool
 	born       time.Time
+	// fileLegTCP: the cache file this pool loaded was written over a TCP relay
+	// leg — with controlTCP, its stamps of use hold tcpFileStampHold.
+	// otherLegStampsUntil: until then the pool still carries stamps read from a
+	// file of another leg (or one that did not say), and the file it writes
+	// does not call itself TCP's (tcphold.go).
+	fileLegTCP          bool
+	otherLegStampsUntil time.Time
 
 	// The relay health (relayhealth.go, credpool_relay.go): the standing of
 	// every relay address by host:port, the user's override setting, each
@@ -1913,6 +1932,8 @@ func (cp *credPool) loadFromDisk() {
 
 	now := time.Now()
 	loaded, skipped := 0, 0
+	cp.fileLegTCP = f.RelayLeg == credCacheLegTCP // before any stamp is read: what a stamp of use holds depends on it (tcphold.go)
+	hold := cp.fileStampHoldLocked()
 	for _, entry := range f.Creds {
 		if entry.Slot < 0 || entry.Slot >= cp.size {
 			skipped++
@@ -1964,7 +1985,8 @@ func (cp *credPool) loadFromDisk() {
 				continue
 			}
 			h := &relayHist{lastUsedAt: time.Unix(unix, 0)}
-			if ready := h.lastUsedAt.Add(credSaturationCooldown); now.Before(ready) {
+			cp.noteFileStampLocked(h.lastUsedAt)
+			if ready := h.lastUsedAt.Add(hold); now.Before(ready) {
 				h.availableAt = ready
 			}
 			if h.lastUsedAt.After(said) {
@@ -1979,7 +2001,8 @@ func (cp *credPool) loadFromDisk() {
 		}
 		if len(on) == 0 && !star && entry.LastUsedAt > 0 {
 			lastUsed = time.Unix(entry.LastUsedAt, 0)
-			ready := lastUsed.Add(credSaturationCooldown)
+			cp.noteFileStampLocked(lastUsed)
+			ready := lastUsed.Add(hold)
 			if now.Before(ready) {
 				availableAt = ready
 			}
@@ -2056,7 +2079,9 @@ func (cp *credPool) loadFromDisk() {
 			if relay == "" || unix <= 0 {
 				return
 			}
-			if at := time.Unix(unix, 0); at.After(cp.relayUsedAt[relay]) {
+			at := time.Unix(unix, 0)
+			cp.noteFileStampLocked(at)
+			if at.After(cp.relayUsedAt[relay]) {
 				cp.relayUsedAt[relay] = at
 			}
 		}
@@ -2076,6 +2101,12 @@ func (cp *credPool) loadFromDisk() {
 			for _, entry := range f.Creds {
 				feed(entry.Address, entry.LastUsedAt)
 			}
+		}
+		// A refusal the file tells of is not a use: it keeps its ten minutes
+		// whatever the leg, and no ask overcomes it (tcphold.go). Before the
+		// slots ask their relays' clocks below.
+		for relay, unix := range f.RelayRefusedAt {
+			cp.noteFileRefusalLocked(relay, unix, now)
 		}
 		for i := range cp.pool {
 			if cp.pool[i].creds == nil {
@@ -2119,6 +2150,7 @@ func (cp *credPool) saveToDisk() {
 		SavedAt: now.Unix(),
 		Mode:    cp.mode,
 	}
+	f.RelayLeg = cp.legForFileLocked(now)
 	for slot, entry := range cp.pool {
 		if entry.creds == nil {
 			continue
@@ -2195,6 +2227,15 @@ func (cp *credPool) saveToDisk() {
 					f.RelayUsedAt = map[string]int64{}
 				}
 				f.RelayUsedAt[relay] = at.Unix()
+			}
+		}
+		// …and which of them are refusals — told apart for a reader that asks.
+		for relay, at := range cp.relayRefusedAt {
+			if now.Sub(at) < credSaturationCooldown {
+				if f.RelayRefusedAt == nil {
+					f.RelayRefusedAt = map[string]int64{}
+				}
+				f.RelayRefusedAt[relay] = at.Unix()
 			}
 		}
 	}

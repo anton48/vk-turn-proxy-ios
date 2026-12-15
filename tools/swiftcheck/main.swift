@@ -2976,7 +2976,7 @@ do {
         if let c = tm.range(of: "if let blocked = clearCredCacheIfAuthModeChanged(config: config) {\n                errorMessage = blocked\n                return\n            }") {
             // …and it stands BEFORE the first thing that reads the cache or probes.
             let after = String(tm[c.upperBound...])
-            connectStops = after.range(of: "CredCache.loadValidCred(useCookieAuth: config.useCookieAuth)") != nil
+            connectStops = after.range(of: "CredCache.loadValidCred(useCookieAuth: config.useCookieAuth, relayLegTCP: !config.useUDP)") != nil
                 && !String(tm[..<c.lowerBound]).hasSuffix("_ = ")
         }
         check(connectStops, "🚨 connect() stops on a surviving cache — before anything reads the cache or probes")
@@ -2984,7 +2984,7 @@ do {
         if let sw = tm.range(of: "func switchAndReconnect(") {
             let sbody = String(tm[sw.upperBound...]).prefix(7000)
             if let g = sbody.range(of: "if let blocked = clearCredCacheIfAuthModeChanged(config: config) {"),
-               let seedRead = sbody.range(of: "CredCache.loadValidCred(useCookieAuth: config.useCookieAuth)"), g.lowerBound < seedRead.lowerBound {
+               let seedRead = sbody.range(of: "CredCache.loadValidCred(useCookieAuth: config.useCookieAuth, relayLegTCP: !config.useUDP)"), g.lowerBound < seedRead.lowerBound {
                 let arm = String(sbody[g.upperBound..<seedRead.lowerBound])
                 switchStops = arm.contains("errorMessage = blocked") && arm.contains("await LiveActivityController.shared.releaseHold()")
                     && arm.contains("return .refusedUncleared(reason: blocked)")
@@ -4847,7 +4847,7 @@ do {
 do {
     func file(_ mode: String?, _ user: String = "\(Int(Date().timeIntervalSince1970) + 8 * 3600):u") -> CredCacheFile {
         CredCacheFile(version: CredCache.supportedVersion, saved_at: Int64(Date().timeIntervalSince1970), mode: mode,
-                      creds: [CredCacheEntry(slot: 0, address: "203.0.113.11:19302", addresses: nil, username: user, password: "pw", last_used_at: 0, used_on: nil)], relay_used_at: nil)
+                      creds: [CredCacheEntry(slot: 0, address: "203.0.113.11:19302", addresses: nil, username: user, password: "pw", last_used_at: 0, used_on: nil)], relay_used_at: nil, relay_leg: nil, relay_refused_at: nil)
     }
     // 2026-10-19: every relay VK returned with the credential rides in `addresses`
     // (Go's cache field); the mirror has to carry it through a backup round trip,
@@ -4896,12 +4896,12 @@ do {
     }
     let now = Date().timeIntervalSince1970
     let cookie = file(CredCache.modeCookie), anon = file(CredCache.modeAnon), old = file(nil)
-    check(CredCache.validCred(in: cookie, now: now, useCookieAuth: true) != nil, "a cookie file seeds a cookie connect")
-    check(CredCache.validCred(in: cookie, now: now, useCookieAuth: false) == nil, "🚨 a cookie file gives NO seed to an anonymous connect (the account's cred would deanonymise it)")
-    check(CredCache.validCred(in: anon, now: now, useCookieAuth: false) != nil, "an anonymous file seeds an anonymous connect")
-    check(CredCache.validCred(in: anon, now: now, useCookieAuth: true) == nil, "an anonymous file gives no seed to a cookie connect")
-    check(CredCache.validCred(in: old, now: now, useCookieAuth: false) != nil, "a file from before the field is an anonymous one: it seeds an anonymous connect")
-    check(CredCache.validCred(in: old, now: now, useCookieAuth: true) == nil, "…and not a cookie one")
+    check(CredCache.validCred(in: cookie, now: now, useCookieAuth: true, relayLegTCP: true) != nil, "a cookie file seeds a cookie connect")
+    check(CredCache.validCred(in: cookie, now: now, useCookieAuth: false, relayLegTCP: true) == nil, "🚨 a cookie file gives NO seed to an anonymous connect (the account's cred would deanonymise it)")
+    check(CredCache.validCred(in: anon, now: now, useCookieAuth: false, relayLegTCP: true) != nil, "an anonymous file seeds an anonymous connect")
+    check(CredCache.validCred(in: anon, now: now, useCookieAuth: true, relayLegTCP: true) == nil, "an anonymous file gives no seed to a cookie connect")
+    check(CredCache.validCred(in: old, now: now, useCookieAuth: false, relayLegTCP: true) != nil, "a file from before the field is an anonymous one: it seeds an anonymous connect")
+    check(CredCache.validCred(in: old, now: now, useCookieAuth: true, relayLegTCP: true) == nil, "…and not a cookie one")
     // The round trip BackupManager makes: encode the struct, decode it — the mode survives both ways,
     // and a file without it stays without it (the Go pool reads absent as anonymous).
     let enc = JSONEncoder(); enc.outputFormatting = [.sortedKeys]
@@ -4917,11 +4917,48 @@ do {
     } else {
         check(false, "the old-style cache file did not encode")
     }
+    // 2026-12-14 (stage 3 of the TCP hold, issue #118): a stamp of use written over
+    // a TCP relay leg, for a connect over TCP, holds 190 s — every other
+    // combination the ten minutes. The pool applies the same rule to the same
+    // file (tcphold.go); here it decides whether the cache gives a seed or the
+    // app goes to VK for a fresh credential. RUN on fixtures.
+    do {
+        func used(_ ago: TimeInterval, leg: String?) -> CredCacheFile {
+            CredCacheFile(version: CredCache.supportedVersion, saved_at: Int64(now), mode: CredCache.modeCookie,
+                          creds: [CredCacheEntry(slot: 0, address: "203.0.113.11:19302", addresses: nil, username: "\(Int(now) + 8 * 3600):u", password: "pw",
+                                                 last_used_at: Int64(now - ago), used_on: nil)],
+                          relay_used_at: nil, relay_leg: leg, relay_refused_at: nil)
+        }
+        func seed(_ f: CredCacheFile, tcp: Bool) -> Bool { CredCache.validCred(in: f, now: now, useCookieAuth: true, relayLegTCP: tcp) != nil }
+        check(!seed(used(185, leg: "tcp"), tcp: true), "a cred used 185 s ago gives no seed yet, written and read over TCP")
+        check(seed(used(195, leg: "tcp"), tcp: true), "🚨 a cred used 195 s ago seeds a connect over TCP when its file was written over TCP (190 s, not the ten minutes)")
+        check(!seed(used(300, leg: "tcp"), tcp: false), "🚨 a file written over TCP keeps the ten minutes for a connect over UDP")
+        check(!seed(used(300, leg: "udp"), tcp: true), "🚨 a file written over UDP keeps the ten minutes for a connect over TCP (its allocations run out their lifetime)")
+        check(!seed(used(300, leg: nil), tcp: true), "🚨 a file that names no relay leg keeps the ten minutes")
+        check(seed(used(601, leg: nil), tcp: false), "…and past them it seeds, as ever")
+        check(CredCache.cooldown(for: used(1, leg: "tcp"), relayLegTCP: true) == 190 && CredCache.saturationCooldown == 600, "the two cooldowns are 190 s and 600 s")
+        // The number is the POOL's: tcpFileStampHold = the hold behind a lost path + a save interval.
+        let hold = codeWithoutComments("pkg/proxy/tcphold.go"), creds = codeWithoutComments("pkg/proxy/creds.go")
+        check(hold.contains("const tcpFileStampHold = tcpLostPathHold + credPeriodicSaveInterval") && hold.contains("const tcpLostPathHold = 130 * time.Second")
+              && creds.contains("const credPeriodicSaveInterval = 60 * time.Second") && hold.contains("credCacheLegTCP = \"tcp\""),
+              "🚨 the app's 190 s and \"tcp\" are the pool's own (tcpFileStampHold = 130 s + 60 s; credCacheLegTCP)")
+        // The mirror carries both new fields through the backup's encode and decode.
+        let json = Data("""
+        {"version": \(CredCache.supportedVersion), "saved_at": 1, "mode": "cookie", "relay_leg": "tcp", "creds": [], "relay_used_at": {"203.0.113.11:19302": 1760000000}, "relay_refused_at": {"203.0.113.11:19302": 1760000001}}
+        """.utf8)
+        if let f = try? JSONDecoder().decode(CredCacheFile.self, from: json), let back = try? JSONEncoder().encode(f), let text = String(data: back, encoding: .utf8) {
+            check(f.relay_leg == "tcp" && f.relay_refused_at?["203.0.113.11:19302"] == 1760000001, "the cache mirror reads the file's relay leg and its refusals")
+            check(text.contains("relay_leg") && text.contains("relay_refused_at") && text.contains("1760000001"), "🚨 the cache mirror writes the relay leg and the refusals back (a backup round trip keeps them)")
+        } else { check(false, "the cache mirror decodes and re-encodes a file with `relay_leg` and `relay_refused_at`") }
+        if let data = try? enc.encode(old), let text = String(data: data, encoding: .utf8) {
+            check(!text.contains("relay_leg") && !text.contains("relay_refused_at"), "a file without a relay leg is written without one (the pool reads absent as the ten minutes)")
+        } else { check(false, "the old-style cache file did not encode") }
+    }
     let bm = codeWithoutComments("VKTurnProxy/VKTurnProxy/BackupManager.swift")
     check(bm.contains("JSONDecoder().decode(CredCacheFile.self, from: data)") && bm.contains("try encoder.encode(pool)"),
           "the backup carries the cache as the CredCacheFile struct both ways (so the field above is what carries the mode)")
     let tm = codeWithoutComments("VKTurnProxy/VKTurnProxy/TunnelManager.swift")
-    check(tm.components(separatedBy: "CredCache.loadValidCred(useCookieAuth: config.useCookieAuth)").count == 3
+    check(tm.components(separatedBy: "CredCache.loadValidCred(useCookieAuth: config.useCookieAuth, relayLegTCP: !config.useUDP)").count == 3
           && !tm.contains("loadValidCred()"),
           "both seed reads (connect, the switch) tell the loader the connect's mode")
 }

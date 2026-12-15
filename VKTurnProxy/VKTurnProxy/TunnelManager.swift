@@ -658,7 +658,7 @@ class TunnelManager: ObservableObject {
             // parse error), we fall through to the normal probe loop and
             // the extension's credPool will repopulate the cache on its
             // first successful fetch.
-            if let cached = CredCache.loadValidCred(useCookieAuth: config.useCookieAuth) {
+            if let cached = CredCache.loadValidCred(useCookieAuth: config.useCookieAuth, relayLegTCP: !config.useUDP) {
                 seededTURN = cached
                 SharedLogger.shared.log("[AppDebug] pre-bootstrap: using cached TURN cred from disk (addr=\(cached.address)), skipping captcha probe")
             } else {
@@ -976,7 +976,7 @@ class TunnelManager: ObservableObject {
         // extension cannot be left to do it. The probe runs AFTER the stop on
         // purpose: the app's own sockets are captured by the tunnel, and a
         // probe through it would show VK the server's address, not ours.
-        var seed = CredCache.loadValidCred(useCookieAuth: config.useCookieAuth)
+        var seed = CredCache.loadValidCred(useCookieAuth: config.useCookieAuth, relayLegTCP: !config.useUDP)
         var seedAddresses: [String] = []  // a fresh probe's relay list; a cached seed has its twin on disk
         var probe: UnseededStartPolicy.Probe = seed == nil ? .failed : .seeded
         if seed == nil {

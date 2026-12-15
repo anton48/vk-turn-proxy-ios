@@ -112,14 +112,115 @@ func (cp *credPool) pathChangeHold(udpHold time.Duration) time.Duration {
 }
 
 // relayClockHold is how long the cookie relay clock runs behind a lease that
-// ended at `at`: over TCP tcpLostPathHold for a lease this process saw end;
-// the old window for a stamp from before the pool's birth — it was read from
-// the cache file — and over UDP.
+// ended at `at`: over TCP tcpLostPathHold for a lease this process saw end; a
+// stamp from before the pool's birth was read from the cache file and holds
+// what the file's stamps hold (fileStampHoldLocked); over UDP the old window.
+// Caller holds cp.mu.
 func (cp *credPool) relayClockHold(at time.Time) time.Duration {
 	if cp.controlTCP && !at.Before(cp.born) {
 		return tcpLostPathHold
 	}
+	return cp.fileStampHoldLocked()
+}
+
+// The cache file's stamps (stage 3 of the hold; the user's decision of
+// 2026-12-12 for TCP — over UDP, and for a file that names no leg, the stamps
+// keep the ten minutes they always had).
+//
+// A stamp of USE in the file says "seats of this identity were held on this
+// relay at that moment" — by a process that is gone. What became of its
+// connections the file cannot say: closed (the seats free at once), or the
+// process killed with its flows left to the relay's own TCP — free within
+// tcpLostPathHold. And the stamp itself may be a save interval older than the
+// last moment the seats were held: a slot in use is stamped at each save, and
+// a kill comes any time behind the last one. So a stamp of use written over
+// TCP and read by a pool over TCP holds tcpLostPathHold and a save interval
+// more — not the allocation's ten minutes, which are UDP's truth. In the field
+// (builds 513, 514) a reconnect 71 s and 272 s behind a clean stop made no
+// dial at all: both slots waited on the file's ten minutes, and iOS ended the
+// start at 121 s.
+//
+// 🚫 A stamp of a REFUSAL is another thing (relay_refused_at, cookie mode): a
+// 486 that was saturation is the account's quota on that relay — held, it may
+// be, by another device — and nothing the relay's TCP does ends it. It keeps
+// the ten minutes, and is recorded as a quota cooldown: no ask of the relay
+// overcomes it (pathask.go).
+//
+// 🚫 And a stamp is not laundered through a save: a pool over TCP that loaded
+// a file of another leg holds those stamps ten minutes and writes them back —
+// the file it writes names no leg until they are too old to matter
+// (otherLegStampsUntil), or the next pool would cut a UDP process's stamps to
+// tcpFileStampHold with its allocations still running out their lifetime.
+const (
+	credCacheLegTCP = "tcp"
+	credCacheLegUDP = "udp"
+)
+
+// tcpFileStampHold: how long a stamp of use from a cache file written over TCP
+// bars its seats for a pool over TCP.
+const tcpFileStampHold = tcpLostPathHold + credPeriodicSaveInterval
+
+// fileStampHoldLocked: how long a stamp of use read from the cache file bars
+// its seats. Caller holds cp.mu.
+func (cp *credPool) fileStampHoldLocked() time.Duration {
+	if cp.controlTCP && cp.fileLegTCP {
+		return tcpFileStampHold
+	}
 	return credSaturationCooldown
+}
+
+// noteFileStampLocked: a stamp of use at `at` was read from the cache file. One
+// of another leg — or of a file that did not say — is carried, and saved back,
+// for as long as it bars anything. Caller holds cp.mu.
+func (cp *credPool) noteFileStampLocked(at time.Time) {
+	if cp.fileLegTCP {
+		return
+	}
+	if until := at.Add(credSaturationCooldown); until.After(cp.otherLegStampsUntil) {
+		cp.otherLegStampsUntil = until
+	}
+}
+
+// legForFileLocked: the leg the file written at `now` names for its stamps —
+// none while it still carries another leg's. Caller holds cp.mu.
+func (cp *credPool) legForFileLocked(now time.Time) string {
+	if now.Before(cp.otherLegStampsUntil) {
+		return ""
+	}
+	if cp.controlTCP {
+		return credCacheLegTCP
+	}
+	return credCacheLegUDP
+}
+
+// noteFileRefusalLocked (cookie mode): the cache file tells of a 486 on relay
+// that was saturation, at `unix`. Held the ten minutes from that moment, as a
+// stamp always was: the relay is benched (over TCP — over UDP the file's
+// merged stamp already holds it that long), the moment is kept for the next
+// save, and the cooldown is recorded where an ask of the relay looks.
+// Caller holds cp.mu.
+func (cp *credPool) noteFileRefusalLocked(relay string, unix int64, now time.Time) {
+	if relay == "" || unix <= 0 {
+		return
+	}
+	at := time.Unix(unix, 0)
+	until := at.Add(credSaturationCooldown)
+	if !now.Before(until) {
+		return
+	}
+	if cp.relayRefusedAt == nil {
+		cp.relayRefusedAt = map[string]time.Time{}
+	}
+	if at.After(cp.relayRefusedAt[relay]) {
+		cp.relayRefusedAt[relay] = at
+	}
+	cp.benchRelayLocked(-1, relay, until)
+	if cp.quotaUntil == nil {
+		cp.quotaUntil = map[string]time.Time{}
+	}
+	if until.After(cp.quotaUntil[relay]) { // cookie mode: the seats' key is the relay (seatsKeyLocked)
+		cp.quotaUntil[relay] = until
+	}
 }
 
 // openPathWindowLocked: a path change benched the seats of slot's credential

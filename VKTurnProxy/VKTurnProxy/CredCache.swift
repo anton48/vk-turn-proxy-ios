@@ -71,6 +71,21 @@ struct CredCacheFile: Codable {
     /// mirror without the field would drop every clock on the way. Absent in
     /// files from before it (the Go pool then migrates the entries' own history).
     let relay_used_at: [String: Int64]?
+    /// The relay leg the stamps in this file were made over — Go's `relay_leg`
+    /// ("tcp" / "udp"), 2026-12-14. A stamp of use written AND read over TCP
+    /// holds `CredCache.tcpSaturationCooldown`, not the ten minutes: over TCP
+    /// the relay's own TCP gives a vanished client up within about two minutes.
+    /// Absent in files from before it, and in a file that still carries another
+    /// leg's stamps — every stamp there keeps the ten minutes. HERE for the same
+    /// reason as `mode`: BackupManager encodes this struct into the backup and
+    /// back into creds-pool.json on a restore.
+    let relay_leg: String?
+    /// Cookie mode: relay → the last 486 on it that was saturation (Unix
+    /// seconds) — Go's `relay_refused_at`, 2026-12-14. The pool tells a refusal
+    /// (ten minutes whatever the leg: the account's quota, which another device
+    /// may hold) from a use. Carried here for the backup round trip; the seed
+    /// rule below reads the entries' own last use and not this.
+    let relay_refused_at: [String: Int64]?
 }
 
 enum CredCache {
@@ -138,6 +153,27 @@ enum CredCache {
     /// persisted slot was reused with VK's lingering allocations.
     static let saturationCooldown: TimeInterval = 600
 
+    /// The cooldown for a stamp written over a TCP relay leg when the connect
+    /// about to be made is over TCP too — Go's `tcpFileStampHold`, the same
+    /// number the pool applies to the same file: the two minutes and eight
+    /// seconds within which VK's relay lets a vanished TCP client's seat go
+    /// (measured 2026-12-12), and the minute by which a kill can come behind the
+    /// last save. With the ten minutes above, a reconnect a few minutes behind a
+    /// stop found no usable cred here and went to VK for a fresh one — which the
+    /// pool then held on the same clock anyway.
+    static let tcpSaturationCooldown: TimeInterval = 190
+
+    /// Go's word for a TCP relay leg in the file.
+    static let legTCP = "tcp"
+
+    /// The cooldown that applies to this file's stamps for a connect whose
+    /// relay leg is TCP (`relayLegTCP`) or UDP. Written AND read over TCP: the
+    /// short one; anything else — a file written over UDP, one that does not
+    /// say, a connect over UDP — the ten minutes.
+    static func cooldown(for f: CredCacheFile, relayLegTCP: Bool) -> TimeInterval {
+        relayLegTCP && f.relay_leg == legTCP ? tcpSaturationCooldown : saturationCooldown
+    }
+
     /// The two modes a cache file can be in — the Go pool's words.
     static let modeAnon = "anon"
     static let modeCookie = "cookie"
@@ -168,18 +204,18 @@ enum CredCache {
     ///
     /// Validity check: parses `<unix_expiry>:<key_id>` from username,
     /// requires `expiry - now > 60s`. Malformed usernames are skipped.
-    static func loadValidCred(useCookieAuth: Bool) -> (address: String, username: String, password: String)? {
+    static func loadValidCred(useCookieAuth: Bool, relayLegTCP: Bool) -> (address: String, username: String, password: String)? {
         guard let url = cacheURL else { return nil }
         guard let data = try? Data(contentsOf: url) else { return nil }
         guard let f = try? JSONDecoder().decode(CredCacheFile.self, from: data) else {
             return nil
         }
-        return validCred(in: f, now: Date().timeIntervalSince1970, useCookieAuth: useCookieAuth)
+        return validCred(in: f, now: Date().timeIntervalSince1970, useCookieAuth: useCookieAuth, relayLegTCP: relayLegTCP)
     }
 
     /// The decision behind loadValidCred, on a decoded file: Foundation only, so
     /// the swiftcheck harness runs it on fixtures.
-    static func validCred(in f: CredCacheFile, now: TimeInterval, useCookieAuth: Bool) -> (address: String, username: String, password: String)? {
+    static func validCred(in f: CredCacheFile, now: TimeInterval, useCookieAuth: Bool, relayLegTCP: Bool) -> (address: String, username: String, password: String)? {
         guard f.version == supportedVersion else { return nil }
         guard fileIsForMode(f, useCookieAuth: useCookieAuth) else {
             SharedLogger.shared.log("[AppDebug] CredCache: the cache holds \(f.mode ?? modeAnon) identities and this connect is \(mode(useCookieAuth: useCookieAuth)) — no seed from it")
@@ -187,6 +223,7 @@ enum CredCache {
         }
 
         var skipReasons: [String] = []
+        let cooldown = cooldown(for: f, relayLegTCP: relayLegTCP)
 
         for entry in f.creds {
             // Username format per draft-uberti-behave-turn-rest is
@@ -221,7 +258,7 @@ enum CredCache {
             // and is safe to use regardless of how recent the file is.
             if let lastUsed = entry.last_used_at, lastUsed > 0 {
                 let sinceUse = now - TimeInterval(lastUsed)
-                if sinceUse >= 0 && sinceUse < saturationCooldown {
+                if sinceUse >= 0 && sinceUse < cooldown {
                     skipReasons.append("slot \(entry.slot) last used \(Int(sinceUse))s ago")
                     continue
                 }

@@ -52,6 +52,17 @@ package proxy
 // A path event with nothing confirmed since the last one leaves the hold as it
 // stands — the same trouble reported twice must not keep moving it
 // (MarkInUseSlotsForPathChange).
+//
+// 🚫 One acceptance does NOT open the hold to everybody. The first cut did:
+// the relay lets the old connections go one by one, and behind an ask that
+// found ONE seat free nine parked connections dialled at once and drew nine
+// refusals (a phone, build 515, twice in two runs).
+//
+// 🚫 A pool with anything else to hand out never asks: the ask is made behind
+// a hand-out that ended in a park, nowhere else. 🚫 Never inside the pause
+// that follows a path event. 🚫 Never on a seat barred by more than the hold
+// (a cache file's ten minutes, a bench that outlives the window), and never
+// against a real 486's cooldown, wherever it ends (quotaUntil).
 
 import (
 	"log"
@@ -212,7 +223,7 @@ func (cp *credPool) askPeekLocked(connIdx int, now time.Time) (slot int, addr st
 			continue // nothing bars it: an ordinary hand-out's seat
 		}
 		if clock.After(bound) || mark.After(bound) {
-			continue // barred by more than the hold: a real 486's cooldown, a cache file's clock
+			continue // barred by more than the hold: a cache file's ten minutes, a bench that outlives the window
 		}
 		if !cp.roomOnLocked(i, relay) {
 			continue
