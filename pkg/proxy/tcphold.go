@@ -148,8 +148,8 @@ func (cp *credPool) relayClockHold(at time.Time) time.Duration {
 //
 // 🚫 And a stamp is not laundered through a save: a pool over TCP that loaded
 // a file of another leg holds those stamps ten minutes and writes them back —
-// the file it writes names no leg until they are too old to matter
-// (otherLegStampsUntil), or the next pool would cut a UDP process's stamps to
+// the file it writes names no leg while it carries one that still bars
+// (carriesAnotherLegsStampLocked), or the next pool would cut a UDP process's stamps to
 // tcpFileStampHold with its allocations still running out their lifetime.
 const (
 	credCacheLegTCP = "tcp"
@@ -169,34 +169,59 @@ func (cp *credPool) fileStampHoldLocked() time.Duration {
 	return credSaturationCooldown
 }
 
-// noteFileStampLocked: a stamp of use at `at` was read from the cache file. One
-// of another leg — or of a file that did not say — is carried, and saved back,
-// for as long as it bars anything. Caller holds cp.mu.
+// noteFileStampLocked (cookie mode): a RELAY's stamp of use at `at` was read
+// from the cache file. One of another leg — or of a file that did not say —
+// is carried in the relays' clocks, and saved back, for as long as it bars
+// anything, whoever dials that relay; whether the file WAS of another leg is
+// asked where the moment is read (carriesAnotherLegsStampLocked). Caller
+// holds cp.mu.
 func (cp *credPool) noteFileStampLocked(at time.Time) {
-	if cp.fileLegTCP {
-		return
-	}
 	if until := at.Add(credSaturationCooldown); until.After(cp.otherLegStampsUntil) {
 		cp.otherLegStampsUntil = until
 	}
 }
 
-// noteFileStampsOfLocked: the stamps of use the cache file held for one entry
-// — its own and each relay's — counted as noteFileStampLocked counts one (a
-// moment never set counts for nothing). For an entry the loader gave no slot
-// (cp.beyond) whose history a seed takes after all: its stamps come into the
-// pool at that moment, and not before. Caller holds cp.mu.
-func (cp *credPool) noteFileStampsOfLocked(e *credPoolEntry) {
-	cp.noteFileStampLocked(e.lastUsedAt)
-	for _, h := range e.on {
-		cp.noteFileStampLocked(h.lastUsedAt)
+// carriesAnotherLegsStampLocked: the pool still carries a stamp of use read
+// from a cache file of another leg (or one that named none) that bars seats —
+// the file written at `now` must not call its stamps TCP's.
+//
+// Anonymous mode: asked of the entries that ARE in the pool. An entry's clock
+// (availableAt — its own and each relay's) is written by the load and by a
+// seed taking its twin's, by nothing else: a clock still ahead IS such a
+// stamp. 🚫 Not a moment kept apart from the entries: it outlived the entry —
+// one left beyond a smaller pool, one the seed displaced with no slot to move
+// to — and the file named no leg, its every stamp the pool's own, the next
+// start ten minutes behind a use over TCP (the user's reviews of 0a7a6bd and
+// b345fc7).
+//
+// Cookie mode: the clocks are the relays' (relayUsedAt), kept apart from the
+// entries and saved back whoever dials them — the moment noted when they were
+// read. Caller holds cp.mu.
+func (cp *credPool) carriesAnotherLegsStampLocked(now time.Time) bool {
+	if cp.fileLegTCP {
+		return false // what was read holds 190 s over TCP, or was read by a pool over UDP: nothing to launder
 	}
+	if cp.mode == credCacheModeCookie {
+		return now.Before(cp.otherLegStampsUntil)
+	}
+	for i := range cp.pool {
+		e := &cp.pool[i]
+		if e.availableAt.After(now) {
+			return true
+		}
+		for _, h := range e.on {
+			if h.availableAt.After(now) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // legForFileLocked: the leg the file written at `now` names for its stamps —
-// none while it still carries another leg's. Caller holds cp.mu.
+// none while the pool still carries another leg's. Caller holds cp.mu.
 func (cp *credPool) legForFileLocked(now time.Time) string {
-	if now.Before(cp.otherLegStampsUntil) {
+	if cp.carriesAnotherLegsStampLocked(now) {
 		return ""
 	}
 	if cp.controlTCP {
