@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"log"
+	"sort"
 	"time"
 )
 
@@ -54,8 +55,8 @@ type seedSibling struct {
 
 // seedSiblingsLocked places the seed's credential into the slots that may
 // dial a relay nobody dials yet: the empty ones first, then those whose
-// credential waits on its relay's clock (waitsOnItsClockLocked) — these only
-// for a relay that is free now. Caller holds cp.mu.
+// credential waits on its relay's clock (waitsOnItsClockLocked), the longest
+// wait first — these only for a relay that is free now. Caller holds cp.mu.
 func (cp *credPool) seedSiblingsLocked(seed *TURNCreds) []seedSibling {
 	if cp.mode != credCacheModeCookie || seed == nil {
 		return nil
@@ -63,7 +64,13 @@ func (cp *credPool) seedSiblingsLocked(seed *TURNCreds) []seedSibling {
 	named := append([]string{seed.Address}, seed.Addresses...) // its own relay first: a fixed slot of a list asks for no more
 	now := time.Now()
 	var placed []seedSibling
+	type candidate struct {
+		slot    int
+		gaveWay string
+		wait    time.Duration
+	}
 	for _, waiting := range []bool{false, true} { // every empty slot before any that waits: where one is left, nobody gives way
+		var slots []candidate
 		for slot := range cp.pool[:min(cp.size, len(cp.pool))] { // never a slot beyond the pool's size: nothing counts or refills one
 			if cp.pool[slot].fetching {
 				continue
@@ -72,6 +79,17 @@ func (cp *credPool) seedSiblingsLocked(seed *TURNCreds) []seedSibling {
 			if waiting != (gaveWay != "") || (!waiting && cp.pool[slot].creds != nil) {
 				continue
 			}
+			slots = append(slots, candidate{slot, gaveWay, wait})
+		}
+		// Of the slots that wait, the LONGEST wait gives way first — not the
+		// lowest number: with A ten seconds from usable and B a hundred and
+		// sixty, the seed's free relay took A's slot (the seed's own) and
+		// left B — ten seats for 160 s, none if the new relay stayed silent
+		// (the user's review of c04b40e). Equal waits, and the empty slots:
+		// by number.
+		sort.SliceStable(slots, func(i, j int) bool { return slots[i].wait > slots[j].wait })
+		for _, c := range slots {
+			slot, gaveWay, wait := c.slot, c.gaveWay, c.wait
 			for _, relay := range named {
 				sib := &TURNCreds{Username: seed.Username, Password: seed.Password, Address: relay, Addresses: []string{relay}}
 				dial := cp.candidatesForSlot(slot, sib)

@@ -1588,6 +1588,17 @@ func (cp *credPool) seedSlot(slot int, addr string, creds *TURNCreds) {
 	cp.mu.Lock()
 	beyond := cp.beyond // the file's entries from beyond this pool's size: this seed's to look through, once
 	cp.beyond = nil
+	// A seed the pool would never hand out takes nobody's place. The
+	// extension is started by the SYSTEM too, with the saved VPN configuration
+	// — and its seed is as old as the last Connect: expired, or inside the
+	// half hour the pool keeps clear of an expiry. Placed all the same it
+	// displaced a credential that was good, or seconds from it, and its
+	// further relays took the slots of more (the user's review of c04b40e).
+	if creds != nil && !credsValid(creds) {
+		cp.mu.Unlock()
+		log.Printf("credpool: the seed for slot %d is not placed — its credential has expired or expires within %v; nothing gives way to it", slot, credExpiryBuffer)
+		return
+	}
 	if len(cp.pool) > slot && cp.isFreshLocked(slot) {
 		// The slot keeps its credential; the relays the seed names that nobody
 		// dials are still worth a slot each (cookie mode — seedsiblings.go).
@@ -4250,10 +4261,18 @@ func (cp *credPool) countAvailableForLocked(connIdx int) int {
 // server credExpiryBuffer from now — the part of "fresh" that is the
 // credential's own, whatever relay the slot dials.
 func entryCredValid(e credPoolEntry) bool {
-	if e.creds == nil {
+	return credsValid(e.creds)
+}
+
+// credsValid: the credential is one the pool hands out — it is there, and
+// still valid on the TURN server credExpiryBuffer from now. Asked of an
+// entry's (entryCredValid) and of a seed's before it takes anybody's place
+// (seedSlot).
+func credsValid(creds *TURNCreds) bool {
+	if creds == nil {
 		return false
 	}
-	exp, ok := parseCredExpiry(e.creds.Username)
+	exp, ok := parseCredExpiry(creds.Username)
 	if !ok {
 		// Malformed username — treat as already expired so the next
 		// fetch path replaces it. Safer than trusting an unparseable
