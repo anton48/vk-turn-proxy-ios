@@ -2,7 +2,10 @@ package proxy
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync/atomic"
@@ -346,6 +349,165 @@ func TestTheSeedsSiblingYieldsToWhateverDialsTheRelay(t *testing.T) {
 		defer cp.mu.Unlock()
 		if !cp.ownsLocked(1, gen) || !cp.pool[1].fetching {
 			t.Fatal("the fetch in flight for slot 1 lost its claim to the seed's sibling")
+		}
+	})
+}
+
+// cookieCacheOnClocks: a cookie-mode cache — a credential per relay of `slots`
+// (slot i on slots[i], named cached-<relay>), and each relay of `used` last
+// used that long ago: its seats are on the clock.
+func cookieCacheOnClocks(t *testing.T, slots []string, used map[string]time.Duration) string {
+	t.Helper()
+	f := credCacheFile{Version: credCacheVersion, SavedAt: time.Now().Unix(), Mode: credCacheModeCookie, RelayUsedAt: map[string]int64{}}
+	for slot, relay := range slots {
+		f.Creds = append(f.Creds, credCacheEntry{Slot: slot, Address: relay, Addresses: []string{relay}, Username: futureUser("cached-" + seedRelayNames[relay]), Password: "p"})
+	}
+	for relay, ago := range used {
+		f.RelayUsedAt[relay] = time.Now().Add(-ago).Unix()
+	}
+	b, _ := json.Marshal(f)
+	path := filepath.Join(t.TempDir(), "creds-pool.json")
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+// A restart on a cache a minute old (the phone, build 517: 94 s and 27 s
+// behind a stop). Both cached slots wait on their relays' clocks; the app's
+// probe has just minted a credential, and VK named two relays with it —
+// neither used before. Slot 0 took the first. The second was dialled by
+// NOBODY: a sibling took only an EMPTY slot, and slot 1 held the cached
+// credential, a minute and a half from usable — ten connections waited beside
+// a free relay. A credential that waits gives its slot to the seed's on a
+// relay that is free now.
+func TestTheSeedsFurtherRelayTakesASlotThatWaitsOnItsClock(t *testing.T) {
+	path := cookieCacheOnClocks(t, []string{relayA, relayB}, map[string]time.Duration{relayA: 30 * time.Second, relayB: 30 * time.Second})
+	cp, mints, _ := cookieSeedPool(t, path, 2)
+	wantSeedSlots(t, cp, "0:A:cached-A", "1:B:cached-B")
+	cp.mu.Lock()
+	waits := cp.pendingLocked(0) && cp.pendingLocked(1)
+	cp.mu.Unlock()
+	if !waits {
+		t.Fatal("the fixture: both cached slots wait on their relays' clocks")
+	}
+	logged := captureLog(t)
+	cp.seedSlot(0, relayC, SeedCreds(relayC, futureUser("seed"), "pw", []string{relayC, relayE}))
+	wantSeedSlots(t, cp, "0:C:seed", "1:E:seed")
+	on := map[string]int{}
+	for conn := 0; conn < 2*connsPerSlot; conn++ {
+		addr, _, _, err := cp.get(conn, false)
+		if err != nil {
+			t.Fatalf("conn %d was not seated (%d on the first relay, %d on the second so far): %v", conn, on[relayC], on[relayE], err)
+		}
+		on[addr]++
+	}
+	if on[relayC] != connsPerSlot || on[relayE] != connsPerSlot || mints.Load() != 0 {
+		t.Fatalf("twenty connections: %d on the seed's first relay, %d on its second, %d minted — want ten, ten, none", on[relayC], on[relayE], mints.Load())
+	}
+	if n := strings.Count(logged(), "credpool: slot 1: the credential waiting "); n != 1 {
+		t.Fatalf("the slot's change of hands was said %d time(s), want once", n)
+	}
+	// The relay that was waited for keeps its clock: the next file names it,
+	// and whoever dials it before the clock is out waits.
+	var f map[string]any
+	b, _ := os.ReadFile(path)
+	if err := json.Unmarshal(b, &f); err != nil {
+		t.Fatal(err)
+	}
+	if at, _ := f["relay_used_at"].(map[string]any)[relayB].(float64); at == 0 {
+		t.Fatalf("the saved file has lost the clock of the relay the slot was waiting on")
+	}
+}
+
+// The same restart through the pools production builds — the proxy's own and
+// the csqtt bridge's, over TCP, twenty connections on one call link: all
+// twenty are seated at the start, ten on each relay the seed came with.
+func TestARestartAMinuteBehindAStopSeatsAllTwentyOnTheSeedsRelays(t *testing.T) {
+	cookieTestMode(t)
+	poolsOfConnections(t, 2*connsPerSlot, func(t *testing.T, build func(*testing.T, string, *TURNCreds) *credPool) {
+		path := cookieCacheOnClocks(t, []string{relayA, relayB}, map[string]time.Duration{relayA: 30 * time.Second, relayB: 30 * time.Second})
+		cp := build(t, path, SeedCreds(relayC, futureUser("seed"), "pw", []string{relayC, relayE}))
+		wantSeedSlots(t, cp, "0:C:seed", "1:E:seed")
+		on := map[string]int{}
+		for conn := 0; conn < 2*connsPerSlot; conn++ {
+			addr, _, _, err := cp.get(conn, false)
+			if err != nil {
+				t.Fatalf("conn %d was not seated (%d and %d seated so far): %v", conn, on[relayC], on[relayE], err)
+			}
+			on[addr]++
+		}
+		if on[relayC] != connsPerSlot || on[relayE] != connsPerSlot {
+			t.Fatalf("twenty connections: %d on the seed's first relay, %d on its second — want ten and ten", on[relayC], on[relayE])
+		}
+	})
+}
+
+// …and ONLY such a slot, for a relay that is free NOW.
+func TestTheSeedsFurtherRelayTakesNoOtherSlot(t *testing.T) {
+	half := 30 * time.Second
+	for _, c := range []struct {
+		name  string
+		size  int
+		used  map[string]time.Duration
+		named []string
+		want  []string
+	}{
+		{"nobody waits: the seed is ignored and both slots stay", 2, nil, []string{relayC, relayE},
+			[]string{"0:A:cached-A", "1:B:cached-B"}},
+		{"the further relay waits too: nothing is gained, the slot stays", 2, map[string]time.Duration{relayA: half, relayB: half, relayE: half}, []string{relayC, relayE},
+			[]string{"0:C:seed", "1:B:cached-B"}},
+		{"the further relay is the one the slot waits on", 2, map[string]time.Duration{relayA: half, relayB: half}, []string{relayC, relayB},
+			[]string{"0:C:seed", "1:B:cached-B"}},
+		{"an empty slot is there: it is taken, the waiting one keeps its credential", 4, map[string]time.Duration{relayA: half, relayB: half}, []string{relayC, relayE},
+			[]string{"0:C:seed", "1:B:cached-B", "2:A:cached-A", "3:E:seed"}},
+		{"slot 0 is free, slot 1 waits: the ignored seed's first relay takes slot 1", 2, map[string]time.Duration{relayB: half}, []string{relayC, relayE},
+			[]string{"0:A:cached-A", "1:C:seed"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			cp, mints, _ := cookieSeedPool(t, cookieCacheOnClocks(t, []string{relayA, relayB}, c.used), c.size)
+			cp.seedSlot(0, relayC, SeedCreds(relayC, futureUser("seed"), "pw", c.named))
+			wantSeedSlots(t, cp, c.want...)
+			if n := mints.Load(); n != 0 {
+				t.Fatalf("%d credential(s) minted", n)
+			}
+		})
+	}
+	// A slot with a lease out is somebody's seat, whatever its relay's clock
+	// says (the clock moves when ONE of its leases ends): it is not taken —
+	// and it is, once the lease is back.
+	t.Run("a lease is out on the waiting slot", func(t *testing.T) {
+		cp, _, _ := cookieSeedPool(t, "", 2)
+		cp.seedSlot(0, relayA, SeedCreds(relayA, futureUser("first"), "pw", []string{relayA, relayB}))
+		wantSeedSlots(t, cp, "0:A:first", "1:B:first")
+		var held struct {
+			creds *TURNCreds
+			addr  string
+		}
+		for conn := 0; conn < 2*connsPerSlot; conn++ {
+			if addr, creds, slot := mustGet(t, cp, conn); slot == 1 && held.creds == nil {
+				held.creds, held.addr = creds, addr
+			} else {
+				cp.release(slot, creds, addr)
+			}
+		}
+		cp.mu.Lock()
+		cp.relayUsedAt[relayB] = time.Now() // a lease on B has just ended: its clock runs
+		cp.applyRelayQuarantineLocked(1)
+		waits, out := cp.pendingLocked(1), cp.pool[1].active
+		cp.mu.Unlock()
+		if !waits || out != 1 {
+			t.Fatalf("the fixture: slot 1 waits on its clock: %v, with %d lease(s) out, want true and 1", waits, out)
+		}
+		second := SeedCreds(relayC, futureUser("second"), "pw", []string{relayC, relayE})
+		cp.seedSlot(0, relayC, second)
+		if got := seedSlotsOf(t, cp); got[len(got)-1] != "1:B:first" {
+			t.Fatalf("slot 1 changed hands with a lease out on it: %v", got)
+		}
+		cp.release(1, held.creds, held.addr)
+		cp.seedSlot(0, relayC, second)
+		if got := seedSlotsOf(t, cp); !strings.HasSuffix(got[len(got)-1], ":second") {
+			t.Fatalf("with the lease back the waiting slot still keeps its credential: %v", got)
 		}
 	})
 }
