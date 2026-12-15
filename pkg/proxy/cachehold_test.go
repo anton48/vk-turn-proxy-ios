@@ -1,7 +1,9 @@
 package proxy
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -344,5 +346,128 @@ func TestARefusalIsStillToldToAReaderOfTheOldMap(t *testing.T) {
 	used, _ := readCacheJSON(t, path)["relay_used_at"].(map[string]any)
 	if at, _ := used[relayB].(float64); !near(time.Since(time.Unix(int64(at), 0)), 100*time.Second) {
 		t.Fatalf("the file's relay_used_at does not hold the refusal of 100 s ago: %v", used)
+	}
+}
+
+// twoEntryFile: an anonymous cache written over TCP with two credentials —
+// slot 0's last used `age0` ago, slot 1's `age1` ago, both on relayA. Returns
+// the path and slot 1's credential, as the app's seed would name it.
+func twoEntryFile(t *testing.T, age0, age1 time.Duration) (string, *TURNCreds) {
+	t.Helper()
+	now := time.Now()
+	user0, user1 := futureUser("slot-zero"), futureUser("slot-one")
+	entry := func(slot int, user string, age time.Duration) map[string]any {
+		used := now.Add(-age).Unix()
+		return map[string]any{"slot": slot, "address": relayA, "addresses": []string{relayA}, "username": user, "password": "p",
+			"last_used_at": used, "used_on": map[string]int64{relayA: used}}
+	}
+	f := map[string]any{"version": credCacheVersion, "saved_at": now.Unix(), "mode": credCacheModeAnon, "relay_leg": "tcp",
+		"creds": []any{entry(0, user0, age0), entry(1, user1, age1)}}
+	b, _ := json.Marshal(f)
+	path := filepath.Join(t.TempDir(), "creds-pool.json")
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path, &TURNCreds{Username: user1, Password: "p", Address: relayA, Addresses: []string{relayA}}
+}
+
+// A seed is the SAME credential as its twin loaded from the cache, and what
+// the file knew of the twin — when its seats were last held, on which relay —
+// is the credential's, not the entry's. The seed took its twin's relays and
+// dropped its history: a credential the pool had just put on a 190-s clock was
+// handed out at once behind the seed (a csqtt start: the app reads the native
+// file, where that credential's use is minutes older, and seeds the csqtt pool
+// with it).
+func TestASeedKeepsItsTwinsHistory(t *testing.T) {
+	for _, legacy := range []bool{false, true} { // the twin's history by relay (used_on), or the one last use of an older file
+		t.Run(fmt.Sprintf("legacy=%v", legacy), func(t *testing.T) {
+			path := cacheStampFile(t, credCacheModeAnon, "tcp", time.Second, 0)
+			f := readCacheJSON(t, path)
+			entry := f["creds"].([]any)[0].(map[string]any)
+			user := entry["username"].(string)
+			if legacy {
+				delete(entry, "used_on")
+				b, _ := json.Marshal(f)
+				if err := os.WriteFile(path, b, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			down := func(bool, int) (string, *TURNCreds, error) { return "", nil, errors.New("the minter is down") } // nothing else to hand out
+			cp := newCredPool(ctx, 4, 2*time.Minute, path, down, withControlTCP(true))
+			t.Cleanup(func() { cancel(); <-cp.saverDone })
+			if left := stampLeft(cp); !near(left, 189*time.Second) {
+				t.Fatalf("the fixture: before the seed the slot waits %v, want 189 s", left.Round(time.Second))
+			}
+			cp.seedSlot(0, relayA, &TURNCreds{Username: user, Password: "p", Address: relayA, Addresses: []string{relayA}})
+			if left := stampLeft(cp); !near(left, 189*time.Second) {
+				t.Fatalf("behind the seed the slot waits %v on its relay's clock, want 189 s: the seed is the same credential", left.Round(time.Second))
+			}
+			if addr, _, slot, err := cp.get(0, false); err == nil && slot == 0 {
+				t.Fatalf("conn 0 was handed slot 0 (%s) — the credential the pool had just put on its clock", label(addr))
+			}
+		})
+	}
+}
+
+// …and the history goes with the seed when it MOVES: the app picks the
+// credential of slot 1 (used 272 s ago — free over TCP), the seed takes slot
+// 0, the twin in slot 1 is dropped as a duplicate, and the file is saved. Read
+// by a pool over UDP that last use still holds its ten minutes; dropped with
+// the twin, the credential read as never used.
+func TestASeedThatMovesCarriesItsLastUseIntoTheFile(t *testing.T) {
+	path, seed := twoEntryFile(t, 10*time.Second, 272*time.Second)
+	first := holdPool(t, 4, path, true)
+	first.seedSlot(0, relayA, seed)
+	first.saveToDisk()
+	f := readCacheJSON(t, path)
+	var saved map[string]any
+	for _, e := range f["creds"].([]any) {
+		if e.(map[string]any)["username"] == seed.Username {
+			saved = e.(map[string]any)
+		}
+	}
+	if at, _ := saved["last_used_at"].(float64); !near(time.Since(time.Unix(int64(at), 0)), 272*time.Second) {
+		t.Fatalf("the seeded credential's entry in the saved file has last_used_at %v, used_on %v — want its last use of 272 s ago", saved["last_used_at"], saved["used_on"])
+	}
+	udp := holdPool(t, 4, path, false)
+	udp.mu.Lock()
+	var left time.Duration
+	for i := range udp.pool {
+		if c := udp.pool[i].creds; c != nil && c.Username == seed.Username {
+			if until := udp.clockLocked(i, relayA); !until.IsZero() {
+				left = time.Until(until)
+			}
+		}
+	}
+	udp.mu.Unlock()
+	if !near(left, 328*time.Second) {
+		t.Fatalf("a pool over UDP holds the seeded credential %v more, want 328 s (ten minutes behind its last use)", left.Round(time.Second))
+	}
+}
+
+// A file with no credential left is still a file: after a 486 and the
+// invalidation of the last credential it carries the relays' clocks and
+// refusals. Its list of credentials is an empty LIST, never null — the app's
+// decoder takes null for a broken file, and the backup then left the whole
+// cache out.
+func TestAFileWithNoCredentialWritesAnEmptyList(t *testing.T) {
+	cookieTestMode(t)
+	path := filepath.Join(t.TempDir(), "creds-pool.json")
+	cp := holdPool(t, 4, path, true)
+	cp.mu.Lock()
+	cp.relayRefusedAt = map[string]time.Time{relayA: time.Now()}
+	cp.mu.Unlock()
+	cp.saveToDisk()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &f); err != nil {
+		t.Fatal(err)
+	}
+	if got := string(f["creds"]); got != "[]" {
+		t.Fatalf("the file's creds is %s, want [] — and its refusals are %s", got, f["relay_refused_at"])
 	}
 }

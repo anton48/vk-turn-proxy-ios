@@ -29,8 +29,18 @@
 import Foundation
 
 enum TurnCacheFiles {
+    /// The native transports' pool's file, and csqtt's own — the Go side's names.
+    static let nativeName = "creds-pool.json"
+    static let csqttName = "creds-pool-csqtt.json"
+
     /// Every cache file the extension may write, by the names the Go side uses.
-    static let names = ["creds-pool.json", "creds-pool-csqtt.json"]
+    static let names = [nativeName, csqttName]
+
+    /// The file the pool of a connect reads — the native transports' or
+    /// csqtt's. The app's seed is taken from THAT file (CredCache): a seed
+    /// judged by the other pool's file is judged by a history the pool that
+    /// will use it does not share.
+    static func name(csqtt: Bool) -> String { csqtt ? csqttName : nativeName }
 
     struct ResetResult: Equatable {
         var deleted: [String] = []

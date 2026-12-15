@@ -1615,9 +1615,23 @@ func (cp *credPool) seedSlot(slot int, addr string, creds *TURNCreds) {
 	// while the other slots had both).
 	// 🚫 Not in cookie mode: there the same username sits in several slots
 	// for several relays, each an (identity, relay) quota of its own.
+	//
+	// …and it takes the twin's HISTORY — when the credential's seats were last
+	// held, on which relay, and until when its clock runs (twinHistoryLocked):
+	// that is the credential's, and the seed is the same credential. Dropped
+	// with the twin, a credential the pool had just loaded onto a 190-s clock
+	// was handed out at once behind its own seed, and one moved to the seed's
+	// slot went into the next file as never used.
+	var seedHist relayHist
+	var seedOn map[string]*relayHist
 	if creds != nil && cp.mode != credCacheModeCookie {
 		for i := range cp.pool {
-			if e := cp.pool[i]; e.creds != nil && e.creds.Username == creds.Username && len(e.creds.Addresses) > 0 {
+			e := cp.pool[i]
+			if e.creds == nil || e.creds.Username != creds.Username {
+				continue
+			}
+			seedHist, seedOn = twinHistory(seedHist, seedOn, &e)
+			if len(e.creds.Addresses) > 0 {
 				creds.Addresses = dedupeAddrs(append(append([]string{}, creds.Addresses...), e.creds.Addresses...))
 				if creds.Address == "" {
 					creds.Address = creds.Addresses[0]
@@ -1626,11 +1640,13 @@ func (cp *credPool) seedSlot(slot int, addr string, creds *TURNCreds) {
 		}
 	}
 	cp.placeLocked(slot, credPoolEntry{
-		addr:   addr,
-		addrs:  cp.candidatesForSlot(slot, creds),
-		creds:  creds,
-		ts:     time.Now(),
-		active: cp.outstandingLocked(slot, creds), // the record's count — see credPool.holders
+		addr:      addr,
+		addrs:     cp.candidatesForSlot(slot, creds),
+		creds:     creds,
+		ts:        time.Now(),
+		active:    cp.outstandingLocked(slot, creds), // the record's count — see credPool.holders
+		relayHist: seedHist,
+		on:        seedOn,
 	})
 	// Dedup: clear any OTHER slot holding the same VK cred set. This
 	// happens when app-side reads creds-pool.json, picks an entry
@@ -2149,6 +2165,11 @@ func (cp *credPool) saveToDisk() {
 		Version: credCacheVersion,
 		SavedAt: now.Unix(),
 		Mode:    cp.mode,
+		// An empty LIST, never null: a pool with no credential left still has a
+		// file worth reading (the relays' clocks and refusals), and the app's
+		// decoder takes "creds": null for a broken file — the backup then left
+		// the whole cache out, silently.
+		Creds: []credCacheEntry{},
 	}
 	f.RelayLeg = cp.legForFileLocked(now)
 	for slot, entry := range cp.pool {

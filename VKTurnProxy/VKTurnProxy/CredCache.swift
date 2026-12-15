@@ -88,6 +88,25 @@ struct CredCacheFile: Codable {
     let relay_refused_at: [String: Int64]?
 }
 
+/// The decoder, by hand for ONE reason: `creds` may be null. A pool that has no
+/// credential left still writes a file worth keeping — the relays' clocks and
+/// refusals — and Go wrote its empty list as `null` until 2026-12-15; the
+/// synthesized decoder threw on it, and BackupManager's `try?` then left the
+/// whole cache out of a backup without a word. Null and absent are an empty
+/// list. (In an extension, so that the memberwise initializer stays.)
+extension CredCacheFile {
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decode(Int.self, forKey: .version)
+        saved_at = try c.decode(Int64.self, forKey: .saved_at)
+        mode = try c.decodeIfPresent(String.self, forKey: .mode)
+        creds = try c.decodeIfPresent([CredCacheEntry].self, forKey: .creds) ?? []
+        relay_used_at = try c.decodeIfPresent([String: Int64].self, forKey: .relay_used_at)
+        relay_leg = try c.decodeIfPresent(String.self, forKey: .relay_leg)
+        relay_refused_at = try c.decodeIfPresent([String: Int64].self, forKey: .relay_refused_at)
+    }
+}
+
 enum CredCache {
     /// Schema version we recognize. Files with a different version are
     /// treated as absent — Go side will rewrite when the extension next
@@ -190,12 +209,16 @@ enum CredCache {
         (f.mode ?? modeAnon) == mode(useCookieAuth: useCookieAuth)
     }
 
-    /// App Group container path matching SharedLogger's vpn.log directory
-    /// and the Go-side `filepath.Dir(logFilePath) + "/creds-pool.json"`.
-    static var cacheURL: URL? {
+    /// The cache file of the pool a connect will run — in the App Group
+    /// container, beside vpn.log: the native transports' creds-pool.json, or
+    /// csqtt's own creds-pool-csqtt.json (TurnCacheFiles). The seed is read
+    /// from the file the pool itself loads. Read from the native file whatever
+    /// the transport, a csqtt start was seeded with a credential by the NATIVE
+    /// pool's stamps, minutes older than the csqtt pool's own.
+    static func cacheURL(csqtt: Bool) -> URL? {
         FileManager.default.containerURL(
             forSecurityApplicationGroupIdentifier: "group.com.vkturnproxy.app"
-        )?.appendingPathComponent("creds-pool.json")
+        )?.appendingPathComponent(TurnCacheFiles.name(csqtt: csqtt))
     }
 
     /// Loads the cache and returns the first valid cred (any slot), or
@@ -204,8 +227,8 @@ enum CredCache {
     ///
     /// Validity check: parses `<unix_expiry>:<key_id>` from username,
     /// requires `expiry - now > 60s`. Malformed usernames are skipped.
-    static func loadValidCred(useCookieAuth: Bool, relayLegTCP: Bool) -> (address: String, username: String, password: String)? {
-        guard let url = cacheURL else { return nil }
+    static func loadValidCred(useCookieAuth: Bool, relayLegTCP: Bool, csqtt: Bool) -> (address: String, username: String, password: String)? {
+        guard let url = cacheURL(csqtt: csqtt) else { return nil }
         guard let data = try? Data(contentsOf: url) else { return nil }
         guard let f = try? JSONDecoder().decode(CredCacheFile.self, from: data) else {
             return nil

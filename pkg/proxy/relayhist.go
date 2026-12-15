@@ -53,6 +53,36 @@ type relayHist struct {
 	saturationTimer *time.Timer
 }
 
+// twinHistory folds the history of twin — an entry holding the SAME credential
+// — into (hist, on): for the credential's own history and for each relay's,
+// the later last use and the later end of its clock. For a seed that takes
+// its twin's place (seedSlot). The marks are not carried: a seed is placed
+// when the pool is made, before anything can have been benched.
+func twinHistory(hist relayHist, on map[string]*relayHist, twin *credPoolEntry) (relayHist, map[string]*relayHist) {
+	later := func(dst *relayHist, src relayHist) {
+		if src.lastUsedAt.After(dst.lastUsedAt) {
+			dst.lastUsedAt = src.lastUsedAt
+		}
+		if src.availableAt.After(dst.availableAt) {
+			dst.availableAt = src.availableAt
+		}
+	}
+	later(&hist, twin.relayHist)
+	for relay, h := range twin.on {
+		if h == nil {
+			continue
+		}
+		if on == nil {
+			on = map[string]*relayHist{}
+		}
+		if on[relay] == nil {
+			on[relay] = &relayHist{}
+		}
+		later(on[relay], *h)
+	}
+	return hist, on
+}
+
 // histLocked is the credential's history on relay, for reading: the entry's
 // history whose relay is not known — it applies to EVERY relay — joined with
 // the relay's own record, the later moment of each. The zero history for an

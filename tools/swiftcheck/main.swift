@@ -2976,7 +2976,7 @@ do {
         if let c = tm.range(of: "if let blocked = clearCredCacheIfAuthModeChanged(config: config) {\n                errorMessage = blocked\n                return\n            }") {
             // …and it stands BEFORE the first thing that reads the cache or probes.
             let after = String(tm[c.upperBound...])
-            connectStops = after.range(of: "CredCache.loadValidCred(useCookieAuth: config.useCookieAuth, relayLegTCP: !config.useUDP)") != nil
+            connectStops = after.range(of: "CredCache.loadValidCred(useCookieAuth: config.useCookieAuth, relayLegTCP: !config.useUDP, csqtt: config.useCsqtt)") != nil
                 && !String(tm[..<c.lowerBound]).hasSuffix("_ = ")
         }
         check(connectStops, "🚨 connect() stops on a surviving cache — before anything reads the cache or probes")
@@ -2984,7 +2984,7 @@ do {
         if let sw = tm.range(of: "func switchAndReconnect(") {
             let sbody = String(tm[sw.upperBound...]).prefix(7000)
             if let g = sbody.range(of: "if let blocked = clearCredCacheIfAuthModeChanged(config: config) {"),
-               let seedRead = sbody.range(of: "CredCache.loadValidCred(useCookieAuth: config.useCookieAuth, relayLegTCP: !config.useUDP)"), g.lowerBound < seedRead.lowerBound {
+               let seedRead = sbody.range(of: "CredCache.loadValidCred(useCookieAuth: config.useCookieAuth, relayLegTCP: !config.useUDP, csqtt: config.useCsqtt)"), g.lowerBound < seedRead.lowerBound {
                 let arm = String(sbody[g.upperBound..<seedRead.lowerBound])
                 switchStops = arm.contains("errorMessage = blocked") && arm.contains("await LiveActivityController.shared.releaseHold()")
                     && arm.contains("return .refusedUncleared(reason: blocked)")
@@ -4895,6 +4895,7 @@ do {
         } else { check(false, "the cache mirror decodes a file with `used_on`") }
     }
     let now = Date().timeIntervalSince1970
+    let native = "creds-pool.json", csqttFile = "creds-pool-csqtt.json"
     let cookie = file(CredCache.modeCookie), anon = file(CredCache.modeAnon), old = file(nil)
     check(CredCache.validCred(in: cookie, now: now, useCookieAuth: true, relayLegTCP: true) != nil, "a cookie file seeds a cookie connect")
     check(CredCache.validCred(in: cookie, now: now, useCookieAuth: false, relayLegTCP: true) == nil, "🚨 a cookie file gives NO seed to an anonymous connect (the account's cred would deanonymise it)")
@@ -4954,11 +4955,39 @@ do {
             check(!text.contains("relay_leg") && !text.contains("relay_refused_at"), "a file without a relay leg is written without one (the pool reads absent as the ten minutes)")
         } else { check(false, "the old-style cache file did not encode") }
     }
+    // 2026-12-15 (the user's two findings on stage 3). (1) A pool with no credential left
+    // still writes a file — the relays' clocks and refusals — and Go wrote its empty list as
+    // `null`: the mirror threw on it and the backup left the whole cache out. Null is an
+    // empty list here, and the pool writes [] now. (2) The seed is read from the file of the
+    // pool that will run — the native transports' or csqtt's.
+    do {
+        let json = Data("""
+        {"version": \(CredCache.supportedVersion), "saved_at": 1, "mode": "cookie", "relay_leg": "tcp", "creds": null, "relay_used_at": {"203.0.113.11:19302": 1797310966}, "relay_refused_at": {"203.0.113.11:19302": 1797310966}}
+        """.utf8)
+        if let f = try? JSONDecoder().decode(CredCacheFile.self, from: json) {
+            check(f.creds.isEmpty && f.relay_refused_at?["203.0.113.11:19302"] == 1797310966 && f.relay_leg == "tcp",
+                  "🚨 a cache file whose creds is null decodes: an empty list, its relays' clocks and refusals kept")
+            if let back = try? JSONEncoder().encode(f), let text = String(data: back, encoding: .utf8) {
+                check(text.contains("relay_refused_at") && text.contains("1797310966") && text.contains("\"creds\":[]"),
+                      "🚨 …and goes into a backup and back with its refusals (the list written as [])")
+            } else { check(false, "a cache file with no credential re-encodes") }
+        } else { check(false, "🚨 a cache file whose creds is null decodes (the backup left the whole cache out)") }
+        let noKey = Data("{\"version\": \(CredCache.supportedVersion), \"saved_at\": 1}".utf8)
+        check((try? JSONDecoder().decode(CredCacheFile.self, from: noKey))?.creds.isEmpty == true, "a cache file with no creds key at all is an empty list too")
+        let goSave = codeWithoutComments("pkg/proxy/creds.go")
+        check(goSave.contains("Creds: []credCacheEntry{},"), "🚨 the pool writes an empty list of credentials as [], never null")
+        check(TurnCacheFiles.name(csqtt: false) == native && TurnCacheFiles.name(csqtt: true) == csqttFile && native != csqttFile,
+              "the pool of a native connect reads creds-pool.json, csqtt's reads creds-pool-csqtt.json")
+        let cc = codeWithoutComments("VKTurnProxy/VKTurnProxy/CredCache.swift")
+        check(cc.contains("appendingPathComponent(TurnCacheFiles.name(csqtt: csqtt))") && cc.contains("guard let url = cacheURL(csqtt: csqtt) else { return nil }")
+              && cc.components(separatedBy: "creds-pool").count == 1,
+              "🚨 the seed is read from the file of the pool the connect will run — no file name of CredCache's own")
+    }
     let bm = codeWithoutComments("VKTurnProxy/VKTurnProxy/BackupManager.swift")
     check(bm.contains("JSONDecoder().decode(CredCacheFile.self, from: data)") && bm.contains("try encoder.encode(pool)"),
           "the backup carries the cache as the CredCacheFile struct both ways (so the field above is what carries the mode)")
     let tm = codeWithoutComments("VKTurnProxy/VKTurnProxy/TunnelManager.swift")
-    check(tm.components(separatedBy: "CredCache.loadValidCred(useCookieAuth: config.useCookieAuth, relayLegTCP: !config.useUDP)").count == 3
+    check(tm.components(separatedBy: "CredCache.loadValidCred(useCookieAuth: config.useCookieAuth, relayLegTCP: !config.useUDP, csqtt: config.useCsqtt)").count == 3
           && !tm.contains("loadValidCred()"),
           "both seed reads (connect, the switch) tell the loader the connect's mode")
 }
