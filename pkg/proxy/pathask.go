@@ -93,7 +93,7 @@ type pathAsk struct {
 	closed    time.Time // the latest moment an allocation on these seats was GIVEN BACK — a close that reached the relay (releaseGivenBack)
 	refused   time.Time // the latest 486 on these seats inside the window: an Allocate that began before it opens nothing
 	stamp     time.Time // a cache file's stamp of use left this state, not a path change (fileask.go); zero: a path change did
-	fileClock time.Time // the end of a file's clock that stands on these seats — the one bar beyond the window an ask may be made under (askPeekLocked)
+	fileClock time.Time // the end of a file's clock that stands on these seats, beside a path change's hold or alone (holdEnds)
 	outHand   uint64    // the stamp of the hand-out the ask that is out was made on (handOutLocked): the claim is THAT ask's, and an answer that names another hand-out leaves it standing
 }
 
@@ -132,8 +132,8 @@ func (cp *credPool) openPathAskLocked(slot int, relay string, event, now time.Ti
 	}
 	key := cp.seatsKeyLocked(slot, cp.pool[slot].creds.Username, relay)
 	st := &pathAsk{event: event}
-	if old := cp.pathAsks[key]; old != nil {
-		st.fileClock = old.fileClock // a start's asks gave these seats: the file's clock goes on standing, past this window if the stop was seconds before the start
+	if old := cp.askStateLocked(slot, relay); old != nil {
+		st.fileClock = old.fileClock // a start's asks gave these seats: the file's clock goes on standing beside this hold (holdEnds)
 	}
 	cp.pathAsks[key] = st
 }
@@ -217,7 +217,7 @@ func (cp *credPool) askPeekLocked(connIdx int, now time.Time) (slot int, addr st
 			continue
 		}
 		key := cp.seatsKeyLocked(i, e.creds.Username, relay)
-		st := cp.pathAsks[key]
+		st := cp.askStateLocked(i, relay)
 		if st == nil || now.Before(st.outUntil) || (!st.open && st.next >= len(st.points())) { // (an open state asks on whatever the points say — askDueLocked)
 			continue
 		}
@@ -229,7 +229,7 @@ func (cp *credPool) askPeekLocked(connIdx int, now time.Time) (slot int, addr st
 		if !now.Before(clock) && !now.Before(mark) {
 			continue // nothing bars it: an ordinary hand-out's seat
 		}
-		if (clock.After(bound) && clock.After(st.fileClock)) || mark.After(bound) {
+		if clock.After(bound) || mark.After(bound) {
 			continue // barred by more than the hold: a cache file's ten minutes, a bench that outlives the window
 		}
 		if !cp.roomOnLocked(i, relay) {
@@ -331,8 +331,8 @@ func (cp *credPool) pathAskAcceptedLocked(slot int, creds *TURNCreds, relay stri
 	if out {
 		return false // an EARLIER ask's seat, answered late: counted, and the ask that is out is still out — no other is handed beside it
 	}
-	if !now.Before(st.holdEnds()) {
-		return false // the hold has run out by itself: every seat is an ordinary hand-out's
+	if !cp.seatsBarredLocked(slot, relay, now) {
+		return false // what barred them has run out by itself: every seat is an ordinary hand-out's
 	}
 	log.Printf("credpool: the relay gave a seat %s behind %s (slot %d) — the next one is asked for at once",
 		now.Sub(st.event).Round(100*time.Millisecond), st.eventSaid(), slot)
@@ -436,7 +436,9 @@ func (cp *credPool) noteQuotaCooldownLocked(slot int, creds *TURNCreds, relay st
 // armPathAskWakeLocked arms the pool's wake for the nearest moment behind
 // `asked` at which a parked connection may be handed an ask: the end of the
 // claim of an ask that is out, else the moment the next ask may be handed
-// (askReadyAtLocked — the choice's own answer). Caller holds cp.mu.
+// (askReadyAtLocked — the choice's own answer). The states it looks at are all
+// there are for whoever is parked: the choice that found nothing for them made
+// each (askStateLocked). Caller holds cp.mu.
 func (cp *credPool) armPathAskWakeLocked(asked time.Time) {
 	var next time.Time
 	nearer := func(t time.Time) {

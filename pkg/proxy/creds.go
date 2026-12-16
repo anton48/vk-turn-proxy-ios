@@ -2118,15 +2118,9 @@ func (cp *credPool) loadFromDisk() {
 		if cp.mode == credCacheModeCookie {
 			lastUsed, availableAt, on = time.Time{}, time.Time{}, nil
 		}
-		// What a start may ask the relay about these seats (fileask.go; cookie
-		// mode: below, of the relays' stamps). A history whose relay is not
-		// known is asked about on every relay VK named.
-		for relay, h := range on {
-			cp.openFileAskLocked(creds.Username, relay, h.lastUsedAt, now)
-		}
-		for _, relay := range vk {
-			cp.openFileAskLocked(creds.Username, relay, lastUsed, now)
-		}
+		// Until when a 486 on these seats is "not let go yet"; what a start may
+		// ASK about them is made where a relay is dialled (askStateLocked;
+		// cookie mode: below, of the relays' stamps).
 		assumed := cp.fileWindowLocked(lastUsed)
 		if beyond {
 			// The app's seed may be this very credential — it reads the whole
@@ -2207,7 +2201,7 @@ func (cp *credPool) loadFromDisk() {
 			}
 			at := time.Unix(unix, 0)
 			cp.noteFileStampLocked(at)
-			cp.openFileAskLocked("", relay, at, now)
+			cp.openFileAskLocked("", relay, at)
 			if at.After(cp.relayUsedAt[relay]) {
 				cp.relayUsedAt[relay] = at
 			}
@@ -2294,7 +2288,7 @@ func (cp *credPool) saveToDisk() {
 		// in-memory value may be stale (e.g. zero for a slot that was
 		// filled by background grower and is currently in active use).
 		var lastUsed int64
-		if entry.active > 0 {
+		if cp.inUseForFileLocked(slot, now) > 0 { // (an ask of the relay not answered yet is no use: fileask.go)
 			lastUsed = now.Unix()
 		} else if !entry.lastUsedAt.IsZero() {
 			lastUsed = entry.lastUsedAt.Unix()
@@ -2318,7 +2312,7 @@ func (cp *credPool) saveToDisk() {
 			}
 		}
 		for relay, n := range cp.seats[leaseKeyOf(slot, entry.creds)] {
-			if n > 0 {
+			if n > 0 && !cp.askAloneLocked(slot, relay, now) {
 				note(relay, now)
 			}
 		}
@@ -3255,7 +3249,7 @@ func (cp *credPool) release(slot int, creds *TURNCreds, addr string) {
 			cp.isFreshLocked(slot) &&
 			!now.Before(cp.pool[slot].saturatedUntil)
 	}
-	if on && cp.seats[k][addr] == 0 {
+	if on && cp.seats[k][addr] == 0 && cp.seatWasHeldLocked(slot, creds, addr) {
 		cp.histPtrLocked(slot, addr).lastUsedAt = now // the last seat on this relay given back
 	}
 	if cp.pool[slot].active > 0 {

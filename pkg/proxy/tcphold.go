@@ -56,7 +56,8 @@ package proxy
 //     B's step back into a hold. The pool's own clock moves at a save only
 //     where a seat is held (noteRelayInUseLocked); the FILE goes on saying
 //     "in use now" for every slot with a lease out — the conservative word
-//     for the process that reads it;
+//     for the process that reads it (an ask of the relay not answered yet
+//     aside: the stamp that bars its seats stands — fileask.go);
 //   - a 486 OUTSIDE any window is saturation, and in cookie mode it is the
 //     account's quota on that relay. Its cooldown used to outlive the slot's
 //     refill only because the refused leases' end moved the relay's clock;
@@ -387,8 +388,8 @@ func (cp *credPool) noteRelayRefusedLocked(slot int, relay string, now time.Time
 // relayStampsForFileLocked is what the cache file says of the relays' clocks
 // at `now`: for each relay the latest of the pool's own clock, a refusal that
 // benched it, and "now" where a slot dialling it has a lease out — held or
-// still in flight: the process that reads the file cannot ask. Caller holds
-// cp.mu.
+// still in flight, an unanswered ask of the relay aside (inUseForFileLocked).
+// Caller holds cp.mu.
 func (cp *credPool) relayStampsForFileLocked(now time.Time) map[string]time.Time {
 	stamps := map[string]time.Time{}
 	later := func(relay string, at time.Time) {
@@ -403,7 +404,7 @@ func (cp *credPool) relayStampsForFileLocked(now time.Time) map[string]time.Time
 		later(relay, at)
 	}
 	for slot, entry := range cp.pool {
-		if entry.creds == nil || entry.active == 0 {
+		if entry.creds == nil || cp.inUseForFileLocked(slot, now) == 0 { // (none out — or an ask of the relay alone, not answered yet: fileask.go)
 			continue
 		}
 		if c := cp.candidatesLocked(slot); len(c) == 1 {

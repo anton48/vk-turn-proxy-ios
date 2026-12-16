@@ -366,7 +366,7 @@ func TestASeedOnAWaitingRelayIsAskedFor(t *testing.T) {
 				cp := build(f.write(t), &TURNCreds{Username: f.user(slot), Password: "p", Address: relayA, Addresses: []string{relayA}})
 				cp.mu.Lock()
 				in0 := cp.pool[0].creds != nil && cp.pool[0].creds.Username == f.user(slot)
-				st := cp.pathAsks[cp.seatsKeyLocked(0, f.user(slot), relayA)]
+				st := cp.askStateLocked(0, relayA)
 				window := cp.histLocked(0, relayA).assumedUntil
 				cp.mu.Unlock()
 				if !in0 {
@@ -774,4 +774,352 @@ func TestTheBootstrapAsksEveryRelayAtItsPoint(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A path change behind a start's asks leaves BOTH bars on the seats — its own
+// hold and the file's clock — and what is asked about them lasts as long as the
+// later: an acceptance behind the hold's end is news to the parked while the
+// clock stands, and the next ask is due behind the window's end too.
+func TestAPathChangesAsksLastAsLongAsTheFilesClock(t *testing.T) {
+	for _, at := range []time.Duration{135 * time.Second, 181 * time.Second} {
+		t.Run(fmt.Sprintf("%v behind the change", at), func(t *testing.T) {
+			askModes(t, func(t *testing.T, mode string) {
+				cp := startPool(t, 1, askFile{mode: mode, leg: "tcp", age: time.Second, relays: []string{relayA}}.write(t), true)
+				time.Sleep(2300 * time.Millisecond)
+				_, l, h := asked(cp, 0)
+				if l.creds == nil {
+					t.Fatal("no ask at the start — the fixture is not the case")
+				}
+				cp.noteAllocatedAt(l.slot, l.creds, l.addr, time.Now(), h)
+				time.Sleep(time.Second)
+				cp.MarkInUseSlotsForPathChange()
+				change := time.Now()
+				time.Sleep(2300 * time.Millisecond)
+				_, l, h = asked(cp, 1)
+				if l.creds == nil {
+					t.Fatal("no ask behind the path change")
+				}
+				cp.noteAllocatedAt(l.slot, l.creds, l.addr, time.Now(), h)
+				time.Sleep(time.Until(change.Add(at)))
+				if left := stampLeft(cp); left < 2*time.Second {
+					t.Fatalf("the file's clock has %v left — the fixture is not the case", left)
+				}
+				_, l, h = asked(cp, 2)
+				if l.creds == nil {
+					t.Fatalf("no ask %v behind the change, the relay having given a seat and the file's clock standing %v more", at, stampLeft(cp))
+				}
+				woke := cp.slotAvailableChannel()
+				cp.noteAllocatedAt(l.slot, l.creds, l.addr, time.Now(), h)
+				if a, _, _ := asked(cp, 3); a == "" {
+					t.Fatal("accepted, and the next ask is not due")
+				}
+				if !isClosed(woke) {
+					t.Fatal("accepted, the next ask is due, and the parked were not woken")
+				}
+			})
+		})
+	}
+}
+
+// …and the other way round: the file's clock is nearly out when the path changes,
+// and the path's own hold, the later of the two, is what the asks go by.
+func TestAPathChangesAsksOutlastAFilesClockThatIsNearlyOut(t *testing.T) {
+	askModes(t, func(t *testing.T, mode string) {
+		cp := startPool(t, 1, askFile{mode: mode, leg: "tcp", age: 180 * time.Second, relays: []string{relayA}}.write(t), true)
+		_, l, h := asked(cp, 0)
+		if l.creds == nil {
+			t.Fatal("no ask at the start — the fixture is not the case")
+		}
+		cp.noteAllocatedAt(l.slot, l.creds, l.addr, time.Now(), h)
+		time.Sleep(time.Second)
+		cp.MarkInUseSlotsForPathChange()
+		change := time.Now()
+		for i, at := range []time.Duration{2300 * time.Millisecond, 70 * time.Second, 125 * time.Second} {
+			time.Sleep(time.Until(change.Add(at)))
+			_, l, h := asked(cp, i+1)
+			if l.creds == nil {
+				t.Fatalf("no ask %v behind the change: the path's hold stands to the 130th second", at)
+			}
+			cp.noteAllocatedAt(l.slot, l.creds, l.addr, time.Now(), h)
+		}
+	})
+}
+
+// What a lease that held NO seat leaves behind: nothing. A refused ask is an
+// Allocate the relay did not accept — its release is no use of the seats, and
+// the file keeps the stamp it had. An ask still unanswered when the cache is
+// saved says as little. An accepted one is a use, whatever was refused beside
+// it, in either order.
+func TestOnlyAnAcceptedAllocateIsAUseOfTheSeats(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		run  func(cp *credPool)
+		want time.Duration // what a pool made on the saved file five seconds later still waits
+	}{
+		{"one ask, refused", func(cp *credPool) {
+			_, l, h := asked(cp, 0)
+			cp.markSaturatedAt(l.slot, l.creds, l.addr, time.Now(), h)
+			cp.release(l.slot, l.creds, l.addr)
+		}, 15 * time.Second},
+		{"one ask, its dial failed", func(cp *credPool) {
+			_, l, _ := asked(cp, 0)
+			cp.release(l.slot, l.creds, l.addr)
+		}, 15 * time.Second},
+		{"one ask, not answered yet", func(cp *credPool) { asked(cp, 0) }, 15 * time.Second},
+		{"one ask, accepted, its session over", func(cp *credPool) {
+			_, l, h := asked(cp, 0)
+			cp.noteAllocatedAt(l.slot, l.creds, l.addr, time.Now(), h)
+			cp.release(l.slot, l.creds, l.addr)
+		}, 185 * time.Second},
+		{"one ask, accepted, its session running", func(cp *credPool) {
+			_, l, h := asked(cp, 0)
+			cp.noteAllocatedAt(l.slot, l.creds, l.addr, time.Now(), h)
+		}, 185 * time.Second},
+		{"one accepted, the next refused and released first", func(cp *credPool) {
+			_, l, h := asked(cp, 0)
+			cp.noteAllocatedAt(l.slot, l.creds, l.addr, time.Now(), h)
+			_, l2, h2 := asked(cp, 1)
+			cp.markSaturatedAt(l2.slot, l2.creds, l2.addr, time.Now(), h2)
+			cp.release(l2.slot, l2.creds, l2.addr)
+			cp.release(l.slot, l.creds, l.addr)
+		}, 185 * time.Second},
+		{"one accepted and released first, the next refused", func(cp *credPool) {
+			_, l, h := asked(cp, 0)
+			cp.noteAllocatedAt(l.slot, l.creds, l.addr, time.Now(), h)
+			_, l2, h2 := asked(cp, 1)
+			cp.release(l.slot, l.creds, l.addr)
+			cp.markSaturatedAt(l2.slot, l2.creds, l2.addr, time.Now(), h2)
+			cp.release(l2.slot, l2.creds, l2.addr)
+		}, 185 * time.Second},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			askModes(t, func(t *testing.T, mode string) {
+				path := askFile{mode: mode, leg: "tcp", age: 170 * time.Second, relays: []string{relayA}}.write(t)
+				cp := startPool(t, 1, path, true)
+				c.run(cp)
+				cp.saveToDisk()
+				b, err := os.ReadFile(path) // the pool that is still here goes on saving: the next one reads a copy
+				if err != nil {
+					t.Fatal(err)
+				}
+				next := filepath.Join(t.TempDir(), "next.json")
+				if err := os.WriteFile(next, b, 0o600); err != nil {
+					t.Fatal(err)
+				}
+				time.Sleep(5 * time.Second)
+				if left := stampLeft(startPool(t, 1, next, true)); !near(left, c.want) {
+					t.Fatalf("the next pool waits %v, want %v", left, c.want)
+				}
+			})
+		})
+	}
+}
+
+// Anonymous mode under the user's own relay (a TURN override with a quota): the
+// seats a file tells of are asked for on the relay the credential DIALS, by its
+// whole history there — the relay's own record joined with the one whose relay
+// is not known, the later of the two.
+func TestUnderAnOverrideTheAskGoesByTheHistoryOfTheRelayDialled(t *testing.T) {
+	for _, c := range []struct {
+		name    string
+		usedOn  map[string]time.Duration // relay -> age
+		legacy  time.Duration            // last_used_at alone
+		notTill time.Duration            // no ask before this
+	}{
+		{"its own record", map[string]time.Duration{relayE: 40 * time.Second}, 0, 0},
+		{"a history whose relay is not known", map[string]time.Duration{"*": 40 * time.Second}, 0, 0},
+		{"a file from before the records by relay", nil, 40 * time.Second, 0},
+		{"an old record, a fresh use not known where", map[string]time.Duration{relayE: 100 * time.Second, "*": time.Second}, 0, 2200 * time.Millisecond},
+		{"a fresh record, an old use not known where", map[string]time.Duration{relayE: time.Second, "*": 100 * time.Second}, 0, 2200 * time.Millisecond},
+	} {
+		inFakeTime(t, c.name, func(t *testing.T) {
+			now := time.Now()
+			e := map[string]any{"slot": 0, "address": relayA, "addresses": []string{relayA, relayB}, "username": futureUser("own"), "password": "p"}
+			last := now.Add(-c.legacy)
+			if c.usedOn != nil {
+				m := map[string]int64{}
+				last = time.Time{}
+				for r, age := range c.usedOn {
+					m[r] = now.Add(-age).Unix()
+					if at := now.Add(-age); at.After(last) {
+						last = at
+					}
+				}
+				e["used_on"] = m
+			}
+			e["last_used_at"] = last.Unix()
+			b, _ := json.Marshal(map[string]any{"version": credCacheVersion, "saved_at": now.Unix(), "mode": credCacheModeAnon, "relay_leg": "tcp", "creds": []any{e}})
+			path := filepath.Join(t.TempDir(), "creds-pool.json")
+			if err := os.WriteFile(path, b, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cp := startPool(t, 1, path, true)
+			cp.setOverride(turnOverride{servers: []string{relayE + ":10"}})
+			for {
+				addr, _, _, err := cp.get(0, false)
+				if err == nil {
+					if addr != relayE {
+						t.Fatalf("handed %s, want the user's relay", label(addr))
+					}
+					break
+				}
+				var park *poolParkError
+				if !errors.As(err, &park) {
+					t.Fatal(err)
+				}
+				<-park.wake
+				if time.Since(now) > 20*time.Second {
+					t.Fatal("no ask of the user's relay in the first twenty seconds")
+				}
+			}
+			if got := time.Since(now); got < c.notTill || got > c.notTill+time.Second {
+				t.Fatalf("asked %v behind the start, want %v", got, c.notTill)
+			}
+		})
+	}
+}
+
+// The bars on a start's seats come from two places, end at different moments
+// and are asked about by two sets of points; a path change may come at any
+// point of it, twice. Whatever the order, two things hold at every moment, and
+// here they are checked every half a second of it:
+//
+//   - a connection parked on the pool is WOKEN when there is something to hand
+//     it — an ask or a seat. The choice and the wake are two pieces of code, and
+//     one has known a bar the other did not twice by now;
+//   - behind an ACCEPTANCE the next ask is due for as long as anything bars the
+//     seats (the relay's second, the pause behind a path event and an ask that
+//     is out aside).
+func TestNobodySleepsThroughASeatOfAStart(t *testing.T) {
+	const tick = 500 * time.Millisecond
+	answers := []string{"A", "R", "S"} // accepted; refused; silent — the ask's dial fails and the pool hears nothing
+	var scripts []string
+	for _, a := range answers {
+		for _, b := range answers {
+			for _, c := range answers {
+				scripts = append(scripts, a+b+c)
+			}
+		}
+	}
+	cases := 0
+	askModes(t, func(t *testing.T, mode string) {
+		for _, age := range []time.Duration{time.Second, 5 * time.Second, 60 * time.Second, 150 * time.Second, 185 * time.Second} {
+			for _, script := range scripts {
+				for _, changes := range [][]time.Duration{nil, {time.Second}, {8 * time.Second}, {70 * time.Second}, {125 * time.Second}, {8 * time.Second, 9 * time.Second}, {30 * time.Second, 120 * time.Second}} {
+					if bad := sleptThrough(t, askFile{mode: mode, leg: "tcp", age: age, relays: []string{relayA}}, script, changes, tick); bad != "" {
+						t.Fatalf("a stamp %v old, the relay's answers %s…, path changes at %v: %s", age, script, changes, bad)
+					}
+					cases++
+				}
+			}
+		}
+	})
+	t.Logf("%d schedules", cases)
+}
+
+// sleptThrough runs one schedule of TestNobodySleepsThroughASeatOfAStart to past
+// the end of every bar and says what went wrong, "" for nothing.
+func sleptThrough(t *testing.T, f askFile, script string, changes []time.Duration, tick time.Duration) string {
+	ctx, cancel := context.WithCancel(context.Background())
+	down := func(bool, int) (string, *TURNCreds, error) { return "", nil, errors.New("the minter is down") }
+	cp := newCredPool(ctx, 1, 2*time.Minute, f.write(t), down, withControlTCP(true))
+	defer func() { cancel(); <-cp.saverDone }()
+	start := time.Now()
+	type out struct {
+		askLease
+		hand  uint64
+		begun time.Time
+	}
+	var pending *out // the ask that is out
+	var held []askLease
+	var parked <-chan struct{} // what the one parked connection waits on
+	open, n := false, 0        // the relay's latest answer, as this test knows it
+	missed := 0                // ticks in a row with something to hand out and the parked asleep
+	for at := time.Duration(0); at < 330*time.Second; at += tick {
+		time.Sleep(time.Until(start.Add(at)))
+		if len(changes) > 0 && at >= changes[0] {
+			changes = changes[1:]
+			cp.MarkInUseSlotsForPathChange()
+			for _, l := range held {
+				cp.release(l.slot, l.creds, l.addr)
+			}
+			if pending != nil { // its answer is the old network's
+				cp.release(pending.slot, pending.creds, pending.addr)
+				pending = nil
+			}
+			held, open = nil, false
+		}
+		if pending != nil && time.Since(pending.begun) >= tick {
+			a := script[len(script)-1]
+			if n < len(script) {
+				a = script[n]
+			}
+			n++
+			switch a {
+			case 'A':
+				cp.noteAllocatedAt(pending.slot, pending.creds, pending.addr, pending.begun, pending.hand)
+				if len(held) < connsPerSlot-1 {
+					held = append(held, pending.askLease)
+				} else { // keep room: what is asked here is the wake, not the quota
+					cp.release(pending.slot, pending.creds, pending.addr)
+				}
+				open = true
+			case 'R':
+				cp.markSaturatedAt(pending.slot, pending.creds, pending.addr, pending.begun, pending.hand)
+				cp.release(pending.slot, pending.creds, pending.addr)
+				open = false
+			default:
+				cp.release(pending.slot, pending.creds, pending.addr)
+				open = false // (nothing is promised behind it but the claim's end)
+			}
+			pending = nil
+		}
+		cp.mu.Lock()
+		_, _, _, ask := cp.askPeekLocked(0, time.Now())
+		slot, _, _ := cp.pickAcquireSlotLocked(0, 0, false)
+		pause := time.Now().Before(cp.pauseAcquireUntil)
+		barred := !cp.availableLocked(0)
+		cp.mu.Unlock()
+		there := ask || (slot >= 0 && !pause)
+		if open && pending == nil && barred && !pause && !ask {
+			return fmt.Sprintf("%v behind the start the relay's latest answer is an acceptance, the seats are barred and no ask is due", at)
+		}
+		if parked != nil && !isClosed(parked) {
+			if there {
+				if missed++; missed > 1 {
+					return fmt.Sprintf("%v behind the start there is something to hand out (ask=%v) and the parked connection sleeps", at, ask)
+				}
+			} else {
+				missed = 0
+			}
+			continue
+		}
+		missed = 0
+		// The parked connection was woken (or has not asked yet): it asks, and parks again.
+		for i := 0; i < 3; i++ {
+			addr, creds, s, hand, err := cp.handOut(0, false)
+			if err != nil {
+				var park *poolParkError
+				var mint *mintFailedError
+				switch {
+				case errors.As(err, &park):
+					parked = park.wake
+				case errors.As(err, &mint):
+					parked = mint.wake // (a benched slot with no lease out is a target for a mint, and the minter is down)
+				default:
+					return err.Error()
+				}
+				break
+			}
+			if pending != nil || !barred { // an ordinary seat, or room beside the ask: the bars are out, nothing left to check
+				cp.release(s, creds, addr)
+				if !barred {
+					return ""
+				}
+				return fmt.Sprintf("%v behind the start a second ask was handed beside one that is out", at)
+			}
+			pending = &out{askLease{s, creds, addr}, hand, time.Now()}
+		}
+	}
+	return "the bars are still there 330 s behind the start"
 }

@@ -51,7 +51,11 @@ import (
 // margin tcpLostPathWindow keeps behind tcpLostPathHold — for a relay whose
 // limit is longer than the one measured, and for an ask made at the hold's very
 // end.
-const tcpFileStampWindow = tcpFileStampHold + (tcpLostPathWindow - tcpLostPathHold)
+const tcpFileStampWindow = tcpFileStampHold + askWindowMargin
+
+// askWindowMargin is what a window has behind its hold — a path change's, a
+// stamp's, or the later of the two where both stand on the same seats.
+const askWindowMargin = tcpLostPathWindow - tcpLostPathHold
 
 // fileAskPoints: when, behind a start, the seats under a file's stamp are asked
 // for while the relay has accepted none. At once — a clean stop has long freed
@@ -79,20 +83,54 @@ func (cp *credPool) fileWindowLocked(at time.Time) time.Time {
 	return at.Add(tcpFileStampWindow)
 }
 
+// askStateLocked: what there is to ask about the seats of slot's credential on
+// relay — what a path change left, or a stamp of the cache file; nil: nothing.
+//
+// Cookie mode: the file's stamps are the relays' own, and each leaves its state
+// as it is read (loadFromDisk). Anonymous mode: the file tells of a credential's
+// use by relay, and of a use whose relay is NOT KNOWN ("*", a file from before
+// the records by relay) — which stands for every relay the credential dials,
+// the user's own (a TURN override) included, and that one is known only when it
+// is dialled. So the state is made HERE, of the clock that bars the seats on
+// that relay: the credential's whole history there, the later of the two.
+// 🚫 Not at the load, of each record by itself: the relays VK named stood in
+// for the relay not known, the user's relay was never asked for, and a fresh
+// use not known where was asked about by an older record's points (a review of
+// 5f39dcf). In anonymous mode that clock is written by the load, and by a seed
+// taking its twin's, alone (carriesAnotherLegsStampLocked) — a clock still
+// ahead IS the file's stamp and its hold. Caller holds cp.mu.
+func (cp *credPool) askStateLocked(slot int, relay string) *pathAsk {
+	if slot < 0 || slot >= len(cp.pool) || cp.pool[slot].creds == nil {
+		return nil
+	}
+	user := cp.pool[slot].creds.Username
+	key := cp.seatsKeyLocked(slot, user, relay)
+	if st := cp.pathAsks[key]; st != nil {
+		return st
+	}
+	if cp.mode == credCacheModeCookie || !cp.controlTCP || !cp.fileLegTCP {
+		return nil
+	}
+	if clock := cp.clockLocked(slot, relay); time.Now().Before(clock) {
+		cp.openFileAskLocked(user, relay, clock.Add(-tcpFileStampHold))
+	}
+	return cp.pathAsks[key]
+}
+
 // openFileAskLocked: the cache file says that seats of username's identity (in
 // cookie mode: the account's) were held on relay at `at` — what a start may ask
-// the relay about them. Called while the file is read, for every stamp of use
-// in it: of two on the same seats the later stands. Caller holds cp.mu.
-func (cp *credPool) openFileAskLocked(username, relay string, at, now time.Time) {
+// the relay about them. Of two stamps on the same seats the later stands. The
+// points run from the pool's birth. Caller holds cp.mu.
+func (cp *credPool) openFileAskLocked(username, relay string, at time.Time) {
 	until := cp.fileWindowLocked(at)
-	if relay == "" || !now.Before(until) {
+	if relay == "" || !time.Now().Before(until) {
 		return
 	}
 	key := cp.seatsKeyLocked(-1, username, relay)
 	if st := cp.pathAsks[key]; st != nil && !at.After(st.stamp) {
 		return
 	}
-	event := now
+	event := cp.born
 	if first := at.Add(fileAskYoungest); first.After(event) {
 		event = first
 	}
@@ -117,21 +155,25 @@ func (st *pathAsk) points() []time.Duration {
 	return tcpAskPoints[:]
 }
 
-// holdEnds: the moment from which st's seats are ordinary hand-outs again.
+// holdEnds: the moment from which st's seats are ordinary hand-outs again — the
+// LATER end of the bars that stand on them. A path change behind a start's asks
+// leaves two: its own hold, and the file's clock, which goes on standing
+// whatever the network does. 🚫 Not the path's alone: behind its window an open
+// run of asks broke off with the clock running on (a review of 5f39dcf).
 func (st *pathAsk) holdEnds() time.Time {
 	if !st.stamp.IsZero() {
 		return st.fileClock
 	}
-	return st.event.Add(tcpLostPathHold)
+	if path := st.event.Add(tcpLostPathHold); path.After(st.fileClock) {
+		return path
+	}
+	return st.fileClock
 }
 
 // windowEnds: the moment from which nothing is asked for st's sake, and a 486
 // is saturation again.
 func (st *pathAsk) windowEnds() time.Time {
-	if !st.stamp.IsZero() {
-		return st.stamp.Add(tcpFileStampWindow)
-	}
-	return st.event.Add(tcpLostPathWindow)
+	return st.holdEnds().Add(askWindowMargin)
 }
 
 // eventSaid: what st's points are measured from, for a line that counts behind it.
@@ -156,12 +198,26 @@ func (cp *credPool) voidAsksOutLocked() {
 	}
 }
 
+// seatsBarredLocked: something bars slot's seats on relay at `now` — the clock
+// or a bench, whichever set them: the seats there are handed out as asks, or not
+// at all. 🚫 What an acceptance asks before it wakes the parked is THIS, and not
+// whether some hold has run out: three things bar such seats — a path change's
+// hold, the file's clock, the step behind a refused ask (tcpNotLetGoStep, which
+// may outlive both) — and with the moment computed of one of them the next ask
+// was due and nobody was told (a review of 5f39dcf; the step was found by
+// TestNobodySleepsThroughASeatOfAStart). Caller holds cp.mu.
+func (cp *credPool) seatsBarredLocked(slot int, relay string, now time.Time) bool {
+	return now.Before(cp.clockLocked(slot, relay)) || now.Before(cp.markLocked(slot, relay))
+}
+
 // askCauseLocked: what barred slot's seats on relay, for the lines about a
 // refusal there. Caller holds cp.mu.
 func (cp *credPool) askCauseLocked(slot int, relay string) string {
 	if slot >= 0 && slot < len(cp.pool) && cp.pool[slot].creds != nil {
 		if st := cp.pathAsks[cp.seatsKeyLocked(slot, cp.pool[slot].creds.Username, relay)]; st != nil && !st.stamp.IsZero() {
 			return "the cache file's stamp"
+		} else if st == nil && cp.health.pathChangedAt.IsZero() {
+			return "the cache file's stamp" // its clock is out and only the window is left: no path has changed since the start
 		}
 	}
 	return "a path change"
@@ -175,4 +231,69 @@ func sayFileAsk(connIdx, slot int, st *pathAsk, now time.Time) {
 		return
 	}
 	log.Printf("credpool: conn %d: slot %d — asking the relay for a seat under the cache file's stamp (last use %s ago), ask %d of %d", connIdx, slot, used, st.next+1, len(fileAskPoints))
+}
+
+// seatWasHeldLocked: the last lease on creds' seats on relay has just ended —
+// was a seat HELD there since the last such end? Over TCP only an Allocate the
+// relay accepted holds one (noteSeatHeldLocked; cookie mode:
+// noteRelaySeatedLocked, whose rule lastLeaseEndedLocked is). 🚫 A lease the
+// relay refused, or that never reached it, is no use of the seats: an ask of a
+// start was refused, its release stamped "used now", and the next start's clock
+// began anew — each failed start put the ordinary hand-outs off by another 190 s
+// (a review of 5f39dcf). Over UDP every lease's end is a use, as before: an
+// Allocate whose answer was lost leaves an allocation behind there. Caller
+// holds cp.mu.
+func (cp *credPool) seatWasHeldLocked(slot int, creds *TURNCreds, relay string) bool {
+	if !cp.controlTCP {
+		return true
+	}
+	key := cp.seatsKeyLocked(slot, creds.Username, relay)
+	held := cp.relaySeated[key]
+	if cp.mode != credCacheModeCookie {
+		delete(cp.relaySeated, key) // (cookie mode: lastLeaseEndedLocked takes it down)
+	}
+	return held
+}
+
+// noteSeatHeldLocked (anonymous mode): the relay accepted an Allocate on creds
+// at relay — the seats there are HELD until the last lease on them ends. Caller
+// holds cp.mu.
+func (cp *credPool) noteSeatHeldLocked(slot int, creds *TURNCreds, relay string) {
+	if cp.mode == credCacheModeCookie || !cp.holdsLocked(slot, creds) {
+		return
+	}
+	if cp.relaySeated == nil {
+		cp.relaySeated = map[string]bool{}
+	}
+	cp.relaySeated[cp.seatsKeyLocked(slot, creds.Username, relay)] = true
+}
+
+// askAloneLocked: the one lease out on slot's credential on relay at `now` is an
+// ASK the relay has not answered. For the cache file that is no use of the
+// seats: the stamp that bars them already says more than the ask knows. (Every
+// other lease out is "in use now" there, answered or not — tcphold.go.) Caller
+// holds cp.mu.
+func (cp *credPool) askAloneLocked(slot int, relay string, now time.Time) bool {
+	if slot < 0 || slot >= len(cp.pool) || cp.pool[slot].creds == nil || len(cp.pathAsks) == 0 {
+		return false
+	}
+	key := cp.seatsKeyLocked(slot, cp.pool[slot].creds.Username, relay)
+	st := cp.pathAsks[key]
+	return st != nil && now.Before(st.outUntil) && !cp.relaySeated[key] && cp.seatsOnLocked(slot, relay) == 1
+}
+
+// inUseForFileLocked: how many of the leases out on slot's credential the cache
+// file reads as a use of its seats at `now` — all but asks not answered yet.
+// Caller holds cp.mu.
+func (cp *credPool) inUseForFileLocked(slot int, now time.Time) int {
+	n := cp.pool[slot].active
+	if cp.pool[slot].creds == nil {
+		return n
+	}
+	for relay := range cp.seats[leaseKeyOf(slot, cp.pool[slot].creds)] {
+		if cp.askAloneLocked(slot, relay, now) {
+			n--
+		}
+	}
+	return n
 }
