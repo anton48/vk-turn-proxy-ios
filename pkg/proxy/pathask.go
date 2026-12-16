@@ -83,16 +83,18 @@ var tcpAskPoints = [...]time.Duration{2200 * time.Millisecond, 10 * time.Second,
 // an Allocate's retransmissions, and a margin.
 const tcpAskClaim = 20 * time.Second
 
-// pathAsk is what a path change left to ask about the seats of one identity on
-// one relay.
+// pathAsk is what a path change — or, at a start, a stamp of the cache file
+// (fileask.go) — left to ask about the seats of one identity on one relay.
 type pathAsk struct {
-	event    time.Time // the moment the seats were last known to be in use — what the hold and the points are measured from
-	next     int       // the next ask point not yet spent
-	outUntil time.Time // an ask is out until then; zero: none
-	open     bool      // the latest answer on these seats was an ACCEPTANCE — the point the ask was made at is still the current one, so the next ask is due at once; a refusal closes it and moves to the next point
-	closed   time.Time // the latest moment an allocation on these seats was GIVEN BACK — a close that reached the relay (releaseGivenBack)
-	refused  time.Time // the latest 486 on these seats inside the window: an Allocate that began before it opens nothing
-	outHand  uint64    // the stamp of the hand-out the ask that is out was made on (handOutLocked): the claim is THAT ask's, and an answer that names another hand-out leaves it standing
+	event     time.Time // the moment the seats were last known to be in use — what the hold and the points are measured from (behind a file's stamp: the start — fileask.go)
+	next      int       // the next ask point not yet spent
+	outUntil  time.Time // an ask is out until then; zero: none
+	open      bool      // the latest answer on these seats was an ACCEPTANCE — the point the ask was made at is still the current one, so the next ask is due at once; a refusal closes it and moves to the next point
+	closed    time.Time // the latest moment an allocation on these seats was GIVEN BACK — a close that reached the relay (releaseGivenBack)
+	refused   time.Time // the latest 486 on these seats inside the window: an Allocate that began before it opens nothing
+	stamp     time.Time // a cache file's stamp of use left this state, not a path change (fileask.go); zero: a path change did
+	fileClock time.Time // the end of a file's clock that stands on these seats — the one bar beyond the window an ask may be made under (askPeekLocked)
+	outHand   uint64    // the stamp of the hand-out the ask that is out was made on (handOutLocked): the claim is THAT ask's, and an answer that names another hand-out leaves it standing
 }
 
 // seatsKeyLocked names whose seats on relay slot's credential stands for: in
@@ -118,7 +120,7 @@ func (cp *credPool) openPathAskLocked(slot int, relay string, event, now time.Ti
 		return
 	}
 	for k, st := range cp.pathAsks {
-		if !now.Before(st.event.Add(tcpLostPathWindow)) {
+		if !now.Before(st.windowEnds()) {
 			delete(cp.pathAsks, k)
 		}
 	}
@@ -128,7 +130,12 @@ func (cp *credPool) openPathAskLocked(slot int, relay string, event, now time.Ti
 	if relay == "" {
 		relay = cp.dialNowLocked(slot)
 	}
-	cp.pathAsks[cp.seatsKeyLocked(slot, cp.pool[slot].creds.Username, relay)] = &pathAsk{event: event}
+	key := cp.seatsKeyLocked(slot, cp.pool[slot].creds.Username, relay)
+	st := &pathAsk{event: event}
+	if old := cp.pathAsks[key]; old != nil {
+		st.fileClock = old.fileClock // a start's asks gave these seats: the file's clock goes on standing, past this window if the stop was seconds before the start
+	}
+	cp.pathAsks[key] = st
 }
 
 // askDueLocked: when st's next ask is due — its point behind the event, and
@@ -152,7 +159,7 @@ func (cp *credPool) openPathAskLocked(slot int, relay string, event, now time.Ti
 func (cp *credPool) askDueLocked(st *pathAsk) time.Time {
 	var due time.Time
 	if !st.open {
-		due = st.event.Add(tcpAskPoints[st.next])
+		due = st.event.Add(st.points()[st.next])
 	}
 	if cooled := st.closed.Add(seatCoolFor); !st.closed.IsZero() && cooled.After(due) {
 		due = cooled
@@ -211,10 +218,10 @@ func (cp *credPool) askPeekLocked(connIdx int, now time.Time) (slot int, addr st
 		}
 		key := cp.seatsKeyLocked(i, e.creds.Username, relay)
 		st := cp.pathAsks[key]
-		if st == nil || now.Before(st.outUntil) || (!st.open && st.next >= len(tcpAskPoints)) { // (an open state asks on whatever the points say — askDueLocked)
+		if st == nil || now.Before(st.outUntil) || (!st.open && st.next >= len(st.points())) { // (an open state asks on whatever the points say — askDueLocked)
 			continue
 		}
-		bound := st.event.Add(tcpLostPathWindow)
+		bound := st.windowEnds()
 		if now.Before(cp.askReadyAtLocked(key, st)) || !now.Before(bound) {
 			continue // not due yet, or a real 486's cooldown stands on these seats — whatever hold stands beside it
 		}
@@ -222,7 +229,7 @@ func (cp *credPool) askPeekLocked(connIdx int, now time.Time) (slot int, addr st
 		if !now.Before(clock) && !now.Before(mark) {
 			continue // nothing bars it: an ordinary hand-out's seat
 		}
-		if clock.After(bound) || mark.After(bound) {
+		if (clock.After(bound) && clock.After(st.fileClock)) || mark.After(bound) {
 			continue // barred by more than the hold: a cache file's ten minutes, a bench that outlives the window
 		}
 		if !cp.roomOnLocked(i, relay) {
@@ -241,7 +248,9 @@ func (cp *credPool) askChoiceLocked(connIdx int, now time.Time) (slot int, addr 
 		return -1, "", nil, false
 	}
 	st.outUntil = now.Add(tcpAskClaim)
-	if st.open {
+	if !st.stamp.IsZero() {
+		sayFileAsk(connIdx, i, st, now)
+	} else if st.open {
 		log.Printf("credpool: conn %d asks the relay for the next seat a path change benched (slot %d, %s behind the change) — the last one was given",
 			connIdx, i, now.Sub(st.event).Round(100*time.Millisecond))
 	} else {
@@ -322,11 +331,11 @@ func (cp *credPool) pathAskAcceptedLocked(slot int, creds *TURNCreds, relay stri
 	if out {
 		return false // an EARLIER ask's seat, answered late: counted, and the ask that is out is still out — no other is handed beside it
 	}
-	if !now.Before(st.event.Add(tcpLostPathHold)) {
+	if !now.Before(st.holdEnds()) {
 		return false // the hold has run out by itself: every seat is an ordinary hand-out's
 	}
-	log.Printf("credpool: the relay gave a seat %s behind the path change (slot %d) — the next one is asked for at once",
-		now.Sub(st.event).Round(100*time.Millisecond), slot)
+	log.Printf("credpool: the relay gave a seat %s behind %s (slot %d) — the next one is asked for at once",
+		now.Sub(st.event).Round(100*time.Millisecond), st.eventSaid(), slot)
 	return true
 }
 
@@ -345,7 +354,7 @@ func (cp *credPool) pathAskRefusedLocked(slot int, relay string, now time.Time, 
 	}
 	st.open, st.refused = false, now
 	st.answered(hand, now)
-	for st.next < len(tcpAskPoints) && !now.Before(st.event.Add(tcpAskPoints[st.next])) {
+	for points := st.points(); st.next < len(points) && !now.Before(st.event.Add(points[st.next])); {
 		st.next++
 	}
 	// The next ask's moment has moved — and the pool's wake with it, BEHIND
@@ -436,13 +445,13 @@ func (cp *credPool) armPathAskWakeLocked(asked time.Time) {
 		}
 	}
 	for key, st := range cp.pathAsks {
-		bound := st.event.Add(tcpLostPathWindow)
+		bound := st.windowEnds()
 		if !asked.Before(bound) {
 			continue
 		}
 		if st.outUntil.After(asked) {
 			nearer(st.outUntil)
-		} else if st.open || st.next < len(tcpAskPoints) {
+		} else if st.open || st.next < len(st.points()) {
 			if ready := cp.askReadyAtLocked(key, st); ready.Before(bound) { // (past the window no ask is handed: nothing to wake for)
 				nearer(ready)
 			}

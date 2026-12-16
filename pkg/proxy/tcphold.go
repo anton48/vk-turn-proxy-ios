@@ -138,7 +138,8 @@ func (cp *credPool) relayClockHold(at time.Time) time.Duration {
 // more — not the allocation's ten minutes, which are UDP's truth. In the field
 // (builds 513, 514) a reconnect 71 s and 272 s behind a clean stop made no
 // dial at all: both slots waited on the file's ten minutes, and iOS ended the
-// start at 121 s.
+// start at 121 s. (And what this clock bars is ASKED for meanwhile, a seat at a
+// time: fileask.go.)
 //
 // 🚫 A stamp of a REFUSAL is another thing (relay_refused_at, cookie mode): a
 // 486 that was saturation is the account's quota on that relay — held, it may
@@ -463,14 +464,15 @@ func (cp *credPool) noteNotLetGoLocked(slot int, relay string, now time.Time, ha
 	if c := cp.clockLocked(slot, relay).Sub(now); c > left {
 		left = c // …nor has one that waits on the relay's clock: an ask refused there (pathask.go) benches nothing more
 	}
+	cause := cp.askCauseLocked(slot, relay)
 	step := tcpNotLetGoStep
 	cp.pathAskRefusedLocked(slot, relay, now, hand) // an ask of the relay hears of it: its point is spent, the next one waits (pathask.go)
 	if left >= step {
-		log.Printf("credpool: a 486 on slot %d inside a path change's window — the relay has not let the old seats go yet, not saturation: the mark already standing (%s more) is kept (%d such since the start)",
-			slot, left.Round(time.Second), cp.seat.pathRefusals)
+		log.Printf("credpool: a 486 on slot %d inside %s's window — the relay has not let the old seats go yet, not saturation: the mark already standing (%s more) is kept (%d such since the start)",
+			slot, cause, left.Round(time.Second), cp.seat.pathRefusals)
 		return left
 	}
-	cp.applySaturationLocked(slot, relay, step, "the relay has not let the old seats go yet (a path change's window, TCP; not saturation)")
+	cp.applySaturationLocked(slot, relay, step, "the relay has not let the old seats go yet (the window behind "+cause+", TCP; not saturation)")
 	cp.benchRelayLocked(slot, relay, now.Add(step))
 	return step
 }

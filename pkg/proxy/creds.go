@@ -1275,7 +1275,8 @@ type credPool struct {
 	// the relay not having let go the seats a path change ended (tcphold.go).
 	relayAssumedUntil map[string]time.Time
 	// pathAsks (TCP): what a path change left to ask the relay about the seats
-	// it benched, by their owner on a relay (pathask.go).
+	// it benched, by their owner on a relay (pathask.go) — and what the cache
+	// file's stamps left at a start (fileask.go).
 	pathAsks map[string]*pathAsk
 	// seatsGiven (TCP): the seats — keyed as pathAsks — on which the relay has
 	// accepted an Allocate since the last path change: CONFIRMED USE, taken by
@@ -2084,6 +2085,7 @@ func (cp *credPool) loadFromDisk() {
 				continue
 			}
 			h := &relayHist{lastUsedAt: time.Unix(unix, 0)}
+			h.assumedUntil = cp.fileWindowLocked(h.lastUsedAt)
 			if ready := h.lastUsedAt.Add(hold); now.Before(ready) {
 				h.availableAt = ready
 			}
@@ -2116,6 +2118,16 @@ func (cp *credPool) loadFromDisk() {
 		if cp.mode == credCacheModeCookie {
 			lastUsed, availableAt, on = time.Time{}, time.Time{}, nil
 		}
+		// What a start may ask the relay about these seats (fileask.go; cookie
+		// mode: below, of the relays' stamps). A history whose relay is not
+		// known is asked about on every relay VK named.
+		for relay, h := range on {
+			cp.openFileAskLocked(creds.Username, relay, h.lastUsedAt, now)
+		}
+		for _, relay := range vk {
+			cp.openFileAskLocked(creds.Username, relay, lastUsed, now)
+		}
+		assumed := cp.fileWindowLocked(lastUsed)
 		if beyond {
 			// The app's seed may be this very credential — it reads the whole
 			// file, and with slots 0–3 on their clocks its first free entry
@@ -2127,7 +2139,7 @@ func (cp *credPool) loadFromDisk() {
 			// kept here is none of them until a seed takes its history.
 			cp.beyond = append(cp.beyond, credPoolEntry{
 				creds:     &TURNCreds{Username: creds.Username, Address: creds.Address, Addresses: creds.Addresses},
-				relayHist: relayHist{lastUsedAt: lastUsed, availableAt: availableAt},
+				relayHist: relayHist{lastUsedAt: lastUsed, availableAt: availableAt, assumedUntil: assumed},
 				on:        on,
 			})
 			skipped++
@@ -2163,7 +2175,7 @@ func (cp *credPool) loadFromDisk() {
 			creds:     creds,
 			ts:        now,
 			active:    cp.outstandingLocked(entry.Slot, creds), // the record's count — see credPool.holders
-			relayHist: relayHist{lastUsedAt: lastUsed, availableAt: availableAt},
+			relayHist: relayHist{lastUsedAt: lastUsed, availableAt: availableAt, assumedUntil: assumed},
 			on:        on,
 		})
 		loaded++
@@ -2195,6 +2207,7 @@ func (cp *credPool) loadFromDisk() {
 			}
 			at := time.Unix(unix, 0)
 			cp.noteFileStampLocked(at)
+			cp.openFileAskLocked("", relay, at, now)
 			if at.After(cp.relayUsedAt[relay]) {
 				cp.relayUsedAt[relay] = at
 			}
@@ -3598,6 +3611,7 @@ func (cp *credPool) MarkInUseSlotsForPathChange() {
 	// last path change — confirmed use (pathask.go). Taken: what is accepted
 	// from here on is confirmed against this change.
 	given := cp.takeSeatsGivenLocked()
+	cp.voidAsksOutLocked() // an ask that is out was made on the network before this event (fileask.go)
 	for slot := 0; slot < cp.size && slot < len(cp.pool); slot++ {
 		e := cp.pool[slot]
 		// Skip empty/never-filled slots (no creds, no VK state)

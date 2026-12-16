@@ -1,0 +1,178 @@
+package proxy
+
+// The ask of the relay behind a cache file's stamp (issue #118; beside the
+// three stages of the TCP hold — tcphold.go, pathask.go).
+//
+// A stamp of use in the cache file bars its seats for tcpFileStampHold over
+// TCP: the LONGEST the relay may go on holding them, for a process that was
+// killed a whole save interval behind its last save with its flows left to the
+// relay's own TCP. The usual case is the other end of the scale — a clean stop:
+// every allocation was given back, every connection closed, and the seats are
+// free a second later. The file cannot say which it was (a deallocate written
+// is not one that arrived: it was written the same way onto a network that was
+// gone), and the pool waited the longest case out. In the field that cost a
+// start on the cache of a minute ago its first minutes — all of them where VK
+// named the old relays to the fresh credential too, and iOS ends a start at
+// about two.
+//
+// So the relay is asked, as behind a path change and by the same machinery
+// (pathask.go): a connection that would otherwise PARK is handed ONE of those
+// seats; an acceptance makes the next ask due at once, a refusal spends the
+// point. The stamp's clock itself stands to its end — nothing here trusts the
+// file more than before, it asks.
+//
+// What differs from a path change:
+//
+//   - the points are measured from the START, not from the stamp
+//     (fileAskPoints): a stamp may be minutes old when it is read, and points
+//     behind it would all have passed — one ask, one refusal, and nothing more
+//     to the clock's end;
+//   - the first ask waits out the relay's second behind the STAMP
+//     (fileAskYoungest), for a stop and a start within the same seconds;
+//   - the window in which a 486 is "not let go yet" is the stamp's clock and
+//     the margin a path change's window has behind its hold
+//     (tcpFileStampWindow). Without it a refused ask benched the slot for
+//     eleven minutes, as saturation.
+//
+// 🚫 Only a stamp written AND read over TCP leaves an ask. A file of another
+// leg, or one that names none, holds the ten minutes of an allocation nobody
+// gave back over UDP: there the relay has nothing to find out by.
+// 🚫 And never against a refusal the file tells of (relay_refused_at): the
+// account's quota on that relay, which another device may hold — a quota
+// cooldown (noteFileRefusalLocked), and no ask overcomes one (askReadyAtLocked).
+
+import (
+	"log"
+	"time"
+)
+
+// tcpFileStampWindow is how long behind a stamp of use from a file written over
+// TCP a 486 on its seats is read as "not let go yet": the stamp's hold, and the
+// margin tcpLostPathWindow keeps behind tcpLostPathHold — for a relay whose
+// limit is longer than the one measured, and for an ask made at the hold's very
+// end.
+const tcpFileStampWindow = tcpFileStampHold + (tcpLostPathWindow - tcpLostPathHold)
+
+// fileAskPoints: when, behind a start, the seats under a file's stamp are asked
+// for while the relay has accepted none. At once — a clean stop has long freed
+// them; about eight seconds on, with a margin — the give-up that began with
+// data; and on to the end of the longest clock a start can meet: a relay left by
+// a killed process lets go inside two minutes, and iOS ends a start at about as
+// many — but the connections beside a bootstrap that came up on another relay
+// wait on. A point costs one refused Allocate a relay.
+var fileAskPoints = [...]time.Duration{0, 10 * time.Second, 20 * time.Second, 30 * time.Second, 45 * time.Second, 60 * time.Second, 80 * time.Second, 100 * time.Second, 120 * time.Second, 140 * time.Second, 160 * time.Second}
+
+// fileAskYoungest: no ask sooner than this behind the stamp. The relay keeps a
+// deallocated seat for one second (seatcool.go; the first of tcpAskPoints is
+// that second with a margin), and the stamp is a WHOLE second: the moment it
+// names may lie almost one later.
+const fileAskYoungest = 2200*time.Millisecond + time.Second
+
+// fileWindowLocked: until when a 486 on seats last held at `at`, by the cache
+// file, is "not let go yet" — the zero time where the file's stamps leave
+// nothing to ask about (another leg, a pool over UDP, no stamp). Caller holds
+// cp.mu.
+func (cp *credPool) fileWindowLocked(at time.Time) time.Time {
+	if at.IsZero() || !cp.controlTCP || !cp.fileLegTCP {
+		return time.Time{}
+	}
+	return at.Add(tcpFileStampWindow)
+}
+
+// openFileAskLocked: the cache file says that seats of username's identity (in
+// cookie mode: the account's) were held on relay at `at` — what a start may ask
+// the relay about them. Called while the file is read, for every stamp of use
+// in it: of two on the same seats the later stands. Caller holds cp.mu.
+func (cp *credPool) openFileAskLocked(username, relay string, at, now time.Time) {
+	until := cp.fileWindowLocked(at)
+	if relay == "" || !now.Before(until) {
+		return
+	}
+	key := cp.seatsKeyLocked(-1, username, relay)
+	if st := cp.pathAsks[key]; st != nil && !at.After(st.stamp) {
+		return
+	}
+	event := now
+	if first := at.Add(fileAskYoungest); first.After(event) {
+		event = first
+	}
+	if cp.pathAsks == nil {
+		cp.pathAsks = map[string]*pathAsk{}
+	}
+	cp.pathAsks[key] = &pathAsk{event: event, stamp: at, fileClock: at.Add(tcpFileStampHold)}
+	if cp.mode != credCacheModeCookie {
+		return // the window is the credential's own history's there (loadFromDisk)
+	}
+	if cp.relayAssumedUntil == nil {
+		cp.relayAssumedUntil = map[string]time.Time{}
+	}
+	cp.relayAssumedUntil[relay] = until
+}
+
+// points: when, behind its event, st's seats are asked for.
+func (st *pathAsk) points() []time.Duration {
+	if !st.stamp.IsZero() {
+		return fileAskPoints[:]
+	}
+	return tcpAskPoints[:]
+}
+
+// holdEnds: the moment from which st's seats are ordinary hand-outs again.
+func (st *pathAsk) holdEnds() time.Time {
+	if !st.stamp.IsZero() {
+		return st.fileClock
+	}
+	return st.event.Add(tcpLostPathHold)
+}
+
+// windowEnds: the moment from which nothing is asked for st's sake, and a 486
+// is saturation again.
+func (st *pathAsk) windowEnds() time.Time {
+	if !st.stamp.IsZero() {
+		return st.stamp.Add(tcpFileStampWindow)
+	}
+	return st.event.Add(tcpLostPathWindow)
+}
+
+// eventSaid: what st's points are measured from, for a line that counts behind it.
+func (st *pathAsk) eventSaid() string {
+	if !st.stamp.IsZero() {
+		return "a start under the cache file's stamp"
+	}
+	return "the path change"
+}
+
+// voidAsksOutLocked: the network changed under the asks that are OUT. Whatever
+// the relay answers them is an answer to the old network and counts for nothing
+// (pathAskAcceptedLocked, markSaturatedAt) — so nothing is left to wait for: the
+// claims are over, and the same points are due behind the event's pause. A
+// start sees such an event often: the tunnel's own report of the network it
+// came up on, with the bootstrap's first ask in flight — and the nineteen
+// others waited twenty seconds for an answer already thrown away. Caller holds
+// cp.mu; the pause behind the event wakes the parked.
+func (cp *credPool) voidAsksOutLocked() {
+	for _, st := range cp.pathAsks {
+		st.outUntil, st.outHand = time.Time{}, 0
+	}
+}
+
+// askCauseLocked: what barred slot's seats on relay, for the lines about a
+// refusal there. Caller holds cp.mu.
+func (cp *credPool) askCauseLocked(slot int, relay string) string {
+	if slot >= 0 && slot < len(cp.pool) && cp.pool[slot].creds != nil {
+		if st := cp.pathAsks[cp.seatsKeyLocked(slot, cp.pool[slot].creds.Username, relay)]; st != nil && !st.stamp.IsZero() {
+			return "the cache file's stamp"
+		}
+	}
+	return "a path change"
+}
+
+// sayFileAsk: a connection is handed a seat as an ask behind a file's stamp.
+func sayFileAsk(connIdx, slot int, st *pathAsk, now time.Time) {
+	used := now.Sub(st.stamp).Round(time.Second)
+	if st.open {
+		log.Printf("credpool: conn %d: slot %d — the next seat under the cache file's stamp (last use %s ago), the relay having given one; one at a time", connIdx, slot, used)
+		return
+	}
+	log.Printf("credpool: conn %d: slot %d — asking the relay for a seat under the cache file's stamp (last use %s ago), ask %d of %d", connIdx, slot, used, st.next+1, len(fileAskPoints))
+}

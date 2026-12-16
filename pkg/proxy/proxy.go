@@ -1262,7 +1262,9 @@ func (w bootWait) firstEnd() (time.Time, bootWaitEnd) {
 // pool's CURRENT channel first and asks the pool's state behind it
 // (lookForWaiter — which also arms the pool's next wake):
 //
-//   - a SEAT for conn 0: the scheduled attempt, now;
+//   - a SEAT for conn 0: the scheduled attempt, now — but a seat that is an
+//     ASK of the relay (pathask.go, fileask.go) is an EXTRA attempt, whatever
+//     brought it;
 //   - anything else, the first time in the interval: ONE early attempt
 //     (spawn), beside the bootstrap's seven and held under the retry floor
 //     behind a network-class failure. Up, or a captcha: the wait ends with it;
@@ -1344,7 +1346,7 @@ func (p *Proxy) bootstrapWait(w bootWait, spawn func() error) (bootWaitEnd, erro
 	silent := map[string]bool{}
 	var slotCh <-chan struct{}
 	var extraErr error // the latest extra attempt's failure
-	early, extras := false, 0
+	early, extras, asks := false, 0, 0
 	again := false // look at the pool once more without waiting for a wake
 
 	// behind: what the wait does behind a FAILED ATTEMPT — the scheduled one
@@ -1415,7 +1417,8 @@ func (p *Proxy) bootstrapWait(w bootWait, spawn func() error) (bootWaitEnd, erro
 		// the state behind it: whatever is broadcast from here on closes this
 		// channel, and the next turn asks the state again.
 		slotCh = p.wakeChannelFor(nil)
-		seatOn, mint := p.credPool.lookForWaiterOn(0)
+		look := p.credPool.lookOfWaiter(0)
+		seatOn, mint := look.on, look.mint
 		if silent[seatOn] {
 			// What the pool has for conn 0 is the relay that did not answer
 			// in this wait (a list of one entry, a second credential for the
@@ -1431,6 +1434,14 @@ func (p *Proxy) bootstrapWait(w bootWait, spawn func() error) (bootWaitEnd, erro
 		}
 		seat := seatOn != ""
 		switch {
+		case look.ask:
+			// An ASK of the relay (pathask.go, fileask.go), whatever brought the
+			// look: an EXTRA attempt (below). 🚫 Not the scheduled one, though a
+			// wake announced it: it is the relay's to refuse, the pool brings the
+			// next one at the next point — and with every such wake spending one
+			// of the seven a start on a cache the relay still held gave up at its
+			// eightieth second, where a start that asked nothing came up at the
+			// clock's end.
 		case seat && woken:
 			// The pool's own news — a bench ran out, a clock, a fill landed:
 			// the scheduled attempt, now.
@@ -1465,10 +1476,17 @@ func (p *Proxy) bootstrapWait(w bootWait, spawn func() error) (bootWaitEnd, erro
 		// times. Bounded: one early attempt an interval; a relay that was
 		// silent is not dialled again in this wait; and a cap for whatever
 		// neither rule foresees.
-		if extras >= maxBootExtraAttempts {
-			continue
+		if look.ask {
+			if asks >= maxBootAskAttempts {
+				continue
+			}
+			asks++
+		} else {
+			if extras >= maxBootExtraAttempts {
+				continue
+			}
+			extras++
 		}
-		extras++
 		passed, cerr := p.holdUnderBootFloor(w, end)
 		if cerr != nil {
 			return ended, extraErr, cerr
@@ -1501,6 +1519,13 @@ func (p *Proxy) bootstrapWait(w bootWait, spawn func() error) (bootWaitEnd, erro
 // for whatever its two own bounds do not foresee (a relay that answers a
 // refusal and leaves the pool as it was).
 const maxBootExtraAttempts = 6
+
+// maxBootAskAttempts caps those of them that were ASKS of the relay, counted
+// apart: what bounds an ask is its point — one out, and one a point, for the
+// seats of one identity on one relay — and a wait may hold three points of
+// every relay of four calls. The cap is for what that does not foresee: a
+// relay that gives the seat each time, and the attempt failing behind it.
+const maxBootAskAttempts = 24
 
 // bootLeft says what a failed attempt of conn 0 left to wait for.
 type bootLeft int

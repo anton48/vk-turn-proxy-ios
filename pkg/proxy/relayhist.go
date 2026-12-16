@@ -66,6 +66,9 @@ func twinHistory(hist relayHist, on map[string]*relayHist, twin *credPoolEntry) 
 		if src.availableAt.After(dst.availableAt) {
 			dst.availableAt = src.availableAt
 		}
+		if src.assumedUntil.After(dst.assumedUntil) {
+			dst.assumedUntil = src.assumedUntil // what the file's stamp leaves to ask about (fileask.go)
+		}
 	}
 	later(&hist, twin.relayHist)
 	for relay, h := range twin.on {

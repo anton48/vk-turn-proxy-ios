@@ -1422,7 +1422,7 @@ func TestTheBootstrapsWaitOnASaturatedPoolSpendsNoAttemptOnAnEarlyWake(t *testin
 	// channel nobody holds. A matter of order no timing test can pin: a scan.
 	t.Run("the channel is taken before the state is asked (a scan)", func(t *testing.T) {
 		body := goFuncBody(t, "proxy.go", "func (p *Proxy) bootstrapWait(")
-		if !strings.Contains(body, "\t\tslotCh = p.wakeChannelFor(nil)\n\t\tseatOn, mint := p.credPool.lookForWaiterOn(0)\n") {
+		if !strings.Contains(body, "\t\tslotCh = p.wakeChannelFor(nil)\n\t\tlook := p.credPool.lookOfWaiter(0)\n") {
 			t.Fatal("behind a wake the bootstrap's wait does not take the pool's channel right before it asks the pool's state")
 		}
 	})

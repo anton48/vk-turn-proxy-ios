@@ -792,29 +792,42 @@ func (cp *credPool) lookForWaiter(connIdx int) (seat, mint bool) {
 // a hand-out would dial for this connection now ("" for no seat): a waiter
 // that has just met a silent relay takes no seat on that very address.
 func (cp *credPool) lookForWaiterOn(connIdx int) (seatOn string, mint bool) {
+	look := cp.lookOfWaiter(connIdx)
+	return look.on, look.mint
+}
+
+// waiterLook is what a waiter is told of the pool (lookForWaiter).
+type waiterLook struct {
+	on   string // the relay the seat is on; "": no seat
+	ask  bool   // the seat is an ASK of the relay (pathask.go): the relay may well refuse it, and the pool will have another at the next point — no news that a slot is ready
+	mint bool   // no seat, and a slot is open for a mint
+}
+
+// lookOfWaiter is the look itself, the kind of the seat told.
+func (cp *credPool) lookOfWaiter(connIdx int) waiterLook {
 	asked := time.Now()
 	cp.mu.Lock()
 	defer cp.mu.Unlock()
 	defer cp.armNextEndsLocked(connIdx, asked)
 	if asked.Before(cp.pauseAcquireUntil) {
-		return "", false // the pause's end has a timer of its own
+		return waiterLook{} // the pause's end has a timer of its own
 	}
 	ownSlot := cp.ownSlotLocked(connIdx)
 	if slot, addr, _ := cp.pickAcquireSlotLocked(connIdx, ownSlot, false); slot >= 0 {
-		return addr, false
+		return waiterLook{on: addr}
 	}
 	// …or the seat a hand-out would be given as an ask of the relay behind a
 	// path change (pathask.go) — the same choice, and no claim taken by a look.
 	if _, addr, _, ok := cp.askPeekLocked(connIdx, asked); ok {
-		return addr, false
+		return waiterLook{on: addr, ask: true}
 	}
 	if cp.healthParkLocked() != nil {
-		return "", false
+		return waiterLook{}
 	}
 	if _, paused := cp.mintPausedLocked(asked); paused {
-		return "", false
+		return waiterLook{}
 	}
-	return "", cp.mintTargetLocked(connIdx, ownSlot) >= 0
+	return waiterLook{mint: cp.mintTargetLocked(connIdx, ownSlot) >= 0}
 }
 
 // beginMintPauseLocked is the ONE place a mint pause begins: a mint into slot
