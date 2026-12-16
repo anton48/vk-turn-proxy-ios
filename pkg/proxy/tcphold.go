@@ -54,7 +54,7 @@ package proxy
 //     every slot with a lease out, and a lease still waiting for the relay's
 //     answer is out — a save taken with relay B's Allocates in flight turned
 //     B's step back into a hold. The pool's own clock moves at a save only
-//     where a seat is held (noteRelayInUseLocked); the FILE goes on saying
+//     where a seat is held (noteRelaysInUseLocked); the FILE goes on saying
 //     "in use now" for every slot with a lease out — the conservative word
 //     for the process that reads it (an ask of the relay aside: the stamp
 //     that bars its seats stands — fileask.go);
@@ -309,37 +309,19 @@ func (cp *credPool) notLetGoYetLocked(slot int, relay string, now time.Time) boo
 	return now.Before(cp.relayAssumedUntil[relay])
 }
 
-// lastLeaseEndedLocked: the last lease on slot's credential ended at `at` —
-// the cookie relay clock moves (noteRelayUsedLocked). Over TCP only if a seat
-// was HELD on that relay since the clock last moved — an allocation the relay
-// accepted (noteRelaySeatedLocked): leases it refused, or that never reached
-// it, held nothing there, and their end says nothing of its seats. Over UDP
-// every lease's end moves it, as before: an Allocate whose answer was lost
-// leaves an allocation behind there. Caller holds cp.mu.
-func (cp *credPool) lastLeaseEndedLocked(slot int, at time.Time) {
-	if cp.controlTCP && cp.mode == credCacheModeCookie {
-		c := cp.candidatesLocked(slot)
-		if len(c) != 1 || !cp.relaySeated[c[0]] {
-			return
-		}
-		delete(cp.relaySeated, c[0])
-	}
-	cp.noteRelayUsedLocked(slot, at)
-}
-
-// noteRelayInUseLocked: a save of the cache found leases out on slot at `at`.
-// The pool's own relay clock reads that as "used now" — over TCP only where
-// a seat is HELD: leases still waiting for the relay's answer hold none, and
-// if the answer is a 486 inside a window the step must stay the step. Over
-// UDP as before. (What the FILE says of such a slot is saveToDisk's own
-// affair.) Caller holds cp.mu.
-func (cp *credPool) noteRelayInUseLocked(slot int, at time.Time) {
-	if cp.controlTCP {
-		if c := cp.candidatesLocked(slot); len(c) != 1 || !cp.relaySeated[c[0]] {
-			return
+// noteRelaysInUseLocked (cookie mode): a save of the cache found leases out at
+// `at`, on whatever credential they were taken (relayseats.go). The pool's own
+// clock of their relay reads that as "used now" — over TCP only where a seat is
+// HELD: leases still waiting for the relay's answer hold none, and if the answer
+// is a 486 inside a window the step must stay the step. Over UDP as before.
+// (What the FILE says of such a relay is relayStampsForFileLocked's own affair.)
+// Caller holds cp.mu.
+func (cp *credPool) noteRelaysInUseLocked(at time.Time) {
+	for relay := range cp.leasedRelaysLocked() {
+		if (!cp.controlTCP || cp.relaySeated[relay]) && at.After(cp.relayUsedAt[relay]) {
+			cp.relayUsedAt[relay] = at
 		}
 	}
-	cp.noteRelayUsedLocked(slot, at)
 }
 
 // benchRelayLocked (cookie mode over TCP): the relay slot's credential was
@@ -403,27 +385,32 @@ func (cp *credPool) relayStampsForFileLocked(now time.Time) map[string]time.Time
 	for relay, at := range cp.relayRefusedAt {
 		later(relay, at)
 	}
-	for slot, entry := range cp.pool {
-		if entry.creds == nil || cp.inUseForFileLocked(slot) == 0 { // (none out, or asks of the relay alone: fileask.go)
-			continue
-		}
-		if c := cp.candidatesLocked(slot); len(c) == 1 {
-			later(c[0], now)
+	// By the relay each lease was handed out for, on whatever credential
+	// (relayseats.go); asks of the relay alone are no use (fileask.go).
+	for relay, n := range cp.leasedRelaysLocked() {
+		if n > cp.asksOnRelayLocked(relay) {
+			later(relay, now)
 		}
 	}
 	return stamps
 }
 
-// noteRelaySeatedLocked: the relay slot dials accepted an allocation on its
-// credential. Cookie mode over TCP (noteSeatHeldLocked): lastLeaseEndedLocked
-// reads it and takes it down. Caller holds cp.mu.
-func (cp *credPool) noteRelaySeatedLocked(slot int) {
-	if c := cp.candidatesLocked(slot); len(c) == 1 {
-		if cp.relaySeated == nil {
-			cp.relaySeated = map[string]bool{}
+// noteRelaySeatedLocked: the relay accepted an allocation on slot's credential.
+// Cookie mode over TCP (noteSeatHeldLocked): the end of the last lease there
+// reads it and takes it down (relayLeaseEndedLocked). Caller holds cp.mu;
+// relay "": not named — the one the slot dials.
+func (cp *credPool) noteRelaySeatedLocked(slot int, relay string) {
+	if relay == "" {
+		c := cp.candidatesLocked(slot)
+		if len(c) != 1 {
+			return
 		}
-		cp.relaySeated[c[0]] = true
+		relay = c[0]
 	}
+	if cp.relaySeated == nil {
+		cp.relaySeated = map[string]bool{}
+	}
+	cp.relaySeated[relay] = true
 }
 
 // relayClockLocked is the cookie relay clock: until when a credential placed

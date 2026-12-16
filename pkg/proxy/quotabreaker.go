@@ -151,6 +151,9 @@ func (cp *credPool) noteAllocatedOn(slot int, creds *TURNCreds, relay string) {
 			cp.noteSeatHeldLocked(slot, relay) // what the leases' end is asked (fileask.go; cookie mode: the relay's clock, tcphold.go)
 		} else {
 			late = true
+			if cp.controlTCP && cp.mode == credCacheModeCookie && relay != "" && cp.seatsOnRelayLocked(relay) > 0 {
+				cp.noteRelaySeatedLocked(slot, relay) // the account's seat all the same, with its lease out (relayseats.go)
+			}
 		}
 	}
 	cp.mu.Unlock()

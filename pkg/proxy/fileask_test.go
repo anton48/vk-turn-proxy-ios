@@ -1283,7 +1283,8 @@ func TestTheRecordsOfHeldSeatsDoNotPileUp(t *testing.T) {
 // What a saved cache says of a start's seats, whatever happened to its leases:
 // every sequence of up to five of these steps — a hand-out, the answer to any of
 // the leases out (accepted, refused), the end of any, twenty-one seconds (past
-// an ask's claim; twice: past the clock), a path event — against what is known
+// an ask's claim; twice: past the clock), a path event, in cookie mode the
+// credential renewed under its leases (relayseats.go) — against what is known
 // of each lease HERE: was it an ask, was it accepted, is it out.
 //
 // The stamp is never EARLIER than the last use: the end of a lease that held a
@@ -1322,7 +1323,7 @@ func TestTheFilesStampIsTheLastUseWhateverBecameOfTheLeases(t *testing.T) {
 // stampAfter runs steps on a fresh pool and compares the file it saves with the
 // leases' own story. next: the steps that can follow. H a hand-out; a b c the
 // first, second, third lease accepted; x y z refused; 1 2 3 released; W 21 s;
-// P a path event.
+// P a path event; R the credential renewed (cookie mode).
 func stampAfter(t *testing.T, path, mode string, age time.Duration, steps string) (next string, exact bool, bad string) {
 	askFile{mode: mode, leg: "tcp", age: age, relays: []string{relayA}}.writeTo(t, path)
 	ctx, cancel := context.WithCancel(context.Background())
@@ -1359,7 +1360,7 @@ func stampAfter(t *testing.T, path, mode string, age time.Duration, steps string
 		}
 		return
 	}
-	paths := 0
+	paths, renewed := 0, false
 	for _, s := range steps {
 		time.Sleep(time.Second)
 		switch {
@@ -1400,6 +1401,12 @@ func stampAfter(t *testing.T, path, mode string, age time.Duration, steps string
 			}
 		case s == 'W':
 			time.Sleep(21 * time.Second)
+		case s == 'R':
+			renewed = true
+			fresh := &TURNCreds{Username: futureUser("renewed"), Password: "p", Address: relayA, Addresses: []string{relayA}}
+			cp.mu.Lock()
+			cp.placeLocked(0, credPoolEntry{addr: relayA, addrs: []string{relayA}, creds: fresh, ts: time.Now()})
+			cp.mu.Unlock()
 		case s == 'P':
 			paths++
 			cp.MarkInUseSlotsForPathChange()
@@ -1452,6 +1459,9 @@ func stampAfter(t *testing.T, path, mode string, age time.Duration, steps string
 	}
 	if paths < 1 {
 		next += "P"
+	}
+	if n, _ := out(); n > 0 && !renewed && mode == credCacheModeCookie {
+		next += "R"
 	}
 	return next, latest.Sub(used) < 2*time.Second, ""
 }

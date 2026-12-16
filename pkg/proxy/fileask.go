@@ -324,7 +324,7 @@ func (cp *credPool) seatWasHeldLocked(slot int, creds *TURNCreds, relay string) 
 	key := cp.seatsKeyLocked(slot, creds.Username, relay)
 	held := cp.relaySeated[key]
 	if cp.mode != credCacheModeCookie {
-		delete(cp.relaySeated, key) // (cookie mode: lastLeaseEndedLocked takes it down)
+		delete(cp.relaySeated, key) // (cookie mode: relayLeaseEndedLocked takes it down, with the last lease of any credential)
 	}
 	return held
 }
@@ -333,14 +333,14 @@ func (cp *credPool) seatWasHeldLocked(slot int, creds *TURNCreds, relay string) 
 // seats there are HELD until the last lease on them ends. relay "": the caller
 // does not name it (CredPool.NoteAllocated) — every relay a lease of the
 // credential is out on. Over TCP alone: over UDP nobody asks, and nobody would
-// take the record down. Cookie mode keeps it by the relay the slot dials
+// take the record down. Cookie mode keeps it by the relay
 // (noteRelaySeatedLocked). Caller holds cp.mu; the slot holds the credential.
 func (cp *credPool) noteSeatHeldLocked(slot int, relay string) {
 	if !cp.controlTCP {
 		return
 	}
 	if cp.mode == credCacheModeCookie {
-		cp.noteRelaySeatedLocked(slot)
+		cp.noteRelaySeatedLocked(slot, relay)
 		return
 	}
 	creds := cp.pool[slot].creds

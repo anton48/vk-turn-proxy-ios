@@ -2342,11 +2342,7 @@ func (cp *credPool) saveToDisk() {
 	// Cookie mode: the relays' quota clocks — a slot in use holds seats NOW on
 	// the relay it dials; clocks older than the cooldown say nothing.
 	if cp.mode == credCacheModeCookie {
-		for slot, entry := range cp.pool {
-			if entry.creds != nil && entry.active > 0 {
-				cp.noteRelayInUseLocked(slot, now) // the pool's own clock: only where a seat is held (tcphold.go)
-			}
-		}
+		cp.noteRelaysInUseLocked(now) // the pool's own clock: only where a seat is held (tcphold.go)
 		// The file's stamps are made apart from the pool's clock: every slot
 		// with a lease out is "in use now" there, and a refusal that benched a
 		// relay is told (relayStampsForFileLocked).
@@ -3207,6 +3203,9 @@ func (cp *credPool) release(slot int, creds *TURNCreds, addr string) {
 	}
 	on := addr != "" && cp.seats[k][addr] > 0
 	seatsBefore := cp.seats[k][addr]
+	if cp.mode == credCacheModeCookie {
+		seatsBefore = cp.seatsOnRelayLocked(addr) // the account's, on whatever credential (relayseats.go)
+	}
 	if on {
 		cp.seats[k][addr]--
 		cp.askLeaseEndedLocked(k, addr)
@@ -3218,10 +3217,19 @@ func (cp *credPool) release(slot int, creds *TURNCreds, addr string) {
 		}
 	}
 	held := on && cp.seats[k][addr] == 0 && cp.seatWasHeldLocked(slot, creds, addr) // …the last lease there: were its seats in use (fileask.go)
-	if !cp.holdsLocked(slot, creds) {
+	now := time.Now()
+	holds := cp.holdsLocked(slot, creds)
+	if on && cp.mode == credCacheModeCookie {
+		cp.relayLeaseEndedLocked(addr, now)
+	}
+	if !holds {
+		roomNow := on && cp.mode == credCacheModeCookie && seatsBefore == cp.capOnLocked(addr) && cp.relayGotRoomLocked(addr, now)
 		refilled := cp.pool[slot].creds != nil
 		live := cp.liveLeasesLocked()
 		cp.mu.Unlock()
+		if roomNow {
+			cp.broadcastSlotAvailable()
+		}
 		if refilled {
 			// An emptied slot (a Resume's invalidate) is the ordinary case and
 			// stays quiet; a slot holding another identity is the one to see.
@@ -3229,7 +3237,6 @@ func (cp *credPool) release(slot int, creds *TURNCreds, addr string) {
 		}
 		return
 	}
-	now := time.Now()
 	// Decide whether this release will genuinely open a usable slot for
 	// a parked conn. Three conditions must all hold; if any fails the
 	// broadcast is a thundering-herd waste because get()'s Phase 1 would
@@ -3263,7 +3270,6 @@ func (cp *credPool) release(slot int, creds *TURNCreds, addr string) {
 			cp.pool[slot].lastUsedAt = now // a seat whose relay is not known: the entry's own history, every relay's
 		}
 		if cp.pool[slot].active == 0 {
-			cp.lastLeaseEndedLocked(slot, now) // the relay's clock (cookie mode; tcphold.go)
 			if cp.configuredOffLocked(slot) {
 				// The last seat of a slot whose relay the TURN override list
 				// dropped (cookie mode): the slot may take a free entry now.
@@ -3634,6 +3640,9 @@ func (cp *credPool) MarkInUseSlotsForPathChange() {
 				continue
 			}
 			h := cp.histLocked(slot, relay)
+			if cp.mode == credCacheModeCookie && given[relay] && cp.relayUsedAt[relay].After(h.lastUsedAt) {
+				h.lastUsedAt = cp.relayUsedAt[relay] // …by a session of a credential renewed under it (relayseats.go)
+			}
 			// Seats the relay has GIVEN since the last path change are
 			// allocations of the network that has just gone, and they are
 			// benched — a hold, a window and asks of their own — WHATEVER stands

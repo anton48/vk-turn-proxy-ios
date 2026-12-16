@@ -1267,22 +1267,11 @@ func (cp *credPool) relayQuarantineUntilLocked(relay string) time.Time {
 	return cp.relayClockLocked(relay, time.Now())
 }
 
-// noteRelayUsedLocked: a lease on slot's relay ended at `at` — the relay's
-// clock moves (cookie mode; the relay the slot DIALS, one in that mode).
-func (cp *credPool) noteRelayUsedLocked(slot int, at time.Time) {
-	if cp.mode != credCacheModeCookie {
-		return
-	}
-	if c := cp.candidatesLocked(slot); len(c) == 1 && at.After(cp.relayUsedAt[c[0]]) {
-		cp.relayUsedAt[c[0]] = at
-	}
-}
-
 // applyRelayQuarantineLocked (cookie mode): slot's availableAt IS the clock
 // of the relay it dials now — not of a relay it dialled under an earlier
 // override, not of a twin on another relay (the user's review of 450: A's
 // quarantine carried onto a never-used B; a twin's quarantine lost with it).
-// The slot's own history lives in the clock already (noteRelayUsedLocked,
+// The slot's own history lives in the clock already (relayLeaseEndedLocked,
 // loadFromDisk). Anonymous mode: the entry's own availableAt, untouched.
 func (cp *credPool) applyRelayQuarantineLocked(slot int) {
 	if cp.mode != credCacheModeCookie || slot < 0 || slot >= len(cp.pool) || cp.pool[slot].creds == nil {

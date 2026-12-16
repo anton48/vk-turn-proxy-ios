@@ -271,11 +271,15 @@ func (cp *credPool) capOnLocked(relay string) int {
 }
 
 // seatsOnLocked: the leases out on slot's credential that were handed out
-// FOR relay — the record's count (credPool.seats). Caller holds cp.mu; 0 for
-// an empty slot.
+// FOR relay — the record's count (credPool.seats); in cookie mode every lease
+// out on relay, the account's, whatever credential it was taken on
+// (relayseats.go). Caller holds cp.mu; 0 for an empty slot.
 func (cp *credPool) seatsOnLocked(slot int, relay string) int {
 	if slot < 0 || slot >= len(cp.pool) || cp.pool[slot].creds == nil {
 		return 0
+	}
+	if cp.mode == credCacheModeCookie {
+		return cp.seatsOnRelayLocked(relay)
 	}
 	return cp.seats[leaseKeyOf(slot, cp.pool[slot].creds)][relay]
 }
@@ -364,6 +368,12 @@ func (cp *credPool) relaysWithHistoryLocked(slot int) []string {
 	}
 	for r := range e.on {
 		add(r)
+	}
+	// Cookie mode: the relay it dials, with the account's seats on it or lately
+	// given back — sessions of a credential renewed under them (relayseats.go).
+	if c := cp.candidatesLocked(slot); cp.mode == credCacheModeCookie && len(c) == 1 &&
+		(cp.seatsOnRelayLocked(c[0]) > 0 || cp.relayUsedAt[c[0]].After(cp.born)) {
+		add(c[0])
 	}
 	// The entry's own history (relay not known) stands for every relay the
 	// slot dials: seats the record cannot place, or a last use with no
