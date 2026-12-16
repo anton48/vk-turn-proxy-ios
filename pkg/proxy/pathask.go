@@ -277,7 +277,8 @@ func (cp *credPool) askBehindPark(connIdx int, addr string, creds *TURNCreds, sl
 		return addr, creds, slot, hand, parked
 	}
 	stamp := cp.handOutLocked(connIdx, i, relay)
-	st.outHand = stamp // the claim is THIS hand-out's: an answer that names another one leaves it (answered)
+	cp.noteAskLeaseLocked(i, relay) // what the lease is, for as long as it is out (fileask.go)
+	st.outHand = stamp              // the claim is THIS hand-out's: an answer that names another one leaves it (answered)
 	c := cp.pool[i].creds
 	cp.mu.Unlock()
 	return relay, c, i, stamp, nil

@@ -135,6 +135,11 @@ type quotaBreaker struct {
 // slot no longer holds is dropped with a log line. Nil-safe: the transport
 // helpers run in tests on a Proxy without a pool.
 func (cp *credPool) noteAllocated(slot int, creds *TURNCreds) {
+	cp.noteAllocatedOn(slot, creds, "")
+}
+
+// noteAllocatedOn is noteAllocated with the relay named ("": not known).
+func (cp *credPool) noteAllocatedOn(slot int, creds *TURNCreds, relay string) {
 	if cp == nil || slot < 0 || creds == nil || creds.Username == "" {
 		return
 	}
@@ -143,7 +148,7 @@ func (cp *credPool) noteAllocated(slot int, creds *TURNCreds) {
 	if slot < cp.size && slot < len(cp.pool) {
 		if now := cp.pool[slot].creds; now != nil && now.Username == creds.Username {
 			cp.pool[slot].allocated++
-			cp.noteRelaySeatedLocked(slot) // the relay's clock asks it (tcphold.go)
+			cp.noteSeatHeldLocked(slot, relay) // what the leases' end is asked (fileask.go; cookie mode: the relay's clock, tcphold.go)
 		} else {
 			late = true
 		}

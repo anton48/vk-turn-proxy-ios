@@ -1290,6 +1290,9 @@ type credPool struct {
 	// its clock last moved (tcphold.go).
 	relayBenchUntil map[string]time.Time
 	relaySeated     map[string]bool
+	// askSeats (TCP): how many of the leases out on (slot, credential) on a relay
+	// are asks of the relay (fileask.go).
+	askSeats map[leaseKey]map[string]int
 	// relayRefusedAt (cookie mode, TCP): relay → the last 486 that was
 	// saturation — what the cache file is told in the clock's place.
 	relayRefusedAt map[string]time.Time
@@ -2288,7 +2291,7 @@ func (cp *credPool) saveToDisk() {
 		// in-memory value may be stale (e.g. zero for a slot that was
 		// filled by background grower and is currently in active use).
 		var lastUsed int64
-		if cp.inUseForFileLocked(slot, now) > 0 { // (an ask of the relay not answered yet is no use: fileask.go)
+		if cp.inUseForFileLocked(slot) > 0 { // (an ask of the relay is no use: fileask.go)
 			lastUsed = now.Unix()
 		} else if !entry.lastUsedAt.IsZero() {
 			lastUsed = entry.lastUsedAt.Unix()
@@ -2312,7 +2315,7 @@ func (cp *credPool) saveToDisk() {
 			}
 		}
 		for relay, n := range cp.seats[leaseKeyOf(slot, entry.creds)] {
-			if n > 0 && !cp.askAloneLocked(slot, relay, now) {
+			if n > cp.asksOutLocked(slot, relay) {
 				note(relay, now)
 			}
 		}
@@ -3206,6 +3209,7 @@ func (cp *credPool) release(slot int, creds *TURNCreds, addr string) {
 	seatsBefore := cp.seats[k][addr]
 	if on {
 		cp.seats[k][addr]--
+		cp.askLeaseEndedLocked(k, addr)
 		if cp.seats[k][addr] == 0 {
 			delete(cp.seats[k], addr)
 		}
@@ -3213,6 +3217,7 @@ func (cp *credPool) release(slot int, creds *TURNCreds, addr string) {
 			delete(cp.seats, k)
 		}
 	}
+	held := on && cp.seats[k][addr] == 0 && cp.seatWasHeldLocked(slot, creds, addr) // …the last lease there: were its seats in use (fileask.go)
 	if !cp.holdsLocked(slot, creds) {
 		refilled := cp.pool[slot].creds != nil
 		live := cp.liveLeasesLocked()
@@ -3249,7 +3254,7 @@ func (cp *credPool) release(slot int, creds *TURNCreds, addr string) {
 			cp.isFreshLocked(slot) &&
 			!now.Before(cp.pool[slot].saturatedUntil)
 	}
-	if on && cp.seats[k][addr] == 0 && cp.seatWasHeldLocked(slot, creds, addr) {
+	if held {
 		cp.histPtrLocked(slot, addr).lastUsedAt = now // the last seat on this relay given back
 	}
 	if cp.pool[slot].active > 0 {

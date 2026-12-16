@@ -41,6 +41,11 @@ func (f askFile) user(slot int) string {
 
 func (f askFile) write(t *testing.T) string {
 	t.Helper()
+	return f.writeTo(t, filepath.Join(t.TempDir(), "creds-pool.json"))
+}
+
+func (f askFile) writeTo(t *testing.T, path string) string {
+	t.Helper()
 	used := time.Now().Add(-f.age).Unix()
 	usedAt := map[string]int64{}
 	creds := []any{}
@@ -74,7 +79,6 @@ func (f askFile) write(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	path := filepath.Join(t.TempDir(), "creds-pool.json")
 	if err := os.WriteFile(path, b, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -568,6 +572,14 @@ func TestTheLogNamesTheFilesStampAndNotAPathChange(t *testing.T) {
 		if n := strings.Count(out, "the cache file's stamp"); n < 4 {
 			t.Errorf("%d lines name the file's stamp, want the two asks, the acceptance and the refusal", n)
 		}
+		// …and behind the clock, the window alone left: an ordinary seat, refused.
+		late := startPool(t, 1, askFile{mode: mode, leg: "tcp", age: 195 * time.Second, relays: []string{relayA}}.write(t), true)
+		before := strings.Count(logged(), "the cache file's stamp")
+		_, l, h = asked(late, 0)
+		late.markSaturatedAt(l.slot, l.creds, l.addr, time.Now(), h)
+		if out = logged(); strings.Count(out, "the cache file's stamp") <= before {
+			t.Error("a refusal inside the window, the clock out: no line names the file's stamp")
+		}
 		if strings.Contains(out, "path change") {
 			t.Error("a line names a path change")
 		}
@@ -686,6 +698,9 @@ func TestAFilesWindowIsNotAnotherIdentitys(t *testing.T) {
 		fresh := &TURNCreds{Username: futureUser("fresh"), Password: "p", Address: relayA, Addresses: []string{relayA}}
 		cp.mu.Lock()
 		cp.placeLocked(1, credPoolEntry{addr: relayA, addrs: []string{relayA}, creds: fresh, ts: time.Now()})
+		if cp.askStateLocked(0, relayA) == nil {
+			t.Error("nothing to ask about the file's own seats — the fixture is not the case")
+		}
 		cp.mu.Unlock()
 		addr, creds, slot, hand, err := cp.handOut(0, false)
 		if err != nil || creds.Username != fresh.Username {
@@ -1122,4 +1137,321 @@ func sleptThrough(t *testing.T, f askFile, script string, changes []time.Duratio
 		}
 	}
 	return "the bars are still there 330 s behind the start"
+}
+
+// saveAndRestart: the cache of cp as it stands now, read by the pool of a start
+// five seconds later — how long that one's clock bars the seats.
+func saveAndRestart(t *testing.T, cp *credPool, path string) time.Duration {
+	t.Helper()
+	cp.saveToDisk()
+	b, err := os.ReadFile(path) // the pool that is still here goes on saving: the next one reads a copy
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := filepath.Join(t.TempDir(), "next.json")
+	if err := os.WriteFile(next, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(5 * time.Second)
+	return stampLeft(startPool(t, 1, next, true))
+}
+
+// An ask is no use of the seats for as long as its LEASE is out, not for as long
+// as it keeps others from asking: the claim ends before the lease does — at the
+// refusal, at its twenty seconds, at a path event — and outlives it when the ask
+// ended with no answer, over an ordinary lease handed out behind the clock.
+func TestAnAsksLeaseIsNoUseHoweverItsClaimEnded(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		age  time.Duration
+		run  func(cp *credPool)
+		want time.Duration
+	}{
+		{"waiting for its answer", 150 * time.Second, func(cp *credPool) { asked(cp, 0) }, 35 * time.Second},
+		{"refused, not released yet", 150 * time.Second, func(cp *credPool) {
+			_, l, h := asked(cp, 0)
+			cp.markSaturatedAt(l.slot, l.creds, l.addr, time.Now(), h)
+		}, 35 * time.Second},
+		{"its claim run out", 150 * time.Second, func(cp *credPool) { asked(cp, 0); time.Sleep(21 * time.Second) }, 14 * time.Second},
+		{"a path change over it", 150 * time.Second, func(cp *credPool) {
+			asked(cp, 0)
+			time.Sleep(10 * time.Millisecond)
+			cp.MarkInUseSlotsForPathChange()
+		}, 35 * time.Second},
+		{"two out, the older behind a path change", 150 * time.Second, func(cp *credPool) {
+			asked(cp, 0)
+			time.Sleep(10 * time.Millisecond)
+			cp.MarkInUseSlotsForPathChange()
+			time.Sleep(time.Second)
+			asked(cp, 1)
+		}, 34 * time.Second},
+		{"an ordinary lease inside the claim of an ask that is over", 185 * time.Second, func(cp *credPool) {
+			_, l, _ := asked(cp, 0)
+			cp.release(l.slot, l.creds, l.addr) // no answer: the claim stands
+			time.Sleep(6 * time.Second)         // the clock is out
+			if a, _, _ := asked(cp, 1); a == "" {
+				panic("no ordinary seat behind the clock")
+			}
+		}, 185 * time.Second},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			askModes(t, func(t *testing.T, mode string) {
+				path := askFile{mode: mode, leg: "tcp", age: c.age, relays: []string{relayA}}.write(t)
+				cp := startPool(t, 1, path, true)
+				c.run(cp)
+				if left := saveAndRestart(t, cp, path); !near(left, c.want) {
+					t.Fatalf("the next pool waits %v, want %v", left, c.want)
+				}
+			})
+		})
+	}
+}
+
+// Over UDP every lease's end is a use of the seats, refused or not, as ever: an
+// Allocate whose answer was lost leaves an allocation behind there.
+func TestOverUDPEveryLeasesEndIsAUse(t *testing.T) {
+	askModes(t, func(t *testing.T, mode string) {
+		path := askFile{mode: mode, leg: "udp", age: 700 * time.Second, relays: []string{relayA}}.write(t)
+		cp := startPool(t, 1, path, false)
+		_, l, _ := asked(cp, 0)
+		if l.creds == nil {
+			t.Fatal("no seat")
+		}
+		cp.release(l.slot, l.creds, l.addr)
+		cp.saveToDisk()
+		if left := stampLeft(startPool(t, 1, path, false)); !near(left, 600*time.Second) {
+			t.Fatalf("the next pool waits %v, want the ten minutes", left)
+		}
+	})
+}
+
+// The older form of the acceptance, which names no relay (CredPool.NoteAllocated):
+// a use of the seats the lease is out on, as it always was.
+func TestAnAcceptanceThatNamesNoRelayIsAUseToo(t *testing.T) {
+	askModes(t, func(t *testing.T, mode string) {
+		path := askFile{mode: mode, leg: "tcp", age: 400 * time.Second, relays: []string{relayA}}.write(t)
+		cp := startPool(t, 1, path, true)
+		_, l, _ := asked(cp, 0)
+		if l.creds == nil {
+			t.Fatal("no seat")
+		}
+		(&CredPool{cp: cp}).NoteAllocated(l.slot, l.creds)
+		time.Sleep(time.Minute)
+		cp.release(l.slot, l.creds, l.addr)
+		if left := saveAndRestart(t, cp, path); !near(left, 185*time.Second) {
+			t.Fatalf("the next pool waits %v behind a session that ended five seconds ago, want 185 s", left)
+		}
+	})
+}
+
+// What the pool notes of seats that are HELD does not outlive them: credentials
+// come and go for as long as the process lives.
+func TestTheRecordsOfHeldSeatsDoNotPileUp(t *testing.T) {
+	for _, tcp := range []bool{true, false} {
+		for _, refilled := range []bool{false, true} { // the slot refilled with the old lease still out
+			inFakeTime(t, fmt.Sprintf("tcp=%v, refilled under the lease=%v", tcp, refilled), func(t *testing.T) {
+				cp := startPool(t, 1, filepath.Join(t.TempDir(), "creds-pool.json"), tcp)
+				place := func(i int) *TURNCreds {
+					c := &TURNCreds{Username: futureUser(fmt.Sprint("cred-", i)), Password: "p", Address: relayA, Addresses: []string{relayA}}
+					cp.mu.Lock()
+					cp.placeLocked(0, credPoolEntry{addr: relayA, addrs: []string{relayA}, creds: c, ts: time.Now()})
+					cp.mu.Unlock()
+					return c
+				}
+				for i := 0; i < 50; i++ {
+					c := place(i)
+					addr, _, slot, hand, err := cp.handOut(0, false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					cp.noteAllocatedAt(slot, c, addr, time.Now(), hand)
+					if refilled {
+						place(1000 + i)
+					}
+					cp.release(slot, c, addr)
+				}
+				cp.mu.Lock()
+				defer cp.mu.Unlock()
+				if n := len(cp.relaySeated); n > 1 {
+					t.Fatalf("%d records of held seats with no lease out", n)
+				}
+			})
+		}
+	}
+}
+
+// What a saved cache says of a start's seats, whatever happened to its leases:
+// every sequence of up to five of these steps — a hand-out, the answer to any of
+// the leases out (accepted, refused), the end of any, twenty-one seconds (past
+// an ask's claim; twice: past the clock), a path event — against what is known
+// of each lease HERE: was it an ask, was it accepted, is it out.
+//
+// The stamp is never EARLIER than the last use: the end of a lease that held a
+// seat, or now while one does or an ordinary one waits for its answer. And it is
+// that moment exactly, but for one thing the pool does not know — WHICH lease a
+// release ended: with others out beside an ask or behind an acceptance it may
+// say as late as the last moment a lease was out.
+func TestTheFilesStampIsTheLastUseWhateverBecameOfTheLeases(t *testing.T) {
+	cases, inexact := 0, 0
+	askModes(t, func(t *testing.T, mode string) {
+		path := filepath.Join(t.TempDir(), "creds-pool.json")
+		for _, age := range []time.Duration{155 * time.Second, 186 * time.Second} {
+			var walk func(steps string)
+			walk = func(steps string) {
+				next, exact, bad := stampAfter(t, path, mode, age, steps)
+				if bad != "" {
+					t.Fatalf("a stamp %v old, steps %q: %s", age, steps, bad)
+				}
+				cases++
+				if !exact {
+					inexact++
+				}
+				if len(steps) == 5 {
+					return
+				}
+				for _, s := range next {
+					walk(steps + string(s))
+				}
+			}
+			walk("")
+		}
+	})
+	t.Logf("%d sequences, %d of them with the last use not known exactly", cases, inexact)
+}
+
+// stampAfter runs steps on a fresh pool and compares the file it saves with the
+// leases' own story. next: the steps that can follow. H a hand-out; a b c the
+// first, second, third lease accepted; x y z refused; 1 2 3 released; W 21 s;
+// P a path event.
+func stampAfter(t *testing.T, path, mode string, age time.Duration, steps string) (next string, exact bool, bad string) {
+	askFile{mode: mode, leg: "tcp", age: age, relays: []string{relayA}}.writeTo(t, path)
+	ctx, cancel := context.WithCancel(context.Background())
+	down := func(bool, int) (string, *TURNCreds, error) { return "", nil, errors.New("the minter is down") }
+	cp := newCredPool(ctx, 1, 2*time.Minute, path, down, withControlTCP(true))
+	defer func() { cancel(); <-cp.saverDone }()
+	type lease struct {
+		askLease
+		hand                    uint64
+		begun                   time.Time
+		ask, accepted, answered bool
+		out                     bool
+	}
+	var all []*lease
+	used := time.Now().Add(-age) // the last use, as the leases' story has it
+	latest := used               // …and the latest moment the pool may take for it
+	later := func(at *time.Time, t time.Time) {
+		if t.After(*at) {
+			*at = t
+		}
+	}
+	// mixed: since a lease was last out alone — one was accepted, or asks and
+	// others were out together: from then to the last release the pool cannot
+	// tell whose end is whose.
+	mixed := false
+	out := func() (n, asks int) {
+		for _, l := range all {
+			if l.out {
+				n++
+				if l.ask && !l.accepted {
+					asks++
+				}
+			}
+		}
+		return
+	}
+	paths := 0
+	for _, s := range steps {
+		time.Sleep(time.Second)
+		switch {
+		case s == 'H':
+			cp.mu.Lock()
+			barred := cp.seatsBarredLocked(0, relayA, time.Now())
+			cp.mu.Unlock()
+			addr, creds, slot, hand, err := cp.handOut(0, false)
+			if err != nil || addr == "" {
+				return "", true, "" // nothing to hand out: the same as without this step
+			}
+			all = append(all, &lease{askLease: askLease{slot, creds, addr}, hand: hand, begun: time.Now(), ask: barred, out: true})
+			if n, asks := out(); asks > 0 && asks < n {
+				mixed = true
+			}
+		case s >= 'a' && s <= 'c':
+			l := all[s-'a']
+			cp.noteAllocatedAt(l.slot, l.creds, l.addr, l.begun, l.hand)
+			l.accepted, l.answered, mixed = true, true, true
+		case s >= 'x' && s <= 'z':
+			l := all[s-'x']
+			if cp.markSaturatedAt(l.slot, l.creds, l.addr, l.begun, l.hand) > 3*time.Minute {
+				later(&latest, time.Now()) // past every window: saturation, and its moment is in the file beside the uses (cookie mode)
+			}
+			l.answered = true
+		case s >= '1' && s <= '3':
+			l := all[s-'1']
+			cp.release(l.slot, l.creds, l.addr)
+			l.out = false
+			if l.accepted {
+				later(&used, time.Now())
+			}
+			if mixed {
+				later(&latest, time.Now())
+			}
+			if n, _ := out(); n == 0 {
+				mixed = false
+			}
+		case s == 'W':
+			time.Sleep(21 * time.Second)
+		case s == 'P':
+			paths++
+			cp.MarkInUseSlotsForPathChange()
+		}
+	}
+	for _, l := range all {
+		if l.out && (l.accepted || !l.ask) {
+			later(&used, time.Now())
+		}
+	}
+	if n, _ := out(); n > 0 && mixed {
+		later(&latest, time.Now())
+	}
+	later(&latest, used)
+	cp.saveToDisk()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", true, err.Error()
+	}
+	var f credCacheFile
+	if err := json.Unmarshal(b, &f); err != nil {
+		return "", true, err.Error()
+	}
+	said := time.Unix(f.RelayUsedAt[relayA], 0)
+	if mode == credCacheModeAnon {
+		said = time.Unix(f.Creds[0].UsedOn[relayA], 0)
+	}
+	if said.Before(used.Add(-time.Second)) || said.After(latest.Add(time.Second)) {
+		return "", true, fmt.Sprintf("the file says the seats were last in use %v ago; they were %v ago, and no later than %v ago",
+			time.Since(said).Round(time.Second), time.Since(used).Round(time.Second), time.Since(latest).Round(time.Second))
+	}
+	// The entry's own last use — what the app's seed rule and an older build read.
+	if last := time.Unix(f.Creds[0].LastUsedAt, 0); last.After(latest.Add(time.Second)) {
+		return "", true, fmt.Sprintf("the entry says it was last in use %v ago; no seat of it was later than %v ago", time.Since(last).Round(time.Second), time.Since(latest).Round(time.Second))
+	}
+	if n, _ := out(); n < 3 && len(all) < 3 {
+		next = "H"
+	}
+	for i, l := range all {
+		if !l.out {
+			continue
+		}
+		if !l.answered {
+			next += string(rune('a'+i)) + string(rune('x'+i))
+		}
+		next += string(rune('1' + i))
+	}
+	if strings.Count(steps, "W") < 3 {
+		next += "W"
+	}
+	if paths < 1 {
+		next += "P"
+	}
+	return next, latest.Sub(used) < 2*time.Second, ""
 }

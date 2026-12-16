@@ -233,16 +233,90 @@ func sayFileAsk(connIdx, slot int, st *pathAsk, now time.Time) {
 	log.Printf("credpool: conn %d: slot %d — asking the relay for a seat under the cache file's stamp (last use %s ago), ask %d of %d", connIdx, slot, used, st.next+1, len(fileAskPoints))
 }
 
+// What a lease is to the seats it is out on. Three kinds, told apart over TCP
+// for whoever asks "were these seats in USE" — the last use the pool stamps at
+// a lease's end, and what the cache file says of a lease still out:
+//
+//   - HELD: the relay accepted an Allocate there (relaySeated). A use, from then
+//     to the end of the last lease on those seats;
+//   - an ASK of the relay (askSeats): handed out while something barred the
+//     seats. Refused, unanswered or under way it is no use of them — the stamp
+//     that bars them already says more than it knows;
+//   - any other, with no answer yet: "in use now" to the file, the conservative
+//     word for a process that cannot ask — and nothing once it has ended.
+//
+// 🚫 An ask is told by its LEASE, not by the claim of the ask that is out
+// (pathAsk.outUntil): the claim is the right to keep others from asking, and
+// ends before the lease — at a refusal, with the release a moment behind it; at
+// its twenty seconds; at a path event — or outlives it, over an ordinary lease
+// handed out when the clock has run out (a review of f68f1da: each way the next
+// start's clock was wrong by minutes).
+
+// noteAskLeaseLocked: the lease just taken on slot's credential on relay is an
+// ask of the relay. Caller holds cp.mu.
+func (cp *credPool) noteAskLeaseLocked(slot int, relay string) {
+	k := leaseKeyOf(slot, cp.pool[slot].creds)
+	if cp.askSeats == nil {
+		cp.askSeats = map[leaseKey]map[string]int{}
+	}
+	if cp.askSeats[k] == nil {
+		cp.askSeats[k] = map[string]int{}
+	}
+	cp.askSeats[k][relay]++
+}
+
+// askLeaseEndedLocked: one of the leases k on relay has ended. A release does
+// not say WHICH, so with asks and others out together an ask is taken to have
+// ended: whoever is left then reads as a use — the conservative side; and there
+// are never more asks than leases. Caller holds cp.mu.
+func (cp *credPool) askLeaseEndedLocked(k leaseKey, relay string) {
+	n := cp.askSeats[k][relay]
+	if n == 0 {
+		return
+	}
+	if n--; n > 0 {
+		cp.askSeats[k][relay] = n
+		return
+	}
+	delete(cp.askSeats[k], relay)
+	if len(cp.askSeats[k]) == 0 {
+		delete(cp.askSeats, k)
+	}
+}
+
+// asksOutLocked: how many of the leases out on slot's credential on relay are
+// asks and nothing more — none once the relay has accepted an Allocate there.
+// Caller holds cp.mu; the slot holds a credential.
+func (cp *credPool) asksOutLocked(slot int, relay string) int {
+	creds := cp.pool[slot].creds
+	if cp.relaySeated[cp.seatsKeyLocked(slot, creds.Username, relay)] {
+		return 0
+	}
+	return cp.askSeats[leaseKeyOf(slot, creds)][relay]
+}
+
+// inUseForFileLocked: how many of the leases out on slot's credential the cache
+// file reads as a use of its seats — all but the asks. Caller holds cp.mu.
+func (cp *credPool) inUseForFileLocked(slot int) int {
+	n := cp.pool[slot].active
+	if cp.pool[slot].creds == nil {
+		return n
+	}
+	for relay := range cp.askSeats[leaseKeyOf(slot, cp.pool[slot].creds)] {
+		n -= cp.asksOutLocked(slot, relay)
+	}
+	return n
+}
+
 // seatWasHeldLocked: the last lease on creds' seats on relay has just ended —
-// was a seat HELD there since the last such end? Over TCP only an Allocate the
-// relay accepted holds one (noteSeatHeldLocked; cookie mode:
-// noteRelaySeatedLocked, whose rule lastLeaseEndedLocked is). 🚫 A lease the
-// relay refused, or that never reached it, is no use of the seats: an ask of a
-// start was refused, its release stamped "used now", and the next start's clock
-// began anew — each failed start put the ordinary hand-outs off by another 190 s
-// (a review of 5f39dcf). Over UDP every lease's end is a use, as before: an
-// Allocate whose answer was lost leaves an allocation behind there. Caller
-// holds cp.mu.
+// was a seat HELD there since the last such end? 🚫 A lease the relay refused,
+// or that never reached it, is no use of the seats: an ask of a start was
+// refused, its release stamped "used now", and the next start's clock began
+// anew — each failed start put the ordinary hand-outs off by another 190 s (a
+// review of 5f39dcf). Over UDP every lease's end is a use, as before: an
+// Allocate whose answer was lost leaves an allocation behind there. Asked of
+// every such end, whatever the slot holds by now: the record ends with it.
+// Caller holds cp.mu.
 func (cp *credPool) seatWasHeldLocked(slot int, creds *TURNCreds, relay string) bool {
 	if !cp.controlTCP {
 		return true
@@ -255,45 +329,32 @@ func (cp *credPool) seatWasHeldLocked(slot int, creds *TURNCreds, relay string) 
 	return held
 }
 
-// noteSeatHeldLocked (anonymous mode): the relay accepted an Allocate on creds
-// at relay — the seats there are HELD until the last lease on them ends. Caller
-// holds cp.mu.
-func (cp *credPool) noteSeatHeldLocked(slot int, creds *TURNCreds, relay string) {
-	if cp.mode == credCacheModeCookie || !cp.holdsLocked(slot, creds) {
+// noteSeatHeldLocked: the relay accepted an Allocate on slot's credential — the
+// seats there are HELD until the last lease on them ends. relay "": the caller
+// does not name it (CredPool.NoteAllocated) — every relay a lease of the
+// credential is out on. Over TCP alone: over UDP nobody asks, and nobody would
+// take the record down. Cookie mode keeps it by the relay the slot dials
+// (noteRelaySeatedLocked). Caller holds cp.mu; the slot holds the credential.
+func (cp *credPool) noteSeatHeldLocked(slot int, relay string) {
+	if !cp.controlTCP {
 		return
+	}
+	if cp.mode == credCacheModeCookie {
+		cp.noteRelaySeatedLocked(slot)
+		return
+	}
+	creds := cp.pool[slot].creds
+	relays := []string{relay}
+	if relay == "" {
+		relays = relays[:0]
+		for r := range cp.seats[leaseKeyOf(slot, creds)] {
+			relays = append(relays, r)
+		}
 	}
 	if cp.relaySeated == nil {
 		cp.relaySeated = map[string]bool{}
 	}
-	cp.relaySeated[cp.seatsKeyLocked(slot, creds.Username, relay)] = true
-}
-
-// askAloneLocked: the one lease out on slot's credential on relay at `now` is an
-// ASK the relay has not answered. For the cache file that is no use of the
-// seats: the stamp that bars them already says more than the ask knows. (Every
-// other lease out is "in use now" there, answered or not — tcphold.go.) Caller
-// holds cp.mu.
-func (cp *credPool) askAloneLocked(slot int, relay string, now time.Time) bool {
-	if slot < 0 || slot >= len(cp.pool) || cp.pool[slot].creds == nil || len(cp.pathAsks) == 0 {
-		return false
+	for _, r := range relays {
+		cp.relaySeated[cp.seatsKeyLocked(slot, creds.Username, r)] = true
 	}
-	key := cp.seatsKeyLocked(slot, cp.pool[slot].creds.Username, relay)
-	st := cp.pathAsks[key]
-	return st != nil && now.Before(st.outUntil) && !cp.relaySeated[key] && cp.seatsOnLocked(slot, relay) == 1
-}
-
-// inUseForFileLocked: how many of the leases out on slot's credential the cache
-// file reads as a use of its seats at `now` — all but asks not answered yet.
-// Caller holds cp.mu.
-func (cp *credPool) inUseForFileLocked(slot int, now time.Time) int {
-	n := cp.pool[slot].active
-	if cp.pool[slot].creds == nil {
-		return n
-	}
-	for relay := range cp.seats[leaseKeyOf(slot, cp.pool[slot].creds)] {
-		if cp.askAloneLocked(slot, relay, now) {
-			n--
-		}
-	}
-	return n
 }
