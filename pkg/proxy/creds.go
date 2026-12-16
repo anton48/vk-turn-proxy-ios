@@ -1588,17 +1588,23 @@ func (cp *credPool) seedSlot(slot int, addr string, creds *TURNCreds) {
 	cp.mu.Lock()
 	beyond := cp.beyond // the file's entries from beyond this pool's size: this seed's to look through, once
 	cp.beyond = nil
-	if len(cp.pool) > slot && cp.isFreshLocked(slot) {
-		// The slot keeps its credential; the relays the seed names that nobody
-		// dials are still worth a slot each (cookie mode — seedsiblings.go).
+	// besideTheSlot: the seed does not go into the slot. The relays it names
+	// that nobody dials are still worth a slot each (cookie mode —
+	// seedsiblings.go, where each is asked for itself). Unlocks cp.mu.
+	besideTheSlot := func(say func()) {
 		siblings := cp.seedSiblingsLocked(creds)
 		cp.mu.Unlock()
-		log.Printf("credpool: seed for slot %d ignored — slot already has a fresh cred (likely loaded from disk)", slot)
+		say()
 		if len(siblings) > 0 {
 			cp.seedSiblingsPlaced(siblings)
 			cp.saveToDisk()
 			cp.broadcastSlotAvailable()
 		}
+	}
+	if len(cp.pool) > slot && cp.isFreshLocked(slot) {
+		besideTheSlot(func() {
+			log.Printf("credpool: seed for slot %d ignored — slot already has a fresh cred (likely loaded from disk)", slot)
+		})
 		return
 	}
 	for len(cp.pool) <= slot {
@@ -1661,15 +1667,27 @@ func (cp *credPool) seedSlot(slot int, addr string, creds *TURNCreds) {
 	// expiry — now, or by the time the relay it would wait on is free. Placed
 	// all the same it displaced a credential that was good, or seconds from
 	// it (the user's reviews of c04b40e and bd1bd4c).
+	//
+	// 🚫 What is refused is the seed's OWN relay, not the seed: another it
+	// names may be free now — refused whole on its first address, a seed with
+	// ninety seconds of use left and a free relay named second left a start
+	// with no seat at all (the user's review of 1ae3444). And a seed that
+	// would wait longer than everything in a full pool is itself the longest
+	// wait there is: it stays out, as a credential it displaced would go.
 	if creds != nil {
-		at := time.Now()
-		if until := cp.seedClockLocked(slot, creds, seedHist, seedOn); until.After(at) {
-			at = until
+		now := time.Now()
+		wait := max(0, cp.seedClockLocked(slot, creds, seedHist, seedOn).Sub(now))
+		if !credsValidAt(creds, now.Add(wait)) {
+			besideTheSlot(func() {
+				log.Printf("credpool: the seed does not take slot %d — its credential has expired, or is inside %v of its expiry by the time it could be used there (in %s); nothing gives way to it on that relay",
+					slot, credExpiryBuffer, wait.Round(time.Second))
+			})
+			return
 		}
-		if !credsValidAt(creds, at) {
-			cp.mu.Unlock()
-			log.Printf("credpool: the seed for slot %d is not placed — its credential has expired, or is inside %v of its expiry by the time it could be used (in %s); nothing gives way to it",
-				slot, credExpiryBuffer, time.Until(at).Round(time.Second))
+		if wait > cp.longestWaitLocked(now) {
+			besideTheSlot(func() {
+				log.Printf("credpool: the seed does not take slot %d — it would wait %s there, longer than anything in the pool", slot, wait.Round(time.Second))
+			})
 			return
 		}
 	}
