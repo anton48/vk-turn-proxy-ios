@@ -91,7 +91,13 @@ func (cp *credPool) histLocked(slot int, relay string) relayHist {
 	if slot < 0 || slot >= len(cp.pool) {
 		return relayHist{}
 	}
-	e := &cp.pool[slot]
+	return cp.pool[slot].histOn(relay)
+}
+
+// histOn: the entry's history on relay — histLocked's reading, of an entry
+// wherever it stands: in its slot, or not yet placed (a seed asked how long it
+// would wait — seedClockLocked).
+func (e *credPoolEntry) histOn(relay string) relayHist {
 	h := e.relayHist
 	h.saturationTimer = nil
 	if relay == "" {
@@ -143,7 +149,13 @@ func (cp *credPool) histPtrLocked(slot int, relay string) *relayHist {
 // the relay picked for THAT connection (pickAcquireSlotLocked). Caller holds
 // cp.mu.
 func (cp *credPool) dialNowLocked(slot int) string {
-	cands := cp.candidatesLocked(slot)
+	return cp.dialNowOfLocked(cp.candidatesLocked(slot))
+}
+
+// dialNowOfLocked: dialNowLocked's choice among cands — for a slot's own
+// candidates, or for those a credential WOULD have in a slot. Caller holds
+// cp.mu.
+func (cp *credPool) dialNowOfLocked(cands []string) string {
 	if len(cands) == 0 {
 		return ""
 	}
@@ -212,6 +224,21 @@ func (cp *credPool) lastUseSaidLocked(slot int) time.Time {
 		return cp.relayUsedAt[relay]
 	}
 	return cp.histLocked(slot, relay).lastUsedAt
+}
+
+// seedClockLocked: clockLocked for a seed that is not placed yet — until when
+// `creds`, put into slot with the history hist / on (its twin's, in anonymous
+// mode), would wait on the relay it would dial. Cookie mode: that relay's own
+// clock, as placeLocked will apply it. Zero: no wait. Caller holds cp.mu.
+func (cp *credPool) seedClockLocked(slot int, creds *TURNCreds, hist relayHist, on map[string]*relayHist) time.Time {
+	relay := cp.dialNowOfLocked(cp.candidatesForSlot(slot, creds))
+	if relay == "" || cp.override.unlimited(relay) {
+		return time.Time{}
+	}
+	if cp.mode == credCacheModeCookie {
+		return cp.relayQuarantineUntilLocked(relay)
+	}
+	return (&credPoolEntry{relayHist: hist, on: on}).histOn(relay).availableAt
 }
 
 // markLocked: until when the credential in slot is benched ON relay (a 486

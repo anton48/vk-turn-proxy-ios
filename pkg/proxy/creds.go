@@ -1588,17 +1588,6 @@ func (cp *credPool) seedSlot(slot int, addr string, creds *TURNCreds) {
 	cp.mu.Lock()
 	beyond := cp.beyond // the file's entries from beyond this pool's size: this seed's to look through, once
 	cp.beyond = nil
-	// A seed the pool would never hand out takes nobody's place. The
-	// extension is started by the SYSTEM too, with the saved VPN configuration
-	// — and its seed is as old as the last Connect: expired, or inside the
-	// half hour the pool keeps clear of an expiry. Placed all the same it
-	// displaced a credential that was good, or seconds from it, and its
-	// further relays took the slots of more (the user's review of c04b40e).
-	if creds != nil && !credsValid(creds) {
-		cp.mu.Unlock()
-		log.Printf("credpool: the seed for slot %d is not placed — its credential has expired or expires within %v; nothing gives way to it", slot, credExpiryBuffer)
-		return
-	}
 	if len(cp.pool) > slot && cp.isFreshLocked(slot) {
 		// The slot keeps its credential; the relays the seed names that nobody
 		// dials are still worth a slot each (cookie mode — seedsiblings.go).
@@ -1662,6 +1651,26 @@ func (cp *credPool) seedSlot(slot int, addr string, creds *TURNCreds) {
 					creds.Address = creds.Addresses[0]
 				}
 			}
+		}
+	}
+	// A seed the pool would never hand out takes nobody's place — asked of
+	// the moment its wait in this slot would be over (credsValidAt), before
+	// anything is moved for it. The extension is started by the SYSTEM too,
+	// with the saved VPN configuration, and its seed is as old as the last
+	// Connect: expired, or inside the half hour the pool keeps clear of an
+	// expiry — now, or by the time the relay it would wait on is free. Placed
+	// all the same it displaced a credential that was good, or seconds from
+	// it (the user's reviews of c04b40e and bd1bd4c).
+	if creds != nil {
+		at := time.Now()
+		if until := cp.seedClockLocked(slot, creds, seedHist, seedOn); until.After(at) {
+			at = until
+		}
+		if !credsValidAt(creds, at) {
+			cp.mu.Unlock()
+			log.Printf("credpool: the seed for slot %d is not placed — its credential has expired, or is inside %v of its expiry by the time it could be used (in %s); nothing gives way to it",
+				slot, credExpiryBuffer, time.Until(at).Round(time.Second))
+			return
 		}
 	}
 	cp.placeLocked(slot, credPoolEntry{
@@ -1758,7 +1767,7 @@ func (cp *credPool) seedSlot(slot int, addr string, creds *TURNCreds) {
 		if i, relay, wait := cp.longerWaitSlotLocked(slot, displaced, displacedWait); i >= 0 {
 			cp.placeLocked(i, *displaced)
 			relocatedTo = i
-			outwaited = seedSibling{slot: i, gaveWay: relay, wait: wait}
+			outwaited = seedSibling{slot: i, replaced: true, gaveWay: relay, wait: wait}
 		}
 	}
 	// Cookie mode: the seed's credential on every other relay VK named with it
@@ -1800,9 +1809,9 @@ func (cp *credPool) seedSlot(slot int, addr string, creds *TURNCreds) {
 			log.Printf("credpool: relocated pre-seed pending cred from slot %d to slot %d (will become usable when its saturation cooldown expires)",
 				slot, relocatedTo)
 		}
-		if outwaited.gaveWay != "" {
-			log.Printf("credpool: slot %d: the credential waiting %s more on relay %s gives way to the one the seed displaced from slot %d, %s from usable (a full pool loses the longest wait)",
-				outwaited.slot, outwaited.wait.Round(time.Second), outwaited.gaveWay, slot, displacedWait.Round(time.Second))
+		if outwaited.replaced {
+			log.Printf("credpool: slot %d: the credential %s on relay %s gives way to the one the seed displaced from slot %d, %s from usable (a full pool loses the longest wait)",
+				outwaited.slot, waitSaid(outwaited.wait), outwaited.gaveWay, slot, displacedWait.Round(time.Second))
 		}
 		if relocatedTo < 0 && displaced != nil {
 			log.Printf("credpool: pre-seed pending cred at slot %d had no empty slot to relocate to, dropped",
@@ -4285,11 +4294,20 @@ func entryCredValid(e credPoolEntry) bool {
 	return credsValid(e.creds)
 }
 
-// credsValid: the credential is one the pool hands out — it is there, and
-// still valid on the TURN server credExpiryBuffer from now. Asked of an
-// entry's (entryCredValid) and of a seed's before it takes anybody's place
-// (seedSlot).
+// credsValid: the credential is one the pool hands out now — it is there, and
+// still valid on the TURN server credExpiryBuffer from now.
 func credsValid(creds *TURNCreds) bool {
+	return credsValidAt(creds, time.Now())
+}
+
+// credsValidAt: the credential is one the pool will hand out AT `at`. What
+// takes somebody's place in the pool is asked this of the moment its own
+// wait is over, not of now: a credential with thirty minutes and five
+// seconds left and ten seconds to wait is fit now and inside the half hour
+// kept clear of an expiry before it can be used once (the user's review of
+// bd1bd4c) — the seed in its slot, its further relays (seedsiblings.go), the
+// credential the seed displaces (longerWaitSlotLocked).
+func credsValidAt(creds *TURNCreds, at time.Time) bool {
 	if creds == nil {
 		return false
 	}
@@ -4300,7 +4318,7 @@ func credsValid(creds *TURNCreds) bool {
 		// cred indefinitely.
 		return false
 	}
-	return time.Now().Add(credExpiryBuffer).Before(exp)
+	return at.Add(credExpiryBuffer).Before(exp)
 }
 
 // entryIsFresh is the slot-agnostic predicate behind isFreshLocked — the

@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"log"
+	"math"
 	"slices"
 	"sort"
 	"time"
@@ -35,7 +36,8 @@ import (
 // credential can be used — now, or by a lease that is out.
 //
 // A slot whose credential WAITS on its relay's clock gives way — when no
-// empty slot is left, to a relay of the seed's that is free NOW. A restart a
+// empty slot is left, to a relay of the seed's that is usable SOONER (free
+// now, or waiting less). A restart a
 // minute behind a stop (the phone, build 517): both cached slots on their
 // clocks, a fresh credential from the app's probe with two relays VK had not
 // named before; slot 0 took the first and the second was dialled by nobody,
@@ -45,19 +47,22 @@ import (
 // relay next.
 
 // seedSibling: a slot filled with the seed's credential, and the relay it
-// dials. gaveWay: the relay the slot's previous credential was waiting on,
-// with `wait` left on its clock — "" for a slot that was empty.
+// dials. replaced: the slot held a credential that gave way — one that dialled
+// gaveWay and had `wait` to go before it could be handed out (neverUsable: it
+// would not have been).
 type seedSibling struct {
-	slot    int
-	relay   string
-	gaveWay string
-	wait    time.Duration
+	slot     int
+	relay    string
+	replaced bool
+	gaveWay  string
+	wait     time.Duration
 }
 
 // seedSiblingsLocked places the seed's credential into the slots that may
 // dial a relay nobody dials yet: the empty ones first, then those whose
-// credential waits on its relay's clock (waitsOnItsClockLocked), the longest
-// wait first — these only for a relay that is free now. Caller holds cp.mu.
+// credential that is still some way from being handed out (slotWaitLocked), the longest
+// wait first — these only for a relay that waits less than they do. Each slot
+// takes the relay usable soonest. Caller holds cp.mu.
 func (cp *credPool) seedSiblingsLocked(seed *TURNCreds) []seedSibling {
 	if cp.mode != credCacheModeCookie || seed == nil {
 		return nil
@@ -70,16 +75,16 @@ func (cp *credPool) seedSiblingsLocked(seed *TURNCreds) []seedSibling {
 		gaveWay string
 		wait    time.Duration
 	}
-	for _, waiting := range []bool{false, true} { // every empty slot before any that waits: where one is left, nobody gives way
+	for _, filled := range []bool{false, true} { // every EMPTY slot, then the filled ones: where an empty one is left, nobody gives way
 		var slots []candidate
 		for slot := range cp.pool[:min(cp.size, len(cp.pool))] { // never a slot beyond the pool's size: nothing counts or refills one
 			if cp.pool[slot].fetching {
 				continue
 			}
-			gaveWay, wait := cp.waitsOnItsClockLocked(slot, now)
-			if waiting != (gaveWay != "") || (!waiting && cp.pool[slot].creds != nil) {
+			if filled == (cp.pool[slot].creds == nil) {
 				continue
 			}
+			gaveWay, wait := cp.slotWaitLocked(slot, now)
 			slots = append(slots, candidate{slot, gaveWay, wait})
 		}
 		// Of the slots that wait, the LONGEST wait gives way first — not the
@@ -91,59 +96,97 @@ func (cp *credPool) seedSiblingsLocked(seed *TURNCreds) []seedSibling {
 		sort.SliceStable(slots, func(i, j int) bool { return slots[i].wait > slots[j].wait })
 		for _, c := range slots {
 			slot, gaveWay, wait := c.slot, c.gaveWay, c.wait
-			for _, relay := range named {
+			// Of the relays the seed names, the one usable SOONEST in this
+			// slot — not the one VK happened to name first (equal: the
+			// earlier named). A slot that waits takes only a relay that
+			// waits LESS than it does; and the seed's credential must be
+			// good at the moment that relay is free (credsValidAt).
+			pick, pickWait := -1, time.Duration(0)
+			var pickDial []string
+			var pickSib *TURNCreds
+			for n, relay := range named {
 				sib := &TURNCreds{Username: seed.Username, Password: seed.Password, Address: relay, Addresses: []string{relay}}
 				dial := cp.candidatesForSlot(slot, sib)
 				if len(dial) != 1 || cp.heldByAnotherLocked(slot, dial[0]) {
 					continue
 				}
-				if waiting && cp.relayQuarantineUntilLocked(dial[0]).After(now) {
-					continue // that relay waits too — the slot's own among them: nothing is gained
+				left := max(0, cp.relayQuarantineUntilLocked(dial[0]).Sub(now))
+				if filled && left >= wait {
+					continue // no sooner than what stands there — the slot's own relay among them, and every relay for a credential that does not wait: nothing is gained
 				}
-				cp.nextGen++
-				cp.placeLocked(slot, credPoolEntry{addr: relay, addrs: dial, creds: sib, ts: time.Now(), active: cp.outstandingLocked(slot, sib), gen: cp.nextGen})
-				placed = append(placed, seedSibling{slot: slot, relay: dial[0], gaveWay: gaveWay, wait: wait})
-				break
+				if !credsValidAt(seed, now.Add(left)) {
+					continue
+				}
+				if pick < 0 || left < pickWait {
+					pick, pickWait, pickDial, pickSib = n, left, dial, sib
+				}
 			}
+			if pick < 0 {
+				continue
+			}
+			cp.nextGen++
+			cp.placeLocked(slot, credPoolEntry{addr: named[pick], addrs: pickDial, creds: pickSib, ts: time.Now(), active: cp.outstandingLocked(slot, pickSib), gen: cp.nextGen})
+			placed = append(placed, seedSibling{slot: slot, relay: pickDial[0], replaced: filled, gaveWay: gaveWay, wait: wait})
 		}
 	}
 	return placed
 }
 
-// waitsOnItsClockLocked (cookie mode): slot holds a credential nobody can use
-// before its relay's clock runs out — valid, no lease out on it, waiting. The
-// relay it waits on and how long it has left; "" otherwise. A slot with a
-// lease out is somebody's seat whatever the clock says: the clock moves when
-// ONE of its leases ends. Caller holds cp.mu.
-func (cp *credPool) waitsOnItsClockLocked(slot int, now time.Time) (relay string, left time.Duration) {
+// neverUsable: the wait of a credential the pool will not hand out when its
+// relay's clock runs out, or at all.
+const neverUsable = time.Duration(math.MaxInt64)
+
+// slotWaitLocked: how long the credential standing in slot is from being
+// handed out — what a newcomer must beat to take the slot — and the relay it
+// dials. What is left on the relay's clock (zero or less: it can be handed
+// out now, and gives way to nothing), or neverUsable for one that will be
+// inside the half hour kept clear of its expiry by then (credsValidAt — the
+// question every newcomer is asked, asked of what stands in the slot too).
+// Zero for an empty slot, and for somebody's seat: a slot with a lease out
+// is that whatever its clock says — the clock moves when ONE of its leases
+// ends. Caller holds cp.mu.
+func (cp *credPool) slotWaitLocked(slot int, now time.Time) (relay string, left time.Duration) {
 	e := &cp.pool[slot]
-	if e.creds == nil || cp.outstandingLocked(slot, e.creds) != 0 || !cp.pendingLocked(slot) {
+	if e.creds == nil || cp.outstandingLocked(slot, e.creds) != 0 {
 		return "", 0
 	}
 	relay = cp.dialNowLocked(slot)
-	return relay, cp.clockLocked(slot, relay).Sub(now)
+	left = cp.clockLocked(slot, relay).Sub(now)
+	if !credsValidAt(e.creds, now.Add(max(0, left))) {
+		left = neverUsable
+	}
+	return relay, left
+}
+
+// waitSaid: a slot's wait for a line of the log.
+func waitSaid(d time.Duration) string {
+	if d == neverUsable {
+		return "that would be too near its expiry to hand out"
+	}
+	return "waiting " + d.Round(time.Second).String() + " more"
 }
 
 // longerWaitSlotLocked: where a credential the seed displaced may go in a pool
 // with no empty slot — the slot, other than the seed's, whose credential waits
-// LONGEST on its relay's clock (waitsOnItsClockLocked; no fetch in flight for
+// LONGEST before it can be handed out (slotWaitLocked; no fetch in flight for
 // it), if that wait is longer than the displaced one's own `wait`. Only a
-// displaced credential the pool would hand out (credsValid), and only a slot
+// displaced credential the pool will hand out when that wait of its own is
+// over (credsValidAt), and only a slot
 // in which it would dial what it dialled in its own — under an override list
 // a slot's relay is the list's word. Equal waits: the lower number. -1: none
 // — the displaced credential is dropped, as it always was. Caller holds cp.mu.
 func (cp *credPool) longerWaitSlotLocked(seedSlot int, displaced *credPoolEntry, wait time.Duration) (slot int, relay string, longest time.Duration) {
 	slot, longest = -1, wait
-	if !credsValid(displaced.creds) {
+	now := time.Now()
+	if !credsValidAt(displaced.creds, now.Add(max(0, wait))) { // good when ITS wait is over, not merely now
 		return slot, "", 0
 	}
-	now := time.Now()
 	for i := range cp.pool {
 		if i == seedSlot || cp.pool[i].fetching {
 			continue
 		}
-		on, left := cp.waitsOnItsClockLocked(i, now)
-		if on == "" || left <= longest || !slices.Equal(cp.candidatesForSlot(i, displaced.creds), displaced.addrs) {
+		on, left := cp.slotWaitLocked(i, now)
+		if left <= longest || !slices.Equal(cp.candidatesForSlot(i, displaced.creds), displaced.addrs) {
 			continue
 		}
 		slot, relay, longest = i, on, left
@@ -167,9 +210,9 @@ func (cp *credPool) dialsAnotherRelayLocked(slot int, creds *TURNCreds) bool {
 // and each slot's auth-error tally begun anew for the credential it now holds.
 func (cp *credPool) seedSiblingsPlaced(placed []seedSibling) {
 	for _, s := range placed {
-		if s.gaveWay != "" {
-			log.Printf("credpool: slot %d: the credential waiting %s more on relay %s gives way to the seed's on relay %s (cookie mode: a relay VK has just named, free now — no VK request; the other relay keeps its clock)",
-				s.slot, s.wait.Round(time.Second), s.gaveWay, s.relay)
+		if s.replaced {
+			log.Printf("credpool: slot %d: the credential %s on relay %s gives way to the seed's on relay %s (cookie mode: a relay VK has just named, free now — no VK request; the other relay keeps its clock)",
+				s.slot, waitSaid(s.wait), s.gaveWay, s.relay)
 		} else {
 			log.Printf("credpool: slot %d takes the seed's credential on relay %s (cookie mode: every relay VK named with the seed is a slot of its own — no VK request)", s.slot, s.relay)
 		}
