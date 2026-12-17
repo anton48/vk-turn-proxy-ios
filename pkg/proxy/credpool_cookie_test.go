@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -28,7 +29,17 @@ func cookieTestMode(t *testing.T, links ...string) {
 		links = []string{"https://vk.ru/call/join/abcdef"}
 	}
 	SetVKCookieAuth(true, "remixsid=x", links)
-	t.Cleanup(func() { SetVKCookieAuth(false, "", nil) })
+	standInForVK(func(context.Context, string, string) (*TURNCreds, error) {
+		return nil, errors.New("no test asks VK") // a test that wants answers stands in for it itself
+	})
+	t.Cleanup(func() { SetVKCookieAuth(false, "", nil); standInForVK(getVKCredsViaCookies) })
+}
+
+// standInForVK: what answers the cookie minter's requests from here on.
+func standInForVK(mint func(ctx context.Context, linkID, cookie string) (*TURNCreds, error)) {
+	cookieMu.Lock()
+	defer cookieMu.Unlock()
+	cookieMintCall = mint
 }
 
 func writeCookieCache(t *testing.T, dir string, entries ...credCacheEntry) string {

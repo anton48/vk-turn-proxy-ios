@@ -4059,7 +4059,7 @@ func (cp *credPool) ownsLocked(slot int, gen uint64) bool {
 //
 //  1. Cookie (VKAuth) mode: a slot IS a (call, relay) bucket — fetchFreshCreds
 //     → cookieCredForSlot(slot) returns the SAME credential for the same slot
-//     every time. After a reset the new fetch refills slot 0 with relay A's
+//     while its call's mint serves. After a reset the new fetch refills slot 0 with relay A's
 //     credential; the late fetch returns that very credential and, moved into
 //     the free slot 1 meant for relay B, would let the pool hand out ten more
 //     allocations on A (VK's quota is per (identity, relay)) while counting

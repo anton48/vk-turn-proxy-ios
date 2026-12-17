@@ -81,11 +81,27 @@ var (
 	cookieAssignMu sync.Mutex
 )
 
+// cookieMintCall asks VK for one call's credential. A variable for the tests (set
+// and read under cookieMu).
+var cookieMintCall = getVKCredsViaCookies
+
 // cookieCachedCred caches one call's minted (multi-relay) cred so both of its
 // relays are served from a single mint until the cred nears expiry.
 type cookieCachedCred struct {
 	creds *TURNCreds
+	at    time.Time // when VK was asked for it (cookieAskAgainFloor)
 }
+
+// cookieAskAgainFloor: VK is not asked for the same call again sooner than this
+// behind the last time, however many relays the pool would rather avoid — a network
+// that comes and goes asks at every change. Half a minute is what the pool itself
+// waits behind a second change (cascadePauseDuration).
+const cookieAskAgainFloor = 30 * time.Second
+
+// cookieAskAgainTimeout bounds such a request: it takes about a second, and while it
+// is out its connection waits and the other slots' mints with it — behind a change of
+// network VK may not answer at all, and there is a credential to fall back on.
+const cookieAskAgainTimeout = 10 * time.Second
 
 // cookieRelayRef pins a distinct TURN relay address to the call link that
 // provides it (used to mint/refresh that relay's cred).
@@ -190,8 +206,8 @@ func cookieLinkID(s string) string {
 
 // cookieCredForSlot returns a SINGLE-relay TURN cred for pool slot `slot`. It
 // discovers the set of DISTINCT relay addresses across the configured call links
-// (minting each call once — its relays are stable across re-mints — and deduping
-// by address), then maps slot s -> the s-th distinct relay. This guarantees no
+// (minting each call once, and deduping by address), then maps slot s -> the s-th
+// distinct relay. This guarantees no
 // two slots share a (okcdn_userid, relay) bucket (each its own ~10-allocation
 // quota; 2026-06-28 finding), even if okcdn hands overlapping relays across calls
 // or fewer than 2 per call. If there are fewer distinct relays than slot+1, the
@@ -212,6 +228,19 @@ func cookieLinkID(s string) string {
 // no other slot holds it (`cookieRelayAssigned`); the s-th distinct relay is
 // still preferred when it is free, so a pool minted from scratch is shaped
 // as before. Nothing free: the slot is left unfilled, the message says why.
+//
+// `avoid` (the pool's relays whose seats may still be held, or that refused the
+// account) and the slots that hold theirs can cover every relay known here — and then
+// VK is ASKED AGAIN, one call after another, until it names one that is free
+// (cookieAskAgainLocked). 🚫 Not served
+// from the mint of minutes ago: "a call's relays are stable across re-mints" was
+// measured in June 2026 and is over — twenty-seven mints of one account in two days
+// of December named fifty-two relays. A second change of network put both slots'
+// re-mints back on the very relays it had lost, and the tunnel waited 46 and 60 s
+// for their seats; the first one, with nothing in this cache yet, was back in three
+// (a phone, build 519). Asked with none to be had at all as well: behind a change over
+// two calls it is the order of the re-mints that decides whether the last slot finds
+// its relays avoided or held — and a slot left unfilled is out for a mint's pause.
 func cookieCredForSlot(ctx context.Context, slot int, override []string, held []string, avoid []string) (*TURNCreds, error) {
 	ch := vkCookieHeader()
 	if ch == "" {
@@ -369,13 +398,20 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 		if err != nil {
 			return nil, err
 		}
-		for _, addr := range creds.Addresses {
-			if addr != "" && !cookieRelaySeen[addr] {
-				cookieRelaySeen[addr] = true
-				cookieRelayList = append(cookieRelayList, cookieRelayRef{address: addr, linkID: linkID})
+		cookieNoteRelaysLocked(creds, linkID)
+		ref, ok = pick()
+	}
+	if !ok || avoidSet[ref.address] {
+		// From the call this slot's relays come from (two a call), and on.
+		for i := range links {
+			linkID := links[(vslot/2+i)%len(links)]
+			if !cookieAskAgainLocked(ctx, linkID, ch, slot) {
+				continue
+			}
+			if ref, ok = pick(); ok && !avoidSet[ref.address] {
+				break
 			}
 		}
-		ref, ok = pick()
 	}
 	if !ok {
 		return nil, fmt.Errorf("cookie auth: only %d distinct TURN relay(s) from %d call link(s), %d held by other slots — slot %d unfilled (add more/different calls, or lower Connections)", len(cookieRelayList), len(links), len(heldSet), slot)
@@ -419,16 +455,51 @@ func cookieSeedCred(ctx context.Context) (*TURNCreds, error) {
 	return creds, nil
 }
 
+// cookieNoteRelaysLocked: the relays VK named with a mint of linkID join the list of
+// distinct ones. Caller holds cookieMu.
+func cookieNoteRelaysLocked(creds *TURNCreds, linkID string) {
+	for _, addr := range creds.Addresses {
+		if addr != "" && !cookieRelaySeen[addr] {
+			cookieRelaySeen[addr] = true
+			cookieRelayList = append(cookieRelayList, cookieRelayRef{address: addr, linkID: linkID})
+		}
+	}
+}
+
+// cookieAskAgainLocked asks VK for linkID anew, for slot — every relay known for it is
+// one the pool avoids or another slot's — and reports whether it answered. The new mint takes the cached
+// one's place: a credential is the account's, good on every relay of VK's. Not sooner
+// than cookieAskAgainFloor behind the last time. 🚫 A failure is no failure of the
+// slot's mint by itself, a rejected cookie included: the slot gets what it got before VK
+// was asked at all — a credential on a relay whose seats will be let go, if one is
+// known; a cookie that is dead is told when a credential is really due. Caller holds cookieMu.
+func cookieAskAgainLocked(ctx context.Context, linkID, ch string, slot int) bool {
+	if cc := cookieCache[linkID]; cc != nil && time.Since(cc.at) < cookieAskAgainFloor {
+		return false
+	}
+	log.Printf("vk-cookie: every relay known for slot %d is one to avoid now or another slot's — asking VK for others", slot)
+	ctx, cancel := context.WithTimeout(ctx, cookieAskAgainTimeout)
+	defer cancel()
+	creds, err := cookieMintCall(ctx, linkID, ch)
+	if err != nil {
+		log.Printf("vk-cookie: asked for other relays in vain (%v) — slot %d is left with what is known", err, slot)
+		return false
+	}
+	cookieCache[linkID] = &cookieCachedCred{creds: creds, at: time.Now()}
+	cookieNoteRelaysLocked(creds, linkID)
+	return true
+}
+
 // cookieMintCachedLocked returns the cached (or freshly minted) multi-relay cred
 // for a call link; re-mints when the cached cred nears expiry. Caller holds cookieMu.
 func cookieMintCachedLocked(ctx context.Context, linkID, ch string) (*TURNCreds, error) {
 	cc := cookieCache[linkID]
 	if cc == nil || cc.creds == nil || cookieCredStale(cc.creds) {
-		creds, err := getVKCredsViaCookies(ctx, linkID, ch)
+		creds, err := cookieMintCall(ctx, linkID, ch)
 		if err != nil {
 			return nil, err
 		}
-		cc = &cookieCachedCred{creds: creds}
+		cc = &cookieCachedCred{creds: creds, at: time.Now()}
 		cookieCache[linkID] = cc
 	}
 	return cc.creds, nil
