@@ -3101,8 +3101,9 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr strin
 	// every reconnect. Then check once more for a fresh-and-available
 	// slot — background grower may have filled one while we were
 	// blocked on VK.
+	paused := time.Duration(0)
 	if owns {
-		cp.beginMintPauseLocked(target) // …and the wake for its end (credpool_relay.go)
+		paused = cp.beginMintPauseLocked(target, fetchErr) // …and the wake for its end (credpool_relay.go)
 	}
 	// Compact-fill applies here too: if the grower or another conn
 	// filled a slot during our fetch window, prefer the most-active
@@ -3127,13 +3128,13 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr strin
 			tag = "fallback fresh slot"
 		}
 		log.Printf("credpool: conn %d fetch into slot %d failed (%v), falling back to slot %d (%s, active=%d/%d, age %s), cooldown %s — relay %s",
-			connIdx, target, fetchErr, slot, tag, e.active, connsPerSlot, time.Since(e.ts).Round(time.Second), cp.cooldown, dial)
+			connIdx, target, fetchErr, slot, tag, e.active, connsPerSlot, time.Since(e.ts).Round(time.Second), paused.Round(time.Second), dial)
 		return dial, e.creds, slot, hand, nil
 	}
 	wake := cp.slotAvailableCh // under the lock, as a park's: the wake armed behind this return may be a millisecond away
 	cp.mu.Unlock()
 	log.Printf("credpool: conn %d fetch into slot %d failed and no fallback available: %v (cooldown %s)",
-		connIdx, target, fetchErr, cp.cooldown)
+		connIdx, target, fetchErr, paused.Round(time.Second))
 	return "", nil, -1, 0, &mintFailedError{err: fetchErr, wake: wake}
 }
 
@@ -4024,9 +4025,9 @@ func (cp *credPool) tryFill(slot int, allowCaptchaBlock bool, abortIfAvailableGT
 		cp.broadcastSlotAvailable()
 		return true
 	}
-	cp.beginMintPauseLocked(slot) // …and the wake for its end: the grower is not the only one waiting for it
+	paused := cp.beginMintPauseLocked(slot, err) // …and the wake for its end: the grower is not the only one waiting for it
 	cp.mu.Unlock()
-	log.Printf("credpool: background fill slot %d failed (%v), cooldown %s", slot, err, cp.cooldown)
+	log.Printf("credpool: background fill slot %d failed (%v), cooldown %s", slot, err, paused.Round(time.Second))
 	return false
 }
 

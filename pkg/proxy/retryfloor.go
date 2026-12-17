@@ -101,7 +101,8 @@ func isNetworkClassFailure(err error) bool {
 	}
 	var park *poolParkError
 	var captcha *CaptchaRequiredError
-	if errors.As(err, &park) || errors.As(err, &captcha) || isQuotaError(err) || isAuthError(err) || isPeerRefused(err) {
+	var off *mintHeldOffError // nobody was asked: the failure it names is an earlier mint's, counted there
+	if errors.As(err, &off) || errors.As(err, &park) || errors.As(err, &captcha) || isQuotaError(err) || isAuthError(err) || isPeerRefused(err) {
 		return false
 	}
 	return true

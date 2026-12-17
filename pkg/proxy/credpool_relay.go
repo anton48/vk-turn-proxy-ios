@@ -9,6 +9,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"math"
@@ -844,10 +845,19 @@ func (cp *credPool) lookOfWaiter(connIdx int) waiterLook {
 // 🚫 The failed mint itself is NOT announced: it is no news that lets anyone
 // succeed, and a broadcast there would send the herd into the next slot at
 // once — one failure turned into a pool's worth of mints in a row.
-func (cp *credPool) beginMintPauseLocked(slot int) {
-	until := time.Now().Add(cp.cooldown)
+//
+// 🚫 A mint that was HELD OFF has not failed (mintHeldOffError): nobody asked VK for
+// this slot, and its pause ends when VK may be asked. It returns how long the pause is.
+func (cp *credPool) beginMintPauseLocked(slot int, why error) time.Duration {
+	now := time.Now()
+	until := now.Add(cp.cooldown)
+	var off *mintHeldOffError
+	if errors.As(why, &off) && off.until.Before(until) {
+		until = off.until
+	}
 	cp.pool[slot].cooldownUntil = until
 	cp.armHealthWakeLocked(until)
+	return max(0, until.Sub(now))
 }
 
 // armMintPauseWakeLocked arms the wake for the NEAREST end of a mint pause
