@@ -145,6 +145,25 @@ func (cp *credPool) relayBarLocked(relay string) time.Time {
 	return cp.relayBenchUntil[relay]
 }
 
+// refusedSinceFilledLocked: slot's credential is benched on relay at `now` by
+// something that came BEHIND its placement — a mark of its own, or (cookie mode) a
+// refusal of the account's there heard since, whatever lease it was for. What a mint
+// asks before it replaces a credential nobody holds: each is replaced once for the
+// bar that hit it. 🚫 Not markLocked, which tells of the relay's bar whoever came
+// under it: the slot of a fixed TURN override entry gets the SAME relay with every
+// mint, read as benched again, and was minted into until the bootstrap's attempts
+// were spent — the slots VK would have named other relays for never had their turn
+// (a review of 4a7a02f). Asked by the saturation count too: what is placed under a
+// standing bar is pending, and the bootstrap does not wait a bench out for it.
+// Caller holds cp.mu.
+func (cp *credPool) refusedSinceFilledLocked(slot int, relay string, now time.Time) bool {
+	if !now.Before(cp.markLocked(slot, relay)) {
+		return false
+	}
+	return now.Before(cp.histLocked(slot, relay).saturatedUntil) ||
+		(cp.mode == credCacheModeCookie && cp.relayRefusedAt[relay].After(cp.pool[slot].ts))
+}
+
 // barredUntilLocked: the end of the bars on slot's seats on relay that have no
 // timer of their own: the relay's clock, and its refusals' (a credential's own
 // bench has one — applySaturationLocked). Caller holds cp.mu.

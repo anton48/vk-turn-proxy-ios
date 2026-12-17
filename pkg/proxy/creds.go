@@ -2709,11 +2709,13 @@ func (cp *credPool) mintTargetLocked(connIdx, ownSlot int) int {
 		// bench is read on the relay THIS connection would dial (the marks are
 		// the relay's): a slot free on a silent relay ahead of the cursor's is
 		// no use to it, and judged by that relay it was no target either (the
-		// stands, 2026-11-01).
+		// stands, 2026-11-01). 🚫 Benched since it was FILLED, not "barred now":
+		// a credential placed under a bar that stood already is what the last
+		// replacement brought, and the next brings no better (refusedSinceFilledLocked).
 		for _, slot := range candidatesOrdered() {
 			e := cp.pool[slot]
 			blocked := e.creds != nil && !cp.health.hasCandidate(cp.candidatesLocked(slot)) // every relay it names is marked: a fresh mint may bring others
-			benched := e.creds != nil && now.Before(cp.markLocked(slot, cp.peekAddrLocked(slot, connIdx)))
+			benched := e.creds != nil && cp.refusedSinceFilledLocked(slot, cp.peekAddrLocked(slot, connIdx), now)
 			if e.creds != nil && (benched || blocked) && e.active == 0 && !e.fetching && !now.Before(e.cooldownUntil) {
 				target = slot
 				break
@@ -3376,8 +3378,9 @@ func (cp *credPool) saturationSnapshot() (saturated, total int, longest time.Dur
 	now := time.Now()
 	total = cp.size
 	for i := 0; i < cp.size && i < len(cp.pool); i++ {
-		until := cp.markLocked(i, cp.dialNowLocked(i))
-		if until.After(now) {
+		relay := cp.dialNowLocked(i)
+		until := cp.markLocked(i, relay)
+		if cp.refusedSinceFilledLocked(i, relay, now) { // (one placed under a standing bar is pending, not saturated: the bootstrap does not wait minutes for it)
 			saturated++
 			remaining := until.Sub(now)
 			if remaining > longest {
