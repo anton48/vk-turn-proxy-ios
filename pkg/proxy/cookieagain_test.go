@@ -25,10 +25,13 @@ type fieldRelays struct {
 	same     bool
 	down     bool // VK refuses
 	hangs    bool // …or never answers
+	fails    int  // its first answers are refusals
+	bare     bool // a start with no seed
 	keeps    time.Duration
 	rnd      *rand.Rand // nil: the sessions end ten milliseconds apart; else in any order, within 1.2 s
 	asked    []string   // the links VK was asked for
 	askedAt  []time.Time
+	named    int // pairs named so far: asked may be begun anew, a pair never is
 	inUse    map[string]int
 	heldTill map[string][]time.Time
 	refused  int
@@ -37,7 +40,8 @@ type fieldRelays struct {
 func (f *fieldRelays) mint(ctx context.Context, linkID, _ string) (*TURNCreds, error) {
 	f.mu.Lock()
 	f.asked, f.askedAt = append(f.asked, linkID), append(f.askedAt, time.Now())
-	n, down, hangs := len(f.asked), f.down, f.hangs
+	f.named++
+	n, down, hangs := f.named, f.down || len(f.asked) <= f.fails, f.hangs
 	if f.same {
 		n = len(linkID) // one pair a link
 	}
@@ -51,7 +55,7 @@ func (f *fieldRelays) mint(ctx context.Context, linkID, _ string) (*TURNCreds, e
 		return nil, errors.New("web_token: the network is down")
 	}
 	pair := []string{fmt.Sprintf("198.51.100.%d:19302", 2*n), fmt.Sprintf("198.51.100.%d:19302", 2*n+1)}
-	return &TURNCreds{Username: futureUser(fmt.Sprint("mint-", len(f.asked))), Password: "p", Address: pair[0], Addresses: pair}, nil
+	return &TURNCreds{Username: futureUser(fmt.Sprint("mint-", n)), Password: "p", Address: pair[0], Addresses: pair}, nil
 }
 
 func (f *fieldRelays) allocate(relay string) bool {
@@ -109,7 +113,9 @@ func overChanges(t *testing.T, f *fieldRelays, links int, changes []time.Duratio
 		return c.Address, c, nil
 	}, withControlTCP(true))
 	cp.setColdStartTarget(conns)
-	cp.seedSlot(0, relayA, &TURNCreds{Username: futureUser("the-apps-own"), Password: "p", Address: relayA, Addresses: []string{relayA, relayB}})
+	if !f.bare {
+		cp.seedSlot(0, relayA, &TURNCreds{Username: futureUser("the-apps-own"), Password: "p", Address: relayA, Addresses: []string{relayA, relayB}})
+	}
 
 	var mu sync.Mutex
 	up, lastUp := 0, time.Time{}
@@ -246,7 +252,8 @@ func TestEveryPathChangeIsOverInSecondsInAnyOrder(t *testing.T) {
 }
 
 // Where asking does not help the tunnel is back when the relays let the seats go, as
-// before there was any asking: VK refuses, hangs, or names the same pair again.
+// before there was any asking — VK refuses, hangs, or names the same pair again —
+// and a change costs each call ONE request, however many slots are to be filled.
 func TestAskingVKAgainInVainCostsNothing(t *testing.T) {
 	for _, c := range []struct {
 		name string
@@ -257,30 +264,44 @@ func TestAskingVKAgainInVainCostsNothing(t *testing.T) {
 		{"VK never answers", false, func(f *fieldRelays) { f.hangs = true }},
 		{"the same pair every time", true, func(*fieldRelays) {}},
 	} {
-		inFakeTime(t, c.name, func(t *testing.T) {
-			changes := []time.Duration{100 * time.Second, 220 * time.Second, 340 * time.Second} // the first fills the minter's cache
-			f := &fieldRelays{keeps: 45 * time.Second, same: c.same}
-			back := overChangesWith(t, f, changes, c.set)
-			t.Logf("up %v; VK asked %d times, %d refusals", back, len(f.asked), f.refused)
-			for i, b := range back[2:] {
-				if b < 0 || b > 46*time.Second {
-					t.Errorf("behind change %d the last connection was back in %v", i+2, b)
+		for links := 1; links <= 3; links++ {
+			inFakeTime(t, fmt.Sprintf("%s, %d link(s)", c.name, links), func(t *testing.T) {
+				changes := []time.Duration{100 * time.Second, 220 * time.Second, 340 * time.Second} // the first fills the minter's cache
+				f := &fieldRelays{keeps: 45 * time.Second, same: c.same}
+				go func() {
+					time.Sleep(changes[0] + 20*time.Second)
+					f.mu.Lock()
+					c.set(f)
+					f.asked, f.askedAt = nil, nil
+					f.mu.Unlock()
+				}()
+				back := overChanges(t, f, links, changes, nil)
+				t.Logf("up %v; VK asked %d times over two changes, %d refusals", back, len(f.asked), f.refused)
+				for i, b := range back[2:] {
+					if b < 0 || b > 47*time.Second {
+						t.Errorf("behind change %d the last connection was back in %v", i+2, b)
+					}
 				}
-			}
-		})
+				f.asksApart(t)
+				if len(f.asked) > 2*links {
+					t.Errorf("VK asked %d times over two changes of %d call(s)", len(f.asked), links)
+				}
+			})
+		}
 	}
 }
 
-// overChangesWith: overChanges on one link, VK turning into what set makes of it
-// behind the first change.
-func overChangesWith(t *testing.T, f *fieldRelays, changes []time.Duration, set func(*fieldRelays)) []time.Duration {
-	go func() {
-		time.Sleep(changes[0] + 20*time.Second)
-		f.mu.Lock()
-		set(f)
-		f.mu.Unlock()
-	}()
-	return overChanges(t, f, 1, changes, nil)
+// asksApart: no call was asked for twice within the floor.
+func (f *fieldRelays) asksApart(t *testing.T) {
+	t.Helper()
+	last := map[string]time.Time{}
+	for i, link := range f.asked {
+		if gap := f.askedAt[i].Sub(last[link]); !last[link].IsZero() && gap < cookieAskAgainFloor {
+			t.Errorf("one call asked for twice in %v", gap)
+			return
+		}
+		last[link] = f.askedAt[i]
+	}
 }
 
 // A network that comes and goes does not make a request of every change.
@@ -294,13 +315,7 @@ func TestVKIsNotAskedAtEveryChangeOfAFlappingNetwork(t *testing.T) {
 			changes = append(changes, at)
 		}
 		back := overChanges(t, f, 2, changes, nil)
-		last := map[string]time.Time{}
-		for i, link := range f.asked {
-			if gap := f.askedAt[i].Sub(last[link]); !last[link].IsZero() && gap < cookieAskAgainFloor {
-				t.Errorf("one call asked for twice in %v", gap)
-			}
-			last[link] = f.askedAt[i]
-		}
+		f.asksApart(t)
 		t.Logf("%d changes, VK asked %d times; behind the last change up in %v", len(changes), len(f.asked), back[len(back)-1])
 		if back[len(back)-1] < 0 {
 			t.Error("the network stood still and the tunnel did not come back")
@@ -385,6 +400,160 @@ func TestWhenTheMinterAsksVKAgain(t *testing.T) {
 			}
 			if fresh := strings.Contains(got.Username, "new-"); fresh != (c.want == relayE || c.want == relayF || c.ago < 0) {
 				t.Errorf("its credential is the new mint's: %v", fresh)
+			}
+		})
+	}
+}
+
+// The relays VK names at an ordinary renewal are known from then on: a change of
+// network seconds behind it, too soon for another request, finds them.
+func TestTheRelaysOfARenewalAreKnownAtOnce(t *testing.T) {
+	inFakeTime(t, "a renewal, then a change 8 s on", func(t *testing.T) {
+		cookieTestMode(t)
+		names, n := [][]string{{relayA, relayB}, {relayC, relayD}}, 0
+		standInForVK(func(context.Context, string, string) (*TURNCreds, error) {
+			pair := names[min(n, len(names)-1)]
+			n++
+			return &TURNCreds{Username: futureUser(fmt.Sprint("mint-", n)), Password: "p", Address: pair[0], Addresses: pair}, nil
+		})
+		slot := func(s int, held, avoid []string) string {
+			c, err := cookieCredForSlot(context.Background(), s, nil, held, avoid)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return c.Address
+		}
+		if a, b := slot(0, nil, nil), slot(1, []string{relayA}, nil); a != relayA || b != relayB {
+			t.Fatalf("at first on %s and %s", label(a), label(b))
+		}
+		time.Sleep(7*time.Hour + 31*time.Minute) // both slots free: renewed in place
+		if a, b := slot(0, []string{relayB}, nil), slot(1, []string{relayA}, nil); a != relayA || b != relayB || n != 2 {
+			t.Fatalf("renewed onto %s and %s, VK asked %d times", label(a), label(b), n)
+		}
+		time.Sleep(8 * time.Second)
+		lost := []string{relayA, relayB}
+		if a, b := slot(0, []string{relayB}, lost), slot(1, []string{relayC}, lost); a != relayC || b != relayD || n != 2 {
+			t.Fatalf("behind the change on %s and %s, VK asked %d times; want C and D, named a moment ago", label(a), label(b), n)
+		}
+	})
+}
+
+// A request that failed is not made again at once, whoever asks next: a mint that is
+// due is told of that failure. Half a minute where there is a credential to go on with,
+// seconds where there is none.
+func TestAFailureOfVKIsToldToTheNextMintToo(t *testing.T) {
+	down := errors.New("the network is down")
+	for _, c := range []struct {
+		name  string
+		left  time.Duration // what the credential of before has left; 0: there is none
+		avoid []string
+		floor time.Duration
+	}{
+		{"a renewal, its relay free", 10 * time.Minute, nil, cookieAskAgainFloor},
+		{"a renewal, every relay to be avoided", 10 * time.Minute, []string{relayA, relayB}, cookieAskAgainFloor},
+		{"an expired credential", -time.Minute, nil, cookieAskAnewFloor},
+		{"…and every relay to be avoided", -time.Minute, []string{relayA, relayB}, cookieAskAnewFloor},
+		{"no credential yet", 0, nil, cookieAskAnewFloor},
+	} {
+		inFakeTime(t, c.name, func(t *testing.T) {
+			cookieTestMode(t)
+			asked := 0
+			var answer error = down
+			standInForVK(func(context.Context, string, string) (*TURNCreds, error) {
+				asked++
+				if answer != nil {
+					return nil, answer
+				}
+				return &TURNCreds{Username: futureUser("new"), Password: "p", Address: relayC, Addresses: []string{relayC, relayD}}, nil
+			})
+			if c.left != 0 {
+				old := &TURNCreds{Username: userExpiring(c.left, "old"), Password: "p", Address: relayA, Addresses: []string{relayA, relayB}}
+				cookieMu.Lock()
+				link := cookieLinks()[0]
+				cookieNoteRelaysLocked(old, link)
+				cookieCache[link] = &cookieCachedCred{creds: old, at: time.Now().Add(-7 * time.Hour)}
+				cookieDiscoverIdx = 1
+				cookieMu.Unlock()
+			}
+			mint := func(slot int) error {
+				_, err := cookieCredForSlot(context.Background(), slot, nil, nil, c.avoid)
+				return err
+			}
+			if err := mint(0); !errors.Is(err, down) || asked != 1 {
+				t.Fatalf("the first slot: %v, VK asked %d times", err, asked)
+			}
+			answer = nil
+			time.Sleep(c.floor - time.Second)
+			if err := mint(1); err == nil || asked != 1 {
+				t.Fatalf("the second slot, %v behind: %v, VK asked %d times; want no request and no credential", c.floor-time.Second, err, asked)
+			} else if c.left != 0 && !errors.Is(err, down) {
+				t.Errorf("the second slot is told %v, not what VK's failure was", err)
+			}
+			time.Sleep(2 * time.Second)
+			if err := mint(1); err != nil || asked != 2 {
+				t.Fatalf("%v behind: %v, VK asked %d times; want the second request, answered", c.floor+time.Second, err, asked)
+			}
+		})
+	}
+}
+
+// A request for other relays that gets no answer is given up long before the mint's
+// own time is: its connection waits meanwhile, and everybody else's mint.
+func TestARequestThatHangsIsGivenUpSoon(t *testing.T) {
+	inFakeTime(t, "VK never answers", func(t *testing.T) {
+		cookieTestMode(t)
+		standInForVK(func(ctx context.Context, _, _ string) (*TURNCreds, error) {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		})
+		old := &TURNCreds{Username: futureUser("old"), Password: "p", Address: relayA, Addresses: []string{relayA, relayB}}
+		cookieMu.Lock()
+		link := cookieLinks()[0]
+		cookieNoteRelaysLocked(old, link)
+		cookieCache[link] = &cookieCachedCred{creds: old, at: time.Now().Add(-time.Hour)}
+		cookieDiscoverIdx = 1
+		cookieMu.Unlock()
+		ctx, done := context.WithTimeout(context.Background(), 30*time.Second)
+		defer done()
+		start := time.Now()
+		got, err := cookieCredForSlot(ctx, 0, nil, nil, []string{relayA, relayB})
+		if err != nil || got.Address != relayA || time.Since(start) > 11*time.Second {
+			t.Fatalf("%v behind: %v, %v; want the credential of before in ten seconds", time.Since(start), got, err)
+		}
+	})
+}
+
+// A start with no credential at hand whose first requests fail: the bootstrap's next
+// attempt asks again — one call has two slots, a slot told of a failure is out for two
+// minutes, and half a minute's floor spent both on ONE failed request.
+func TestAStartOutlivesAFailedRequest(t *testing.T) {
+	for _, c := range []struct {
+		links, fails int
+		within       time.Duration
+	}{
+		{1, 0, 2 * time.Second}, {1, 1, 15 * time.Second}, {1, 2, 125 * time.Second},
+		{2, 1, 15 * time.Second}, {2, 2, 35 * time.Second}, {2, 3, 35 * time.Second}, {2, 5, 70 * time.Second},
+		{3, 1, 15 * time.Second}, {3, 2, 35 * time.Second}, {3, 5, 70 * time.Second},
+	} {
+		inFakeTime(t, fmt.Sprintf("%d link(s), %d failure(s)", c.links, c.fails), func(t *testing.T) {
+			var urls []string
+			for i := 0; i < c.links; i++ {
+				urls = append(urls, "https://vk.ru/call/join/link"+strings.Repeat("x", i+1))
+			}
+			cookieTestMode(t, urls...)
+			f := &fieldRelays{fails: c.fails}
+			standInForVK(f.mint)
+			ctx, cancel := context.WithCancel(context.Background())
+			var cp *credPool
+			cp = newCredPool(ctx, 2*c.links, 2*time.Minute, "", func(_ bool, slot int) (string, *TURNCreds, error) {
+				got, err := cookieCredForSlot(ctx, slot, cp.overrideServers(), cp.heldRelaysExcept(slot), cp.quarantinedRelays())
+				if err != nil {
+					return "", nil, err
+				}
+				return got.Address, got, nil
+			}, withControlTCP(true))
+			if _, at, up := bootTo(cp, ctx, cancel, nil); !up || at > c.within || len(f.asked) != c.fails+1 {
+				t.Errorf("up=%v %v behind the start, VK asked %d times; want %v at the latest, a request a failure and one more", up, at.Round(100*time.Millisecond), len(f.asked), c.within)
 			}
 		})
 	}

@@ -88,8 +88,22 @@ var cookieMintCall = getVKCredsViaCookies
 // cookieCachedCred caches one call's minted (multi-relay) cred so both of its
 // relays are served from a single mint until the cred nears expiry.
 type cookieCachedCred struct {
-	creds *TURNCreds
-	at    time.Time // when VK was asked for it (cookieAskAgainFloor)
+	creds *TURNCreds // the last VK gave; nil: none yet
+	at    time.Time  // when VK was asked last, whatever came of it (cookieAskAgainFloor)
+	err   error      // what came of it, if nothing did
+}
+
+// askedJustNow: VK was asked for this call a moment ago — whatever it answered, it is
+// not asked again yet.
+func (cc *cookieCachedCred) askedJustNow() bool {
+	if cc == nil {
+		return false
+	}
+	floor := cookieAskAgainFloor
+	if cc.creds == nil || cookieCredExpired(cc.creds) {
+		floor = cookieAskAnewFloor
+	}
+	return time.Since(cc.at) < floor
 }
 
 // cookieAskAgainFloor: VK is not asked for the same call again sooner than this
@@ -97,6 +111,14 @@ type cookieCachedCred struct {
 // that comes and goes asks at every change. Half a minute is what the pool itself
 // waits behind a second change (cascadePauseDuration).
 const cookieAskAgainFloor = 30 * time.Second
+
+// cookieAskAnewFloor is the floor for a call with NO credential to fall back on: none
+// was ever given, or it has expired. It stops the slots that come one behind another
+// with the same question; 🚫 it stays under the shortest wait of the bootstrap (10 s):
+// a slot told of a failure sits out a mint's pause of two minutes, so half a minute's
+// silence here turned ONE failed request of a start into two minutes without a tunnel
+// — one call has two slots, and both were spent on it.
+const cookieAskAnewFloor = 5 * time.Second
 
 // cookieAskAgainTimeout bounds such a request: it takes about a second, and while it
 // is out its connection waits and the other slots' mints with it — behind a change of
@@ -398,7 +420,7 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 		if err != nil {
 			return nil, err
 		}
-		cookieNoteRelaysLocked(creds, linkID)
+		cookieNoteRelaysLocked(creds, linkID) // (a mint cached before the list knew of it)
 		ref, ok = pick()
 	}
 	if !ok || avoidSet[ref.address] {
@@ -474,33 +496,52 @@ func cookieNoteRelaysLocked(creds *TURNCreds, linkID string) {
 // was asked at all — a credential on a relay whose seats will be let go, if one is
 // known; a cookie that is dead is told when a credential is really due. Caller holds cookieMu.
 func cookieAskAgainLocked(ctx context.Context, linkID, ch string, slot int) bool {
-	if cc := cookieCache[linkID]; cc != nil && time.Since(cc.at) < cookieAskAgainFloor {
-		return false
+	if cookieCache[linkID].askedJustNow() {
+		return false // 🚫 asked in vain counts as asked: the slots of one change came one after another, each with a request of its own for every call (a review of 346d07d)
 	}
 	log.Printf("vk-cookie: every relay known for slot %d is one to avoid now or another slot's — asking VK for others", slot)
 	ctx, cancel := context.WithTimeout(ctx, cookieAskAgainTimeout)
 	defer cancel()
-	creds, err := cookieMintCall(ctx, linkID, ch)
-	if err != nil {
+	if _, err := cookieRefreshLocked(ctx, linkID, ch); err != nil {
 		log.Printf("vk-cookie: asked for other relays in vain (%v) — slot %d is left with what is known", err, slot)
 		return false
 	}
-	cookieCache[linkID] = &cookieCachedCred{creds: creds, at: time.Now()}
-	cookieNoteRelaysLocked(creds, linkID)
 	return true
 }
 
+// cookieRefreshLocked asks VK for linkID — the ONE place that does, for a mint that is
+// due as for one that looks for other relays — and records what came of it: that it
+// was asked, always; the credential and the relays it names TOGETHER, if it answered.
+// 🚫 A failure leaves the credential of before. 🚫 And the relays are not the affair of
+// the caller that looks for them alone: an ordinary renewal named C and D, kept the
+// credential and forgot the relays, and a change of network seconds behind it found
+// nothing but the A and B it had just lost (a review of 346d07d). Caller holds cookieMu.
+func cookieRefreshLocked(ctx context.Context, linkID, ch string) (*TURNCreds, error) {
+	creds, err := cookieMintCall(ctx, linkID, ch)
+	cc := cookieCache[linkID]
+	if cc == nil {
+		cc = &cookieCachedCred{}
+		cookieCache[linkID] = cc
+	}
+	cc.at, cc.err = time.Now(), err
+	if err != nil {
+		return nil, err
+	}
+	cc.creds = creds
+	cookieNoteRelaysLocked(creds, linkID)
+	return creds, nil
+}
+
 // cookieMintCachedLocked returns the cached (or freshly minted) multi-relay cred
-// for a call link; re-mints when the cached cred nears expiry. Caller holds cookieMu.
+// for a call link; re-mints when the cached cred nears expiry — unless VK has just
+// failed to answer for that call: then its failure is this mint's too. Caller holds cookieMu.
 func cookieMintCachedLocked(ctx context.Context, linkID, ch string) (*TURNCreds, error) {
 	cc := cookieCache[linkID]
 	if cc == nil || cc.creds == nil || cookieCredStale(cc.creds) {
-		creds, err := cookieMintCall(ctx, linkID, ch)
-		if err != nil {
-			return nil, err
+		if cc != nil && cc.err != nil && cc.askedJustNow() {
+			return nil, fmt.Errorf("asked %v ago: %w", time.Since(cc.at).Round(time.Second), cc.err)
 		}
-		cc = &cookieCachedCred{creds: creds, at: time.Now()}
-		cookieCache[linkID] = cc
+		return cookieRefreshLocked(ctx, linkID, ch)
 	}
 	return cc.creds, nil
 }
@@ -514,6 +555,12 @@ func cookieCredStale(creds *TURNCreds) bool {
 		return false
 	}
 	return time.Until(exp) < credExpiryBuffer
+}
+
+// cookieCredExpired: past its expiry — VK's relays refuse a new allocation on it.
+func cookieCredExpired(creds *TURNCreds) bool {
+	exp, ok := parseCredExpiry(creds.Username)
+	return ok && !time.Now().Before(exp)
 }
 
 func vkCookieHeader() string {
