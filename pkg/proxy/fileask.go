@@ -12,8 +12,8 @@ package proxy
 // is not one that arrived: it was written the same way onto a network that was
 // gone), and the pool waited the longest case out. In the field that cost a
 // start on the cache of a minute ago its first minutes — all of them where VK
-// named the old relays to the fresh credential too, and iOS ends a start at
-// about two.
+// named the old relays to the fresh credential too, and the app gives a start
+// up at two (waitReady in PacketTunnelProvider).
 //
 // So the relay is asked, as behind a path change and by the same machinery
 // (pathask.go): a connection that would otherwise PARK is handed ONE of those
@@ -61,7 +61,7 @@ const askWindowMargin = tcpLostPathWindow - tcpLostPathHold
 // for while the relay has accepted none. At once — a clean stop has long freed
 // them; about eight seconds on, with a margin — the give-up that began with
 // data; and on to the end of the longest clock a start can meet: a relay left by
-// a killed process lets go inside two minutes, and iOS ends a start at about as
+// a killed process lets go inside two minutes, and the app gives a start up at as
 // many — but the connections beside a bootstrap that came up on another relay
 // wait on. A point costs one refused Allocate a relay.
 var fileAskPoints = [...]time.Duration{0, 10 * time.Second, 20 * time.Second, 30 * time.Second, 45 * time.Second, 60 * time.Second, 80 * time.Second, 100 * time.Second, 120 * time.Second, 140 * time.Second, 160 * time.Second}
