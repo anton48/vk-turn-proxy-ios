@@ -329,32 +329,28 @@ func (cp *credPool) seatWasHeldLocked(slot int, creds *TURNCreds, relay string) 
 	return held
 }
 
-// noteSeatHeldLocked: the relay accepted an Allocate on slot's credential — the
-// seats there are HELD until the last lease on them ends. relay "": the caller
-// does not name it (CredPool.NoteAllocated) — every relay a lease of the
-// credential is out on. Over TCP alone: over UDP nobody asks, and nobody would
-// take the record down. Cookie mode keeps it by the relay
-// (noteRelaySeatedLocked). Caller holds cp.mu; the slot holds the credential.
-func (cp *credPool) noteSeatHeldLocked(slot int, relay string) {
+// noteSeatHeldLocked: the relay accepted an Allocate on a lease of creds taken in
+// slot, on relay — the seats there are HELD until the last lease on them ends.
+// relay "": the caller does not name it (CredPool.NoteAllocated) — every relay a
+// lease of that credential is out on.
+//
+// 🚫 Asked of the LEASE the answer belongs to — that credential's, on that relay
+// — and of nothing else: not whether the slot holds the credential still (it may
+// have been renewed under the lease), nor whether some lease is out there (it may
+// be another's, not answered yet). An acceptance heard when its own lease is over
+// holds nothing (a review of 3db7e26). Over TCP alone: over UDP nobody asks, and
+// nobody would take the record down. Caller holds cp.mu.
+func (cp *credPool) noteSeatHeldLocked(slot int, creds *TURNCreds, relay string) {
 	if !cp.controlTCP {
 		return
 	}
-	if cp.mode == credCacheModeCookie {
-		cp.noteRelaySeatedLocked(slot, relay)
-		return
-	}
-	creds := cp.pool[slot].creds
-	relays := []string{relay}
-	if relay == "" {
-		relays = relays[:0]
-		for r := range cp.seats[leaseKeyOf(slot, creds)] {
-			relays = append(relays, r)
+	for r, n := range cp.seats[leaseKeyOf(slot, creds)] {
+		if n == 0 || (relay != "" && r != relay) {
+			continue
 		}
-	}
-	if cp.relaySeated == nil {
-		cp.relaySeated = map[string]bool{}
-	}
-	for _, r := range relays {
+		if cp.relaySeated == nil {
+			cp.relaySeated = map[string]bool{}
+		}
 		cp.relaySeated[cp.seatsKeyLocked(slot, creds.Username, r)] = true
 	}
 }

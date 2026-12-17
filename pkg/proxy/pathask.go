@@ -208,36 +208,60 @@ func (cp *credPool) askPeekLocked(connIdx int, now time.Time) (slot int, addr st
 		return -1, "", nil, false
 	}
 	for i := 0; i < cp.size && i < len(cp.pool); i++ {
-		e := cp.pool[i]
-		if e.creds == nil || !cp.credValidLocked(i) || !cp.hasRelayLocked(i) {
+		if cp.pool[i].creds == nil || !cp.credValidLocked(i) || !cp.hasRelayLocked(i) {
 			continue
 		}
 		relay := cp.peekAddrLocked(i, connIdx)
-		if relay == "" || cp.override.unlimited(relay) || cp.health.isDead(relay) {
-			continue
+		if st := cp.askOnLocked(i, relay, now); st != nil {
+			return i, relay, st, true
 		}
-		key := cp.seatsKeyLocked(i, e.creds.Username, relay)
-		st := cp.askStateLocked(i, relay)
-		if st == nil || now.Before(st.outUntil) || (!st.open && st.next >= len(st.points())) { // (an open state asks on whatever the points say — askDueLocked)
-			continue
-		}
-		bound := st.windowEnds()
-		if now.Before(cp.askReadyAtLocked(key, st)) || !now.Before(bound) {
-			continue // not due yet, or a real 486's cooldown stands on these seats — whatever hold stands beside it
-		}
-		clock, mark := cp.clockLocked(i, relay), cp.markLocked(i, relay)
-		if !now.Before(clock) && !now.Before(mark) {
-			continue // nothing bars it: an ordinary hand-out's seat
-		}
-		if clock.After(bound) || mark.After(bound) {
-			continue // barred by more than the hold: a cache file's ten minutes, a bench that outlives the window
-		}
-		if !cp.roomOnLocked(i, relay) {
-			continue
-		}
-		return i, relay, st, true
 	}
 	return -1, "", nil, false
+}
+
+// askOnLocked: the state of the ask that may be handed on slot's seats on relay
+// at `now`; nil: none may — nothing to ask about, one is out, not due, barred by
+// more than the hold, or no room. What is asked of the moment a path event's
+// pause ends is the caller's. Caller holds cp.mu.
+func (cp *credPool) askOnLocked(i int, relay string, now time.Time) *pathAsk {
+	if i < 0 || i >= len(cp.pool) || cp.pool[i].creds == nil || !cp.credValidLocked(i) ||
+		relay == "" || cp.override.unlimited(relay) || cp.health.isDead(relay) {
+		return nil
+	}
+	key := cp.seatsKeyLocked(i, cp.pool[i].creds.Username, relay)
+	st := cp.askStateLocked(i, relay)
+	if st == nil || now.Before(st.outUntil) || (!st.open && st.next >= len(st.points())) { // (an open state asks on whatever the points say — askDueLocked)
+		return nil
+	}
+	bound := st.windowEnds()
+	if now.Before(cp.askReadyAtLocked(key, st)) || !now.Before(bound) {
+		return nil // not due yet, or a real 486's cooldown stands on these seats — whatever hold stands beside it
+	}
+	clock, mark := cp.clockLocked(i, relay), cp.markLocked(i, relay)
+	if !now.Before(clock) && !now.Before(mark) {
+		return nil // nothing bars it: an ordinary hand-out's seat
+	}
+	if clock.After(bound) || mark.After(bound) {
+		return nil // barred by more than the hold: a cache file's ten minutes, a bench that outlives the window
+	}
+	if !cp.roomOnLocked(i, relay) {
+		return nil
+	}
+	return st
+}
+
+// handsOutOnLocked: would a connection that dials relay be handed a seat on
+// slot's credential at `now` — an ordinary one, or an ask of the relay: the two
+// ways a seat is given. What a seat's return asks before it wakes the parked.
+// 🚫 Not "is the credential ready there" alone: under a bar the asks are the ONE
+// way, ten of them fill the relay, and the end of one of those sessions woke
+// nobody — the next wake was the bar's own end, minutes on (a review of 3db7e26).
+// Caller holds cp.mu.
+func (cp *credPool) handsOutOnLocked(slot int, relay string, now time.Time) bool {
+	if cp.freshOnLocked(slot, relay) && !now.Before(cp.markLocked(slot, relay)) {
+		return true
+	}
+	return !now.Before(cp.pauseAcquireUntil) && cp.askOnLocked(slot, relay, now) != nil // (the pause's end wakes them itself)
 }
 
 // askChoiceLocked is askPeekLocked with the CLAIM taken: the seat connIdx is

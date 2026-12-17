@@ -277,7 +277,7 @@ func (cp *credPool) releaseGivenBack(slot int, creds *TURNCreds, addr string, at
 	now := time.Now()
 	wait := at.Add(seatCoolFor).Sub(now)
 	cp.mu.Lock()
-	cp.noteGiveBackLocked(slot, creds, at)
+	cp.noteGiveBackLocked(slot, creds, addr, at)
 	cp.pathAskNoteCloseLocked(slot, creds, addr, at) // behind a path change: the close an ask of the relay waits its second from (pathask.go)
 	cp.seat.cooled++
 	say := wait > 0 && now.Sub(cp.seat.lastCooledLog) > 5*time.Second
@@ -297,10 +297,11 @@ func (cp *credPool) releaseGivenBack(slot int, creds *TURNCreds, addr string, at
 	time.AfterFunc(wait, func() { cp.release(slot, creds, addr) })
 }
 
-// noteGiveBackLocked remembers the latest give-back on (slot, credential) — what
+// noteGiveBackLocked remembers the latest give-back on (slot, credential) — in
+// cookie mode, of the account's seats on relay (giveBackKeyLocked) — what
 // relaysSecondLocked reads. Old notes are dropped as new ones come. Caller
 // holds cp.mu.
-func (cp *credPool) noteGiveBackLocked(slot int, creds *TURNCreds, at time.Time) {
+func (cp *credPool) noteGiveBackLocked(slot int, creds *TURNCreds, relay string, at time.Time) {
 	if cp.gaveBackAt == nil {
 		cp.gaveBackAt = make(map[leaseKey]time.Time)
 	}
@@ -309,7 +310,7 @@ func (cp *credPool) noteGiveBackLocked(slot int, creds *TURNCreds, at time.Time)
 			delete(cp.gaveBackAt, k)
 		}
 	}
-	k := leaseKeyOf(slot, creds)
+	k := cp.giveBackKeyLocked(slot, creds, relay)
 	if at.After(cp.gaveBackAt[k]) {
 		cp.gaveBackAt[k] = at
 	}
@@ -318,8 +319,8 @@ func (cp *credPool) noteGiveBackLocked(slot int, creds *TURNCreds, at time.Time)
 // relaysSecondLocked reports whether a 486 on (slot, creds) at `now` is
 // explained by a seat this side gave back on that credential a moment ago, and
 // when that second is surely over. Caller holds cp.mu.
-func (cp *credPool) relaysSecondLocked(slot int, creds *TURNCreds, now time.Time) (over time.Time, ok bool) {
-	at, noted := cp.gaveBackAt[leaseKeyOf(slot, creds)]
+func (cp *credPool) relaysSecondLocked(slot int, creds *TURNCreds, relay string, now time.Time) (over time.Time, ok bool) {
+	at, noted := cp.gaveBackAt[cp.giveBackKeyLocked(slot, creds, relay)]
 	if !noted || now.Sub(at) >= seatLagGrace {
 		return time.Time{}, false
 	}

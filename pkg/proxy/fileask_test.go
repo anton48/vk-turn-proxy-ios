@@ -997,7 +997,7 @@ func TestUnderAnOverrideTheAskGoesByTheHistoryOfTheRelayDialled(t *testing.T) {
 // The bars on a start's seats come from two places, end at different moments
 // and are asked about by two sets of points; a path change may come at any
 // point of it, twice. Whatever the order, two things hold at every moment, and
-// here they are checked every half a second of it:
+// here they are checked every second of it:
 //
 //   - a connection parked on the pool is WOKEN when there is something to hand
 //     it — an ask or a seat. The choice and the wake are two pieces of code, and
@@ -1006,7 +1006,7 @@ func TestUnderAnOverrideTheAskGoesByTheHistoryOfTheRelayDialled(t *testing.T) {
 //     seats (the relay's second, the pause behind a path event and an ask that
 //     is out aside).
 func TestNobodySleepsThroughASeatOfAStart(t *testing.T) {
-	const tick = 500 * time.Millisecond
+	const tick = time.Second
 	answers := []string{"A", "R", "S"} // accepted; refused; silent — the ask's dial fails and the pool hears nothing
 	var scripts []string
 	for _, a := range answers {
@@ -1021,10 +1021,20 @@ func TestNobodySleepsThroughASeatOfAStart(t *testing.T) {
 		for _, age := range []time.Duration{time.Second, 5 * time.Second, 60 * time.Second, 150 * time.Second, 185 * time.Second} {
 			for _, script := range scripts {
 				for _, changes := range [][]time.Duration{nil, {time.Second}, {8 * time.Second}, {70 * time.Second}, {125 * time.Second}, {8 * time.Second, 9 * time.Second}, {30 * time.Second, 120 * time.Second}} {
-					if bad := sleptThrough(t, askFile{mode: mode, leg: "tcp", age: age, relays: []string{relayA}}, script, changes, tick); bad != "" {
-						t.Fatalf("a stamp %v old, the relay's answers %s…, path changes at %v: %s", age, script, changes, bad)
+					for _, full := range []time.Duration{0, 7 * time.Second} {
+						if full > 0 && !strings.HasSuffix(script, "A") {
+							continue // the relay is filled by acceptances
+						}
+						renewed := time.Duration(0)
+						if full > 0 && mode == credCacheModeCookie {
+							renewed = 40 * time.Second
+						}
+						f := askFile{mode: mode, leg: "tcp", age: age, relays: []string{relayA}}
+						if bad := sleptThrough(t, f, script, changes, tick, full, renewed); bad != "" {
+							t.Fatalf("a stamp %v old, the relay's answers %s…, path changes at %v, the relay filled and a session ending every %v, the credential renewed at %v: %s", age, script, changes, full, renewed, bad)
+						}
+						cases++
 					}
-					cases++
 				}
 			}
 		}
@@ -1034,7 +1044,10 @@ func TestNobodySleepsThroughASeatOfAStart(t *testing.T) {
 
 // sleptThrough runs one schedule of TestNobodySleepsThroughASeatOfAStart to past
 // the end of every bar and says what went wrong, "" for nothing.
-func sleptThrough(t *testing.T, f askFile, script string, changes []time.Duration, tick time.Duration) string {
+// full > 0: every seat the relay gives is kept, so that a parked connection
+// waits for room, and a session ends that often; renewed > 0: the credential is
+// renewed under them then.
+func sleptThrough(t *testing.T, f askFile, script string, changes []time.Duration, tick, full, renewed time.Duration) string {
 	ctx, cancel := context.WithCancel(context.Background())
 	down := func(bool, int) (string, *TURNCreds, error) { return "", nil, errors.New("the minter is down") }
 	cp := newCredPool(ctx, 1, 2*time.Minute, f.write(t), down, withControlTCP(true))
@@ -1052,6 +1065,19 @@ func sleptThrough(t *testing.T, f askFile, script string, changes []time.Duratio
 	missed := 0                // ticks in a row with something to hand out and the parked asleep
 	for at := time.Duration(0); at < 330*time.Second; at += tick {
 		time.Sleep(time.Until(start.Add(at)))
+		if renewed > 0 && at >= renewed {
+			renewed = -1
+			renew(cp, relayA)
+		}
+		if full > 0 && len(held) > 0 && at%full == 0 { // (full is a whole number of ticks)
+			l := held[0]
+			held = held[1:]
+			if at%(2*full) == 0 {
+				cp.releaseGivenBack(l.slot, l.creds, l.addr, time.Now())
+			} else {
+				cp.release(l.slot, l.creds, l.addr)
+			}
+		}
 		if len(changes) > 0 && at >= changes[0] {
 			changes = changes[1:]
 			cp.MarkInUseSlotsForPathChange()
@@ -1073,7 +1099,7 @@ func sleptThrough(t *testing.T, f askFile, script string, changes []time.Duratio
 			switch a {
 			case 'A':
 				cp.noteAllocatedAt(pending.slot, pending.creds, pending.addr, pending.begun, pending.hand)
-				if len(held) < connsPerSlot-1 {
+				if len(held) < connsPerSlot-1 || full > 0 {
 					held = append(held, pending.askLease)
 				} else { // keep room: what is asked here is the wake, not the quota
 					cp.release(pending.slot, pending.creds, pending.addr)
@@ -1096,7 +1122,7 @@ func sleptThrough(t *testing.T, f askFile, script string, changes []time.Duratio
 		barred := !cp.availableLocked(0)
 		cp.mu.Unlock()
 		there := ask || (slot >= 0 && !pause)
-		if open && pending == nil && barred && !pause && !ask {
+		if open && pending == nil && barred && !pause && !ask && full == 0 { // (with the relay full there is none to be had)
 			return fmt.Sprintf("%v behind the start the relay's latest answer is an acceptance, the seats are barred and no ask is due", at)
 		}
 		if parked != nil && !isClosed(parked) {

@@ -145,15 +145,12 @@ func (cp *credPool) noteAllocatedOn(slot int, creds *TURNCreds, relay string) {
 	}
 	late := false
 	cp.mu.Lock()
+	cp.noteSeatHeldLocked(slot, creds, relay) // what the leases' end is asked (fileask.go)
 	if slot < cp.size && slot < len(cp.pool) {
 		if now := cp.pool[slot].creds; now != nil && now.Username == creds.Username {
 			cp.pool[slot].allocated++
-			cp.noteSeatHeldLocked(slot, relay) // what the leases' end is asked (fileask.go; cookie mode: the relay's clock, tcphold.go)
 		} else {
 			late = true
-			if cp.controlTCP && cp.mode == credCacheModeCookie && relay != "" && cp.seatsOnRelayLocked(relay) > 0 {
-				cp.noteRelaySeatedLocked(slot, relay) // the account's seat all the same, with its lease out (relayseats.go)
-			}
 		}
 	}
 	cp.mu.Unlock()
@@ -185,6 +182,9 @@ func (cp *credPool) noteQuotaRefusalLocked(slot int, now time.Time) {
 	}
 	if e.allocated > 0 {
 		return // this identity has been accepted before: its quota, not the relay's refusal
+	}
+	if relay := cp.dialNowLocked(slot); cp.mode == credCacheModeCookie && cp.seatsOnRelayLocked(relay) > cp.seats[leaseKeyOf(slot, e.creds)][relay] {
+		return // a credential renewed under the account's sessions there (relayseats.go): no identity the relay has never seen
 	}
 	q.fresh = keepSince(append(q.fresh, now), now.Add(-quotaRefusalWindow))
 	if len(q.fresh) < quotaRefusalTrip || now.Before(q.pausedUntil) {

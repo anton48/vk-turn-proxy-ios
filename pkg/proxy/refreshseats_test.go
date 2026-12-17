@@ -260,3 +260,322 @@ func TestAnAcceptanceBehindTheRenewalHoldsTheSeat(t *testing.T) {
 		})
 	}
 }
+
+// renew: the grower's fill puts a new credential of the account into slot 0, on
+// relay again.
+func renew(cp *credPool, again string) {
+	fresh := &TURNCreds{Username: futureUser("renewed"), Password: "p", Address: again, Addresses: []string{again}}
+	cp.mu.Lock()
+	cp.placeLocked(0, credPoolEntry{addr: again, addrs: []string{again}, creds: fresh, ts: time.Now()})
+	cp.mu.Unlock()
+}
+
+// Ten seats taken by asks, the bar on them standing: a parked connection waits
+// for ROOM, and the end of any of the ten sessions is room — for an ask, the one
+// way a seat is handed out there. Whatever credential the session ran on, however
+// its seat was given back, whichever bar it is, and in anonymous mode too.
+func TestASeatGivenBackUnderABarWakesTheParked(t *testing.T) {
+	for _, c := range []struct {
+		mode             string
+		renewed, changed bool
+	}{{credCacheModeCookie, false, false}, {credCacheModeCookie, true, false}, {credCacheModeCookie, false, true}, {credCacheModeCookie, true, true}, {credCacheModeAnon, false, false}, {credCacheModeAnon, false, true}} {
+		for _, givenBack := range []bool{false, true} {
+			inFakeTime(t, fmt.Sprintf("%s, renewed=%v, behind a path change=%v, given back=%v", c.mode, c.renewed, c.changed, givenBack), func(t *testing.T) {
+				if c.mode == credCacheModeCookie {
+					cookieTestMode(t)
+				}
+				cp := startPool(t, 1, askFile{mode: c.mode, leg: "tcp", age: 40 * time.Second, relays: []string{relayA}}.write(t), true)
+				ten := askAllBack(t, cp, connsPerSlot)
+				if c.changed {
+					cp.MarkInUseSlotsForPathChange()
+					for _, l := range ten {
+						cp.release(l.slot, l.creds, l.addr)
+					}
+					time.Sleep(3 * time.Second)
+					ten = askAllBack(t, cp, connsPerSlot)
+				}
+				if c.renewed {
+					renew(cp, relayA)
+				}
+				if a, _, _ := asked(cp, 30); a != "" {
+					t.Fatalf("an eleventh seat on %s", label(a))
+				}
+				woke := cp.slotAvailableChannel()
+				l := ten[4]
+				if givenBack {
+					cp.releaseGivenBack(l.slot, l.creds, l.addr, time.Now())
+					time.Sleep(seatCoolFor + 10*time.Millisecond)
+				} else {
+					cp.release(l.slot, l.creds, l.addr)
+				}
+				if !isClosed(woke) {
+					t.Error("a session ended on the full relay, and the parked connection was not woken")
+				}
+				if a, _, _ := asked(cp, 30); a == "" {
+					t.Error("…nor is there a seat for it")
+				}
+			})
+		}
+	}
+}
+
+// …but not inside the pause behind a path event: nothing is handed out there, and
+// the pause's end wakes everybody itself.
+func TestASeatGivenBackInAPathEventsPauseWakesNobody(t *testing.T) {
+	inFakeTime(t, "cookie", func(t *testing.T) {
+		cookieTestMode(t)
+		cp := startPool(t, 1, askFile{mode: credCacheModeCookie, leg: "tcp", age: 40 * time.Second, relays: []string{relayA}}.write(t), true)
+		first := askAllBack(t, cp, 1)[0]
+		cp.MarkInUseSlotsForPathChange() // with a session up: the next one within a minute and a half is a cascade
+		cp.release(first.slot, first.creds, first.addr)
+		time.Sleep(3 * time.Second)
+		ten := askAllBack(t, cp, connsPerSlot)
+		time.Sleep(time.Second)
+		cp.MarkInUseSlotsForPathChange()
+		cp.mu.Lock()
+		if left := time.Until(cp.pauseAcquireUntil); left < 20*time.Second {
+			t.Errorf("the pause is %v — the fixture is not the case", left)
+		}
+		cp.mu.Unlock()
+		time.Sleep(5 * time.Second)      // …and an ask due inside it
+		woke := cp.slotAvailableChannel()
+		cp.release(ten[0].slot, ten[0].creds, ten[0].addr)
+		if isClosed(woke) {
+			t.Fatal("the parked were woken into the pause")
+		}
+	})
+}
+
+// What another process left in the cache is not this one's last use: a path change
+// benches nothing for it once its clock is out.
+func TestAPathChangeIsNotAboutAnotherProcessesSeats(t *testing.T) {
+	inFakeTime(t, "cookie, UDP", func(t *testing.T) {
+		cookieTestMode(t)
+		cp := startPool(t, 1, askFile{mode: credCacheModeCookie, leg: "udp", age: 610 * time.Second, relays: []string{relayA}}.write(t), false)
+		time.Sleep(time.Second)
+		_, l, _ := asked(cp, 0) // a lease out: the change looks at the relay
+		cp.release(l.slot, l.creds, l.addr)
+		cp.mu.Lock()
+		cp.relayUsedAt[relayA] = cp.born.Add(-610 * time.Second) // …that came to nothing
+		cp.histPtrLocked(0, relayA).lastUsedAt = time.Time{}
+		cp.mu.Unlock()
+		cp.MarkInUseSlotsForPathChange()
+		cp.mu.Lock()
+		defer cp.mu.Unlock()
+		if left := time.Until(cp.markLocked(0, relayA)); left > 0 {
+			t.Fatalf("benched %v for seats another process held eleven minutes ago", left)
+		}
+	})
+}
+
+// The relay keeps a deallocated seat for one second more, and a 486 met inside it
+// is that second and not saturation — the account's seat, whichever credential
+// gave it back and whichever asks.
+func TestTheRelaysSecondIsTheAccounts(t *testing.T) {
+	for _, tcp := range []bool{true, false} {
+		for _, renewed := range []bool{false, true} {
+			inFakeTime(t, fmt.Sprintf("tcp=%v, renewed=%v", tcp, renewed), func(t *testing.T) {
+				cookieTestMode(t)
+				cp := holdPool(t, 1, "", tcp)
+				old := seatTen(t, cp, 0, relayA, "old")
+				cp.noteAllocatedAt(0, old, relayA, time.Now(), 0)
+				if renewed {
+					renew(cp, relayA)
+				}
+				cp.releaseGivenBack(0, old, relayA, time.Now())
+				time.Sleep(1250 * time.Millisecond)
+				a, l, h := asked(cp, 30)
+				if a != relayA {
+					t.Fatal("the seat given back is not handed out")
+				}
+				begun := time.Now()
+				time.Sleep(40 * time.Millisecond)
+				if left := cp.markSaturatedAt(l.slot, l.creds, l.addr, begun, h); left != 0 {
+					t.Fatalf("a 486 %v behind the give-back benches for %v", 1290*time.Millisecond, left)
+				}
+			})
+		}
+	}
+}
+
+// A path change behind sessions that ended a moment before it: over UDP, where
+// nothing notes an acceptance, as over TCP.
+func TestAPathChangeSeesALastUseOnARenewedCredential(t *testing.T) {
+	for _, tcp := range []bool{true, false} {
+		for _, renewed := range []bool{false, true} {
+			inFakeTime(t, fmt.Sprintf("tcp=%v, renewed=%v", tcp, renewed), func(t *testing.T) {
+				cookieTestMode(t)
+				cp := holdPool(t, 1, "", tcp)
+				time.Sleep(time.Second) // (the sessions are this process's)
+				old := seatTen(t, cp, 0, relayA, "old")
+				cp.noteAllocatedAt(0, old, relayA, time.Now(), 0)
+				if renewed {
+					renew(cp, relayA)
+				}
+				for i := 0; i < connsPerSlot; i++ {
+					cp.release(0, old, relayA)
+				}
+				time.Sleep(4 * time.Second)
+				cp.MarkInUseSlotsForPathChange()
+				cp.mu.Lock()
+				left := time.Until(cp.markLocked(0, relayA))
+				cp.mu.Unlock()
+				want := map[bool]time.Duration{true: 126 * time.Second, false: 626 * time.Second}[tcp]
+				if !near(left, want) {
+					t.Fatalf("the seats of sessions that ended 4 s before the change are held %v, want %v", left, want)
+				}
+			})
+		}
+	}
+}
+
+// Whose seat a late acceptance is: the lease's it was made on — of that
+// credential, on that relay. Another lease out there is not it.
+func TestALateAcceptanceIsItsOwnLeases(t *testing.T) {
+	for _, c := range []struct {
+		name                   string
+		renewed, oldOut, name0 bool // name0: the acceptance names no relay
+		newOut                 bool
+		want                   time.Duration
+	}{
+		{"its lease out", true, true, false, false, 185 * time.Second},
+		{"its lease over, none out", true, false, false, false, 0},
+		{"its lease over, a new one out and not answered", true, false, false, true, 0},
+		{"its lease out, no relay named", true, true, true, false, 185 * time.Second},
+		{"its lease over, no relay named, a new one out", true, false, true, true, 0},
+		{"no renewal, its lease over", false, false, false, false, 0},
+	} {
+		inFakeTime(t, c.name, func(t *testing.T) {
+			cookieTestMode(t)
+			path := askFile{mode: credCacheModeCookie, leg: "tcp", age: 400 * time.Second, relays: []string{relayA}}.write(t)
+			cp := startPool(t, 1, path, true)
+			_, l, h := asked(cp, 0)
+			if l.creds == nil {
+				t.Fatal("no seat")
+			}
+			if c.renewed {
+				renew(cp, relayA)
+			}
+			if !c.oldOut {
+				cp.release(l.slot, l.creds, l.addr)
+			}
+			var n askLease
+			if c.newOut {
+				_, n, _ = asked(cp, 1)
+			}
+			if c.name0 {
+				cp.noteAllocated(l.slot, l.creds)
+			} else {
+				cp.noteAllocatedAt(l.slot, l.creds, l.addr, time.Now(), h)
+			}
+			if c.oldOut {
+				cp.release(l.slot, l.creds, l.addr)
+			}
+			if c.newOut {
+				cp.release(n.slot, n.creds, n.addr)
+			}
+			if !c.oldOut && !c.newOut { // and the next refused lease's end is no use either
+				_, n, _ = asked(cp, 1)
+				cp.release(n.slot, n.creds, n.addr)
+			}
+			if left := saveAndRestart(t, cp, path); !near(left, c.want) {
+				t.Fatalf("the next pool waits %v, want %v", left, c.want)
+			}
+		})
+	}
+}
+
+// A 486 for an Allocate made on the old credential, heard behind the renewal: the
+// relay's word about the account's seats there. It ends the ask it answers, and
+// its point is spent; and past every window it is the account's quota.
+func TestARefusalBehindTheRenewalIsTheAccounts(t *testing.T) {
+	inFakeTime(t, "an ask", func(t *testing.T) {
+		cookieTestMode(t)
+		cp := startPool(t, 1, askFile{mode: credCacheModeCookie, leg: "tcp", age: 40 * time.Second, relays: []string{relayA}}.write(t), true)
+		_, l, h := asked(cp, 0)
+		renew(cp, relayA)
+		if left := cp.markSaturatedAt(l.slot, l.creds, l.addr, time.Now(), h); left > 151*time.Second {
+			t.Fatalf("a refused ask benches for %v", left)
+		}
+		cp.release(l.slot, l.creds, l.addr)
+		if a, _, _ := asked(cp, 1); a != "" {
+			t.Fatal("asked again at once: the point is not spent")
+		}
+		time.Sleep(10100 * time.Millisecond)
+		if a, _, _ := asked(cp, 1); a == "" {
+			t.Fatal("not asked at the next point: the refused ask's claim stands")
+		}
+	})
+	inFakeTime(t, "a quota", func(t *testing.T) {
+		cookieTestMode(t)
+		cp := holdPool(t, 1, "", true)
+		old := seatTen(t, cp, 0, relayA, "old")
+		renew(cp, relayA)
+		if left := cp.markSaturatedAt(0, old, relayA, time.Now(), 0); left < time.Minute {
+			t.Fatalf("the account's quota on the relay benches the renewed credential there for %v", left)
+		}
+	})
+	inFakeTime(t, "renewed onto another relay", func(t *testing.T) {
+		cookieTestMode(t)
+		cp := holdPool(t, 1, "", true)
+		old := seatTen(t, cp, 0, relayA, "old")
+		renew(cp, relayB)
+		cp.markSaturatedAt(0, old, relayA, time.Now(), 0)
+		if a, _, _ := asked(cp, 30); a != relayB {
+			t.Fatal("a refusal on the old relay benched the new one")
+		}
+		cp.mu.Lock()
+		left := time.Until(cp.relayQuarantineUntilLocked(relayA))
+		cp.mu.Unlock()
+		if left < time.Minute {
+			t.Fatalf("a credential placed on the old relay would wait %v: the refusal there is forgotten", left)
+		}
+		// …and it is no evidence that the relay refuses fresh credentials.
+		for i := 0; i < quotaRefusalTrip; i++ {
+			cp.markSaturatedAt(0, old, relayA, time.Now(), 0)
+		}
+		cp.mu.Lock()
+		_, paused := cp.mintPausedLocked(time.Now())
+		cp.mu.Unlock()
+		if paused {
+			t.Fatal("the breaker was told of the old credential's refusals")
+		}
+	})
+}
+
+// The refusal breaker stops the minting when the relay refuses identities it has
+// never accepted. A renewed credential is no such identity: the account's sessions
+// run on that relay.
+func TestTheBreakerKnowsTheAccountBehindARenewedCredential(t *testing.T) {
+	for _, tcp := range []bool{true, false} {
+		inFakeTime(t, fmt.Sprintf("tcp=%v", tcp), func(t *testing.T) {
+			cookieTestMode(t)
+			cp := holdPool(t, 1, "", tcp)
+			old := seatTen(t, cp, 0, relayA, "old")
+			for i := 0; i < 8; i++ {
+				cp.noteAllocatedAt(0, old, relayA, time.Now(), 0)
+			}
+			for i := 0; i < quotaRefusalTrip; i++ {
+				cp.release(0, old, relayA)
+			}
+			renew(cp, relayA)
+			var refused []func()
+			for i := 0; i < quotaRefusalTrip; i++ {
+				a, l, h := asked(cp, 30+i)
+				if a != relayA {
+					t.Fatal("no seat on the renewed credential")
+				}
+				refused = append(refused, func() { cp.markSaturatedAt(l.slot, l.creds, l.addr, time.Now(), h) }) // …another device of the account has them
+			}
+			for _, f := range refused {
+				f()
+			}
+			cp.mu.Lock()
+			_, paused := cp.mintPausedLocked(time.Now())
+			cp.mu.Unlock()
+			if paused {
+				t.Fatal("the breaker took the account's quota for a relay that refuses fresh credentials")
+			}
+		})
+	}
+}

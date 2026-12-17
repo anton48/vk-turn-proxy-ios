@@ -3251,21 +3251,26 @@ func (cp *credPool) release(slot int, creds *TURNCreds, addr string) {
 	//      slot would wake 10 parked conns just to have them re-park.
 	//   3. Not VK-saturated on that relay — get()'s Phase 1 explicitly
 	//      skips a benched relay even when fresh and below cap.
+	//
+	// …or, with 2 and 3 not holding, an ask of the relay may be handed there
+	// (handsOutOnLocked): under a bar that is the one way a seat is given.
 	var slotBecomesUsable bool
-	if on {
-		slotBecomesUsable = seatsBefore == cp.capOnLocked(addr) &&
-			cp.freshOnLocked(slot, addr) &&
-			!now.Before(cp.markLocked(slot, addr))
-	} else {
+	if !on {
 		slotBecomesUsable = cp.pool[slot].active == cp.capLocked(slot) &&
 			cp.isFreshLocked(slot) &&
 			!now.Before(cp.pool[slot].saturatedUntil)
 	}
+	counted := cp.pool[slot].active > 0
 	if held {
 		cp.histPtrLocked(slot, addr).lastUsedAt = now // the last seat on this relay given back
 	}
 	if cp.pool[slot].active > 0 {
 		cp.pool[slot].active--
+	}
+	if on { // behind the count's change: an ask asks for the room
+		slotBecomesUsable = seatsBefore == cp.capOnLocked(addr) && cp.handsOutOnLocked(slot, addr, now)
+	}
+	if counted {
 		if !on {
 			cp.pool[slot].lastUsedAt = now // a seat whose relay is not known: the entry's own history, every relay's
 		}
@@ -3447,7 +3452,16 @@ func (cp *credPool) markSaturatedAt(slot int, creds *TURNCreds, addr string, sta
 			slot, cp.health.pathChangedAt.Sub(start).Round(10*time.Millisecond))
 		return 0
 	}
-	if !cp.holdsLocked(slot, creds) {
+	// The 486 is the RELAY's — the credential's seats there, its clock there
+	// (relayhist.go): a refusal names no relay only from a caller that does
+	// not know it, and is then read against the entry's own history.
+	if addr == "" && creds != nil {
+		addr = cp.oneRelayWithSeatsLocked(leaseKeyOf(slot, creds)) // a caller that does not know: where the seats are
+	}
+	// A credential renewed while the relay's answer was on its way: in cookie mode
+	// the account's seats all the same (relayseats.go).
+	holds := cp.holdsLocked(slot, creds)
+	if !holds && !cp.accountsRefusalLocked(slot, creds, addr) {
 		cp.noteStaleQuotaRefusalLocked()
 		log.Printf("credpool: a 486 on slot %d names a credential the slot no longer holds — nothing is marked and the breaker's freshness test does not see it (the slot was refilled or emptied since that lease)", slot)
 		return 0
@@ -3458,19 +3472,13 @@ func (cp *credPool) markSaturatedAt(slot int, creds *TURNCreds, addr string, sta
 	// second more — and not saturation: nothing is marked, the breaker's
 	// freshness test does not see it, a zero cooldown tells the caller so
 	// (seatcool.go).
-	if over, ok := cp.relaysSecondLocked(slot, creds, time.Now()); ok {
+	if over, ok := cp.relaysSecondLocked(slot, creds, addr, time.Now()); ok {
 		cp.noteRelaysSecondLocked(slot, over, time.Now())
 		cp.pathAskClaimEndsLocked(slot, addr, over, hand) // if that was an ask of the relay (pathask.go): it is over, and its point is not spent
 		return 0
 	}
 
-	// The 486 is the RELAY's — the credential's seats there, its clock there
-	// (relayhist.go): a refusal names no relay only from a caller that does
-	// not know it, and is then read against the entry's own history.
 	entry := cp.pool[slot]
-	if addr == "" {
-		addr = cp.oneRelayWithSeatsLocked(leaseKeyOf(slot, creds)) // a caller that does not know: where the seats are
-	}
 	// A 486 on seats a path change ended, inside that change's window over a
 	// TCP relay leg, is the relay not having let them go yet — not saturation:
 	// a short bench, and the breaker's freshness test does not see it
@@ -3485,7 +3493,11 @@ func (cp *credPool) markSaturatedAt(slot int, creds *TURNCreds, addr string, sta
 	}
 	// The relay-refusal breaker hears of every 486 here, native and csqtt
 	// alike, before the slot's own cooldown is chosen — quotabreaker.go.
-	cp.noteQuotaRefusalLocked(slot, time.Now())
+	if holds {
+		cp.noteQuotaRefusalLocked(slot, time.Now())
+	} else {
+		cp.quota.refusals++ // …of the credential before: no evidence of the one that sits there now
+	}
 	age := time.Since(hist.lastUsedAt)
 	hasRecentLastUsed := !hist.lastUsedAt.IsZero() && age < activeAllocationsWindow
 
@@ -3640,7 +3652,7 @@ func (cp *credPool) MarkInUseSlotsForPathChange() {
 				continue
 			}
 			h := cp.histLocked(slot, relay)
-			if cp.mode == credCacheModeCookie && given[relay] && cp.relayUsedAt[relay].After(h.lastUsedAt) {
+			if u := cp.relayUsedAt[relay]; cp.mode == credCacheModeCookie && u.After(cp.born) && u.After(h.lastUsedAt) {
 				h.lastUsedAt = cp.relayUsedAt[relay] // …by a session of a credential renewed under it (relayseats.go)
 			}
 			// Seats the relay has GIVEN since the last path change are

@@ -515,7 +515,7 @@ func TestARefusalInsideTheRelaysSecondEndsTheAskAndSpendsNoPoint(t *testing.T) {
 		cp.gaveBackAt = map[leaseKey]time.Time{}
 	}
 	cp.gaveBackAt[leaseKeyOf(slot, creds)] = time.Now() // a seat of this credential was given back a moment ago
-	_, second := cp.relaysSecondLocked(slot, creds, time.Now())
+	_, second := cp.relaysSecondLocked(slot, creds, cp.dialNowLocked(slot), time.Now())
 	cp.mu.Unlock()
 	if !second {
 		t.Fatal("the precondition: a 486 now reads as the relay's second")
@@ -897,7 +897,7 @@ func TestA486IsJudgedAndHandledUnderOneLock(t *testing.T) {
 	if strings.Contains(at, "cp.markSaturated(") || strings.Contains(at, "cp.mu.Unlock()\n\tcp.mu.Lock()") {
 		t.Fatal("markSaturatedAt hands the 486 on to a function that takes the lock anew — a path change fits between the two")
 	}
-	for _, step := range []string{"cp.holdsLocked(slot, creds)", "cp.relaysSecondLocked(slot, creds, time.Now())", "cp.notLetGoYetLocked(slot, addr, now)", "cp.noteQuotaRefusalLocked(slot, time.Now())"} {
+	for _, step := range []string{"cp.holdsLocked(slot, creds)", "cp.relaysSecondLocked(slot, creds, addr, time.Now())", "cp.notLetGoYetLocked(slot, addr, now)", "cp.noteQuotaRefusalLocked(slot, time.Now())"} {
 		if i := strings.Index(at, step); i < judge {
 			t.Fatalf("markSaturatedAt: %q at %d is not behind the old-network check (%d) in the same function", step, i, judge)
 		}

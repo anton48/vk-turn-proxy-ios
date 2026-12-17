@@ -146,7 +146,7 @@ func TestA486BehindOurOwnGiveBackIsTheRelaysSecond(t *testing.T) {
 		var mints atomic.Int32
 		cp, creds := fullSlot0(t, &mints)
 		cp.mu.Lock()
-		cp.noteGiveBackLocked(0, creds, time.Now()) // the note alone — no seat cooling here, so that the wake below can only be this rule's own
+		cp.noteGiveBackLocked(0, creds, "", time.Now()) // the note alone — no seat cooling here, so that the wake below can only be this rule's own
 		cp.mu.Unlock()
 		wake := cp.slotAvailableChannel()
 		if cd := cp.markSaturated(0, creds, ""); cd != 0 {
@@ -187,7 +187,7 @@ func TestA486BehindOurOwnGiveBackIsTheRelaysSecond(t *testing.T) {
 		cp, creds := fullSlot0(t, &mints)
 		other := &TURNCreds{Username: fmt.Sprintf("%d:other", time.Now().Add(8*time.Hour).Unix()), Password: "p"}
 		cp.mu.Lock()
-		cp.noteGiveBackLocked(0, other, time.Now())
+		cp.noteGiveBackLocked(0, other, "", time.Now())
 		cp.mu.Unlock()
 		if cd := cp.markSaturated(0, creds, ""); cd == 0 {
 			t.Error("a give-back of ANOTHER identity was taken for this one's: the quota is per identity")
@@ -197,7 +197,7 @@ func TestA486BehindOurOwnGiveBackIsTheRelaysSecond(t *testing.T) {
 		var mints atomic.Int32
 		cp, creds := fullSlot0(t, &mints)
 		cp.mu.Lock()
-		cp.noteGiveBackLocked(1, creds, time.Now())
+		cp.noteGiveBackLocked(1, creds, "", time.Now())
 		cp.mu.Unlock()
 		if cd := cp.markSaturated(0, creds, ""); cd == 0 {
 			t.Error("a give-back on ANOTHER slot was taken for this one's")
@@ -209,9 +209,9 @@ func TestA486BehindOurOwnGiveBackIsTheRelaysSecond(t *testing.T) {
 		gone := &TURNCreds{Username: fmt.Sprintf("%d:gone", time.Now().Add(8*time.Hour).Unix()), Password: "p"}
 		now := time.Now()
 		cp.mu.Lock()
-		cp.noteGiveBackLocked(3, gone, now.Add(-2*time.Minute))
-		cp.noteGiveBackLocked(0, creds, now)
-		cp.noteGiveBackLocked(0, creds, now.Add(-300*time.Millisecond)) // an older one, heard of later — a leg left behind
+		cp.noteGiveBackLocked(3, gone, "", now.Add(-2*time.Minute))
+		cp.noteGiveBackLocked(0, creds, "", now)
+		cp.noteGiveBackLocked(0, creds, "", now.Add(-300*time.Millisecond)) // an older one, heard of later — a leg left behind
 		_, kept := cp.gaveBackAt[leaseKeyOf(3, gone)]
 		at := cp.gaveBackAt[leaseKeyOf(0, creds)]
 		cp.mu.Unlock()

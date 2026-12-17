@@ -395,24 +395,6 @@ func (cp *credPool) relayStampsForFileLocked(now time.Time) map[string]time.Time
 	return stamps
 }
 
-// noteRelaySeatedLocked: the relay accepted an allocation on slot's credential.
-// Cookie mode over TCP (noteSeatHeldLocked): the end of the last lease there
-// reads it and takes it down (relayLeaseEndedLocked). Caller holds cp.mu;
-// relay "": not named — the one the slot dials.
-func (cp *credPool) noteRelaySeatedLocked(slot int, relay string) {
-	if relay == "" {
-		c := cp.candidatesLocked(slot)
-		if len(c) != 1 {
-			return
-		}
-		relay = c[0]
-	}
-	if cp.relaySeated == nil {
-		cp.relaySeated = map[string]bool{}
-	}
-	cp.relaySeated[relay] = true
-}
-
 // relayClockLocked is the cookie relay clock: until when a credential placed
 // on relay must wait — the seats of leases that ended may still be held
 // (relayClockHold behind the last such end), or a 486 inside a path change's
