@@ -166,10 +166,18 @@ func TestAVKAnswerThatMarksARelayEndsItsSessions(t *testing.T) {
 	got := make(chan string, 4)
 	underLock := make(chan bool, 4)
 	cp.onRelayMarked = func(addr string, stamp uint64) {
-		if cp.mu.TryLock() {
-			cp.mu.Unlock()
+		// Asked by waiting, not by TryLock: the goroutine that fires the hook starts
+		// while its caller still holds the lock, and may be here before it lets go.
+		free := make(chan struct{})
+		go func() {
+			cp.mu.Lock()
+			cp.mu.Unlock() //nolint:staticcheck // the lock can be had: that is all that is asked
+			close(free)
+		}()
+		select {
+		case <-free:
 			underLock <- false
-		} else {
+		case <-time.After(time.Second):
 			underLock <- true
 		}
 		got <- addr
