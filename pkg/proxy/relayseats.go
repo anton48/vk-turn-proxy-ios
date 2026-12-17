@@ -147,21 +147,33 @@ func (cp *credPool) relayBarLocked(relay string) time.Time {
 
 // refusedSinceFilledLocked: slot's credential is benched on relay at `now` by
 // something that came BEHIND its placement — a mark of its own, or (cookie mode) a
-// refusal of the account's there heard since, whatever lease it was for. What a mint
-// asks before it replaces a credential nobody holds: each is replaced once for the
-// bar that hit it. 🚫 Not markLocked, which tells of the relay's bar whoever came
-// under it: the slot of a fixed TURN override entry gets the SAME relay with every
-// mint, read as benched again, and was minted into until the bootstrap's attempts
-// were spent — the slots VK would have named other relays for never had their turn
-// (a review of 4a7a02f). Asked by the saturation count too: what is placed under a
-// standing bar is pending, and the bootstrap does not wait a bench out for it.
-// Caller holds cp.mu.
+// refusal of the account's there heard since, whatever lease it was for. What the
+// saturation count asks: a credential placed under a standing bar is pending, and
+// the bootstrap does not wait a bench out for it. Caller holds cp.mu.
 func (cp *credPool) refusedSinceFilledLocked(slot int, relay string, now time.Time) bool {
 	if !now.Before(cp.markLocked(slot, relay)) {
 		return false
 	}
 	return now.Before(cp.histLocked(slot, relay).saturatedUntil) ||
 		(cp.mode == credCacheModeCookie && cp.relayRefusedAt[relay].After(cp.pool[slot].ts))
+}
+
+// mintMayHelpLocked: slot's credential is barred on relay at `now`, and no mint has
+// answered that bar yet — VK may name another relay. What a mint asks before it
+// replaces a credential nobody holds: each slot gets ONE for a bar. So: one refused
+// since it was placed; and one this pool did not mint — read from the cache file, or
+// a seed — under a bar that outlived the process it came from with it (a review of
+// ff9e70e: both relays refused, forty seconds later a start on the file asked VK for
+// nothing and was given up at 210 s, with two free relays to be named).
+//
+// 🚫 Not markLocked alone, which tells of the relay's bar whoever came under it: the
+// slot of a fixed TURN override entry gets the SAME relay with every mint, read as
+// benched again, and was minted into until the bootstrap's attempts were spent — the
+// slots VK would have named other relays for never had their turn (a review of
+// 4a7a02f). Caller holds cp.mu.
+func (cp *credPool) mintMayHelpLocked(slot int, relay string, now time.Time) bool {
+	return cp.refusedSinceFilledLocked(slot, relay, now) ||
+		(!cp.pool[slot].minted && now.Before(cp.markLocked(slot, relay)))
 }
 
 // barredUntilLocked: the end of the bars on slot's seats on relay that have no

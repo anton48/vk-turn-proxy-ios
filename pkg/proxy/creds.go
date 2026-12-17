@@ -876,6 +876,12 @@ type credPoolEntry struct {
 	// fetch path for this slot and fall back instead of duplicating work.
 	fetching bool
 
+	// minted: this pool's own mint brought the credential — VK was asked for
+	// this slot in this process. Not so for one read from the cache file, nor
+	// for a seed and what it was placed with: a bar that stands on their relay
+	// has had no mint for an answer yet (mintMayHelpLocked).
+	minted bool
+
 	// gen is the claim stamp of the fetch that owns this slot. A fetch
 	// (tryFill, get()'s Phase 2) takes a fresh value from cp.nextGen when it
 	// sets `fetching` (claimForFetchLocked) and presents it again before
@@ -2709,13 +2715,13 @@ func (cp *credPool) mintTargetLocked(connIdx, ownSlot int) int {
 		// bench is read on the relay THIS connection would dial (the marks are
 		// the relay's): a slot free on a silent relay ahead of the cursor's is
 		// no use to it, and judged by that relay it was no target either (the
-		// stands, 2026-11-01). 🚫 Benched since it was FILLED, not "barred now":
-		// a credential placed under a bar that stood already is what the last
-		// replacement brought, and the next brings no better (refusedSinceFilledLocked).
+		// stands, 2026-11-01). 🚫 Not "barred now": what a mint brought under a
+		// bar that stood already is the answer to that bar, and the next mint
+		// brings no better (mintMayHelpLocked).
 		for _, slot := range candidatesOrdered() {
 			e := cp.pool[slot]
 			blocked := e.creds != nil && !cp.health.hasCandidate(cp.candidatesLocked(slot)) // every relay it names is marked: a fresh mint may bring others
-			benched := e.creds != nil && cp.refusedSinceFilledLocked(slot, cp.peekAddrLocked(slot, connIdx), now)
+			benched := e.creds != nil && cp.mintMayHelpLocked(slot, cp.peekAddrLocked(slot, connIdx), now)
 			if e.creds != nil && (benched || blocked) && e.active == 0 && !e.fetching && !now.Before(e.cooldownUntil) {
 				target = slot
 				break
@@ -2995,7 +3001,7 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr strin
 			// credential is what earns a 486 — so the credential is kept and we
 			// park: those holders' releases announce the room.
 			held := cp.outstandingLocked(target, creds)
-			cp.placeLocked(target, credPoolEntry{addr: addr, addrs: cp.candidatesForSlot(target, creds), creds: creds, ts: time.Now(), active: held, gen: gen})
+			cp.placeLocked(target, credPoolEntry{addr: addr, addrs: cp.candidatesForSlot(target, creds), creds: creds, ts: time.Now(), minted: true, active: held, gen: gen})
 			cp.noteVKAnsweredLocked(fetchStart)
 			if !cp.noteMintLocked(target) {
 				wake := cp.slotAvailableCh
@@ -4001,7 +4007,7 @@ func (cp *credPool) tryFill(slot int, allowCaptchaBlock bool, abortIfAvailableGT
 		// credential): 0 for a new identity — the old identity's sessions are
 		// counted under THEIR key and their releases never reach this entry —
 		// and the previous holders when the same credential is issued again.
-		cp.placeLocked(slot, credPoolEntry{addr: addr, addrs: cp.candidatesForSlot(slot, creds), creds: creds, ts: time.Now(), active: cp.outstandingLocked(slot, creds), gen: gen})
+		cp.placeLocked(slot, credPoolEntry{addr: addr, addrs: cp.candidatesForSlot(slot, creds), creds: creds, ts: time.Now(), minted: true, active: cp.outstandingLocked(slot, creds), gen: gen})
 		cp.noteVKAnsweredLocked(fetchStart)
 		_ = cp.noteMintLocked(slot)
 		filled := cp.countFreshLocked()
@@ -4082,7 +4088,7 @@ func (cp *credPool) placeIntoEmptySlotLocked(addr string, creds *TURNCreds, acti
 	for i := range cp.pool {
 		if cp.pool[i].creds == nil && !cp.pool[i].fetching {
 			cp.nextGen++
-			cp.placeLocked(i, credPoolEntry{addr: addr, addrs: cp.candidatesForSlot(i, creds), creds: creds, ts: time.Now(), active: cp.outstandingLocked(i, creds), gen: cp.nextGen})
+			cp.placeLocked(i, credPoolEntry{addr: addr, addrs: cp.candidatesForSlot(i, creds), creds: creds, ts: time.Now(), minted: true, active: cp.outstandingLocked(i, creds), gen: cp.nextGen})
 			for n := 0; n < active; n++ {
 				cp.seatLocked(i, cp.dialNowLocked(i)) // the caller's own seat(s) — `active` of them
 			}

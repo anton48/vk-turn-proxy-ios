@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -38,6 +39,14 @@ func bootOverRefusals(t *testing.T, tcp bool, named map[int][]string, refused ma
 		cp.placeLocked(slot, credPoolEntry{addr: addr, addrs: cp.candidatesForSlot(slot, creds), creds: creds, ts: time.Now()})
 	}
 	cp.mu.Unlock()
+	met, at, up = bootTo(cp, ctx, cancel, refused)
+	return filled, met, at, up
+}
+
+// bootTo runs the bootstrap's loop on cp to its first session — a relay of
+// `refused` answers 486 — or to its giving up; at most a quarter of an hour.
+// met: the slots whose credential was refused. The pool's context has ended then.
+func bootTo(cp *credPool, ctx context.Context, cancel func(), refused map[string]bool) (met []int, at time.Duration, up bool) {
 	start := time.Now()
 	seated := make(chan struct{})
 	_, done := bootstrapUnderTest(cp, ctx, func(p *Proxy) error {
@@ -70,7 +79,7 @@ func bootOverRefusals(t *testing.T, tcp bool, named map[int][]string, refused ma
 	if !ended {
 		<-done
 	}
-	return filled, met, at, up
+	return met, at, up
 }
 
 func TestTheBootstrapReplacesEveryRefusedCredentialOnce(t *testing.T) {
@@ -182,5 +191,145 @@ func TestACredentialBarredByALateRefusalIsReplacedOnce(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// restartOverRefusals: every relay of the pool refuses; the pool saves its cache
+// and ends, and the next process starts on the file 40 s later — with the seed the
+// last one had, or none. VK names the new process's mints `named` (by slot, mint
+// after mint; nil: the minter is down); `refused` goes on refusing.
+func restartOverRefusals(t *testing.T, tcp, seeded bool, relays []string, named map[int][]string, refused map[string]bool) (filled, met []int, at time.Duration, up bool) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "creds-pool.json")
+	ctx, cancel := context.WithCancel(context.Background())
+	cp := newCredPool(ctx, len(relays), 2*time.Minute, path, nil, withControlTCP(tcp))
+	creds := func(i int, tag, relay string) *TURNCreds {
+		return &TURNCreds{Username: futureUser(fmt.Sprint(tag, "-", i)), Password: "p", Address: relay, Addresses: []string{relay}}
+	}
+	var all []*TURNCreds
+	for i, relay := range relays {
+		c := creds(i, "before", relay)
+		all = append(all, c)
+		cp.mu.Lock()
+		cp.placeLocked(i, credPoolEntry{addr: relay, addrs: []string{relay}, creds: c, ts: time.Now()})
+		cp.seatLocked(i, relay)
+		cp.mu.Unlock()
+		cp.markSaturatedAt(i, c, relay, time.Now(), 0)
+		cp.release(i, c, relay)
+	}
+	cancel()
+	<-cp.saverDone
+	time.Sleep(40 * time.Second)
+
+	ctx, cancel = context.WithCancel(context.Background())
+	n := map[int]int{}
+	next := newCredPool(ctx, len(relays), 2*time.Minute, path, func(_ bool, slot int) (string, *TURNCreds, error) {
+		filled = append(filled, slot)
+		list := named[slot]
+		if len(list) == 0 {
+			return "", nil, errors.New("the minter is down")
+		}
+		relay := list[min(n[slot], len(list)-1)]
+		n[slot]++
+		return relay, creds(slot, fmt.Sprint("mint-", n[slot]), relay), nil
+	}, withControlTCP(tcp))
+	if seeded {
+		next.seedSlot(0, relays[0], all[0])
+	}
+	met, at, up = bootTo(next, ctx, cancel, refused)
+	<-next.saverDone
+	return filled, met, at, up
+}
+
+// A refusal outlives the process in the cache file, and the credentials read from
+// it have had no replacement for it yet: each is owed ONE. VK may name other relays
+// by now — and a start that did not ask was given up at 210 s with two of them free.
+func TestAStartOnRefusedRelaysAsksVKOnceASlot(t *testing.T) {
+	old := []string{relayA, relayB, relayC, relayF}
+	for _, tcp := range []bool{true, false} {
+		for _, seeded := range []bool{true, false} {
+			inFakeTime(t, fmt.Sprintf("tcp=%v, seeded=%v", tcp, seeded), func(t *testing.T) {
+				cookieTestMode(t)
+				cases, worst := 0, time.Duration(0)
+				for size := 2; size <= 4; size += 2 { // one call link, or two
+					for bits := 0; bits < 1<<size; bits++ { // which slots VK names a relay that does not refuse
+						named := map[int][]string{}
+						for i := 0; i < size; i++ {
+							named[i] = []string{old[i]}
+							if bits&(1<<i) != 0 {
+								named[i] = []string{fmt.Sprintf("203.0.113.%d:19302", 100+i)}
+							}
+						}
+						refused := map[string]bool{}
+						for _, r := range old[:size] {
+							refused[r] = true
+						}
+						filled, met, at, up := restartOverRefusals(t, tcp, seeded, old[:size], named, refused)
+						what := fmt.Sprintf("%d slots, VK names a free relay to the slots of %0*b: up=%v %v behind the start, minted into %v, refused on %v", size, size, bits, up, at.Round(10*time.Millisecond), filled, met)
+						if up != (bits != 0) || up && at > 65*time.Second || // (a mint that brought a barred relay costs the bootstrap a backoff: the fourth slot's turn comes at the 60th second)
+							!up && at > 5*time.Minute {
+							t.Error(what)
+						}
+						seen := map[int]bool{}
+						for _, s := range filled {
+							if seen[s] {
+								t.Error("a slot minted into twice: ", what)
+								break
+							}
+							seen[s] = true
+						}
+						if len(met) > 0 {
+							t.Error("a refused relay was dialled under its bar: ", what)
+						}
+						worst = max(worst, at*time.Duration(min(bits, 1)))
+						cases++
+					}
+				}
+				filled, _, at, up := restartOverRefusals(t, tcp, seeded, old[:2], nil, nil)
+				if up || at > 5*time.Minute {
+					t.Errorf("the minter down: up=%v %v behind the start, tried %v", up, at, filled)
+				}
+				t.Logf("%d starts, the latest up at %v; the minter down: given up at %v, tried %v", cases, worst.Round(time.Second), at.Round(time.Second), filled)
+			})
+		}
+	}
+}
+
+// Whoever made the mint — the grower's fill as well as a connection's own: what it
+// brought under the bar is the answer to it.
+func TestAGrowersMintAnswersTheBarToo(t *testing.T) {
+	for _, tcp := range []bool{true, false} {
+		inFakeTime(t, fmt.Sprintf("tcp=%v", tcp), func(t *testing.T) {
+			cookieTestMode(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			mints := 0
+			cp := newCredPool(ctx, 1, 2*time.Minute, "", func(bool, int) (string, *TURNCreds, error) {
+				mints++
+				return relayA, &TURNCreds{Username: futureUser(fmt.Sprint("minted-", mints)), Password: "p", Address: relayA, Addresses: []string{relayA}}, nil
+			}, withControlTCP(tcp))
+			old := &TURNCreds{Username: futureUser("old"), Password: "p", Address: relayA, Addresses: []string{relayA}}
+			cp.mu.Lock()
+			cp.placeLocked(0, credPoolEntry{addr: relayA, addrs: []string{relayA}, creds: old, ts: time.Now()})
+			cp.seatLocked(0, relayA)
+			cp.mu.Unlock()
+			cp.markSaturatedAt(0, old, relayA, time.Now(), 0)
+			cp.release(0, old, relayA)
+			time.Sleep(time.Second)
+			cp.mu.Lock()
+			cp.pool[0] = credPoolEntry{} // (the relay answered 401 since: the grower fills what is empty or near its expiry)
+			cp.mu.Unlock()
+			if !cp.tryFill(0, false, 0) || mints != 1 {
+				t.Fatalf("the grower's fill: %d mints", mints)
+			}
+			for conn := 0; conn < 3; conn++ {
+				if a, _, _ := asked(cp, conn); a != "" {
+					t.Fatal("a seat on the refused relay")
+				}
+			}
+			if mints != 1 {
+				t.Errorf("%d mints for one refusal, want the grower's alone", mints)
+			}
+		})
 	}
 }

@@ -266,7 +266,7 @@ func TestAnAcceptanceBehindTheRenewalHoldsTheSeat(t *testing.T) {
 func renew(cp *credPool, again string) {
 	fresh := &TURNCreds{Username: futureUser("renewed"), Password: "p", Address: again, Addresses: []string{again}}
 	cp.mu.Lock()
-	cp.placeLocked(0, credPoolEntry{addr: again, addrs: []string{again}, creds: fresh, ts: time.Now()})
+	cp.placeLocked(0, credPoolEntry{addr: again, addrs: []string{again}, creds: fresh, ts: time.Now(), minted: true})
 	cp.mu.Unlock()
 }
 
