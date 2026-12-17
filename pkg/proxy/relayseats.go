@@ -19,7 +19,10 @@ import "time"
 //   - a path change held nothing for the sessions it ended there;
 //   - a 486 inside the relay's second behind an old session's give-back was
 //     read as saturation, and one heard for an old session's Allocate as
-//     nobody's (a review of 3db7e26).
+//     nobody's (a review of 3db7e26);
+//   - an answer was judged by the slot its lease was taken in, which may serve
+//     ANOTHER relay by then, or none: a quota refusal benched that slot and not
+//     the one serving the relay now (a review of 197ab64).
 //
 // So in cookie mode the leases are counted by the RELAY they were handed out
 // for, over every credential they were taken on (credPool.seats keeps both).
@@ -27,6 +30,9 @@ import "time"
 // noted under their owner: the relay here, the credential in anonymous mode.
 // What belongs to a CREDENTIAL stays with it: its expiry, a 401, and which
 // lease an answer belongs to (seats, by slot and credential and relay).
+// 🚫 And what is asked of the seats — are they barred, would one be handed out —
+// is asked of the slot that serves the relay NOW (servingLocked), a bar on the
+// relay being read where it is asked for (relayBarLocked), not copied to a slot.
 
 // seatsOnRelayLocked: the leases out on relay, on whatever credential. Caller
 // holds cp.mu.
@@ -75,27 +81,90 @@ func (cp *credPool) relayLeaseEndedLocked(relay string, at time.Time) {
 	if cp.seatsOnRelayLocked(relay) > 0 {
 		return
 	}
-	if cp.controlTCP {
-		if !cp.relaySeated[relay] {
-			return
-		}
-		delete(cp.relaySeated, relay)
+	held := cp.relaySeated[relay]
+	delete(cp.relaySeated, relay)
+	if cp.controlTCP && !held {
+		return
 	}
 	if at.After(cp.relayUsedAt[relay]) {
 		cp.relayUsedAt[relay] = at
 	}
 }
 
-// relayGotRoomLocked (cookie mode): a lease of a credential its slot no longer
-// holds has ended on relay, which was at its cap — is there a slot now that a
-// parked connection could take that seat through? Caller holds cp.mu.
-func (cp *credPool) relayGotRoomLocked(relay string, now time.Time) bool {
-	for slot := range cp.pool {
-		if cp.pool[slot].creds != nil && cp.dialNowLocked(slot) == relay && cp.handsOutOnLocked(slot, relay, now) {
+// servingLocked: the slots a seat on relay is handed out through now. Anonymous
+// mode: slot itself — its credential's seats are nobody else's. Cookie mode:
+// whichever slots dial that relay, one as a rule and not always the one a lease
+// or an answer names: a renewal may have put another relay there, and this one
+// into another slot. Caller holds cp.mu.
+func (cp *credPool) servingLocked(slot int, relay string) []int {
+	if cp.mode != credCacheModeCookie || relay == "" {
+		return []int{slot}
+	}
+	var out []int
+	for i := range cp.pool {
+		if cp.pool[i].creds != nil && cp.dialNowLocked(i) == relay {
+			out = append(out, i)
+		}
+	}
+	return out
+}
+
+// seatFreedLocked: a lease taken in slot has ended on relay, which was at its cap
+// — would a parked connection be handed that seat at `now`? Asked of handsOutOnLocked,
+// the hand-out's own answer. If NOT YET — under a bar a seat is given as an ask of the
+// relay, and the next may have to wait out the relay's second behind a close that
+// came after this lease's — the pool's wake is armed for that moment: with the
+// relay full there was none to arm, and the end of the next lease is no news of
+// room (a review of 197ab64: two seats given back half a second apart, and the
+// parked slept two minutes beside both). Caller holds cp.mu.
+func (cp *credPool) seatFreedLocked(slot int, relay string, now time.Time) bool {
+	for _, i := range cp.servingLocked(slot, relay) {
+		if cp.handsOutOnLocked(i, relay, now) {
 			return true
 		}
 	}
+	cp.armPathAskWakeLocked(now)
 	return false
+}
+
+// relayBarLocked (cookie mode): until when the account's seats on relay are barred
+// by its REFUSALS — a quota's cooldown (quotaUntil, over either transport) or the
+// step inside a window (relayBenchUntil, TCP). Read by whoever asks of a bench
+// (markLocked) and whoever announces its end (barredUntilLocked): the slot that
+// serves the relay when the refusal is heard need not be the one it was made in,
+// and the one that will may not be filled yet. (In anonymous mode neither map holds
+// anything under a relay's name: a refusal there is the credential's.) Zero: no such
+// bar. Caller holds cp.mu.
+func (cp *credPool) relayBarLocked(relay string) time.Time {
+	if cp.override.unlimited(relay) {
+		return time.Time{}
+	}
+	if q := cp.quotaUntil[relay]; q.After(cp.relayBenchUntil[relay]) {
+		return q
+	}
+	return cp.relayBenchUntil[relay]
+}
+
+// barredUntilLocked: the end of the bars on slot's seats on relay that have no
+// timer of their own: the relay's clock, and its refusals' (a credential's own
+// bench has one — applySaturationLocked). Caller holds cp.mu.
+func (cp *credPool) barredUntilLocked(slot int, relay string) time.Time {
+	until := cp.clockLocked(slot, relay)
+	if bar := cp.relayBarLocked(relay); bar.After(until) {
+		return bar
+	}
+	return until
+}
+
+// lastUseOnLocked: when slot's seats on relay were last given back — in cookie
+// mode by any session of the account in this process, whatever credential it ran
+// on. Caller holds cp.mu.
+func (cp *credPool) lastUseOnLocked(slot int, relay string) time.Time {
+	at := cp.histLocked(slot, relay).lastUsedAt
+	if u := cp.relayUsedAt[relay]; cp.mode == credCacheModeCookie && u.After(cp.born) && u.After(at) {
+		return u
+	}
+	return at
 }
 
 // giveBackKeyLocked: whose seats a give-back's note is about (seatcool.go) — the
@@ -109,10 +178,10 @@ func (cp *credPool) giveBackKeyLocked(slot int, creds *TURNCreds, relay string) 
 }
 
 // accountsRefusalLocked (cookie mode): the relay refused an Allocate made on a
-// credential slot held before the one it holds now. It is the relay's word about
-// the ACCOUNT's seats there all the same — it answers the ask it was made for,
-// and a quota is benched and told in the file — whichever relay the slot dials
-// by now: what is noted is noted of that relay. Caller holds cp.mu.
-func (cp *credPool) accountsRefusalLocked(slot int, creds *TURNCreds, relay string) bool {
-	return cp.mode == credCacheModeCookie && creds != nil && creds.Username != "" && relay != "" && cp.pool[slot].creds != nil
+// credential its slot no longer holds. It is the relay's word about the ACCOUNT's
+// seats there all the same — it answers the ask it was made for, and a quota bars
+// the relay and is told in the file — whatever the slot holds by now: another
+// credential, another relay's, or nothing. Caller holds cp.mu.
+func (cp *credPool) accountsRefusalLocked(creds *TURNCreds, relay string) bool {
+	return cp.mode == credCacheModeCookie && creds != nil && creds.Username != "" && relay != ""
 }

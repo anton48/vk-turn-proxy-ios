@@ -205,20 +205,25 @@ func (cp *credPool) voidAsksOutLocked() {
 // hold, the file's clock, the step behind a refused ask (tcpNotLetGoStep, which
 // may outlive both) — and with the moment computed of one of them the next ask
 // was due and nobody was told (a review of 5f39dcf; the step was found by
-// TestNobodySleepsThroughASeatOfAStart). Caller holds cp.mu.
+// TestNobodySleepsThroughASeatOfAStart). Asked of the slot that serves the relay
+// now (servingLocked) — the one the answer names may dial another, whose clock
+// says nothing of these seats. Caller holds cp.mu.
 func (cp *credPool) seatsBarredLocked(slot int, relay string, now time.Time) bool {
-	return now.Before(cp.clockLocked(slot, relay)) || now.Before(cp.markLocked(slot, relay))
+	for _, i := range cp.servingLocked(slot, relay) {
+		if now.Before(cp.clockLocked(i, relay)) || now.Before(cp.markLocked(i, relay)) {
+			return true
+		}
+	}
+	return false
 }
 
-// askCauseLocked: what barred slot's seats on relay, for the lines about a
+// askCauseLocked: what barred creds' seats on relay, for the lines about a
 // refusal there. Caller holds cp.mu.
-func (cp *credPool) askCauseLocked(slot int, relay string) string {
-	if slot >= 0 && slot < len(cp.pool) && cp.pool[slot].creds != nil {
-		if st := cp.pathAsks[cp.seatsKeyLocked(slot, cp.pool[slot].creds.Username, relay)]; st != nil && !st.stamp.IsZero() {
-			return "the cache file's stamp"
-		} else if st == nil && cp.health.pathChangedAt.IsZero() {
-			return "the cache file's stamp" // its clock is out and only the window is left: no path has changed since the start
-		}
+func (cp *credPool) askCauseLocked(slot int, creds *TURNCreds, relay string) string {
+	if st := cp.pathAsks[cp.seatsKeyLocked(slot, creds.Username, relay)]; st != nil && !st.stamp.IsZero() {
+		return "the cache file's stamp"
+	} else if st == nil && cp.health.pathChangedAt.IsZero() {
+		return "the cache file's stamp" // its clock is out and only the window is left: no path has changed since the start
 	}
 	return "a path change"
 }
@@ -338,10 +343,12 @@ func (cp *credPool) seatWasHeldLocked(slot int, creds *TURNCreds, relay string) 
 // — and of nothing else: not whether the slot holds the credential still (it may
 // have been renewed under the lease), nor whether some lease is out there (it may
 // be another's, not answered yet). An acceptance heard when its own lease is over
-// holds nothing (a review of 3db7e26). Over TCP alone: over UDP nobody asks, and
-// nobody would take the record down. Caller holds cp.mu.
+// holds nothing (a review of 3db7e26). Over UDP in cookie mode alone, for the
+// refusal breaker (noteQuotaRefusalLocked: has the relay accepted the account);
+// in anonymous mode nobody asks there, and nobody would take the record down.
+// Caller holds cp.mu.
 func (cp *credPool) noteSeatHeldLocked(slot int, creds *TURNCreds, relay string) {
-	if !cp.controlTCP {
+	if !cp.controlTCP && cp.mode != credCacheModeCookie {
 		return
 	}
 	for r, n := range cp.seats[leaseKeyOf(slot, creds)] {

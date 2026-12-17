@@ -1282,12 +1282,14 @@ type credPool struct {
 	// accepted an Allocate since the last path change: CONFIRMED USE, taken by
 	// the next change (pathask.go). No window, no ask state needed.
 	seatsGiven map[string]bool
-	// quotaUntil (TCP): seats → the end of a REAL 486's cooldown on them, kept
-	// apart from the marks so that an ask can tell it from the path's hold.
+	// quotaUntil: seats → the end of a REAL 486's cooldown on them, kept apart
+	// from the marks so that an ask can tell it from the path's hold — and in
+	// cookie mode, over either transport, the relay's bar itself (relayBarLocked).
 	quotaUntil map[string]time.Time
 	// relayBenchUntil (cookie mode, TCP): relay → the bench a 486 inside that
 	// window left; relaySeated: relay → an allocation was accepted there since
-	// its clock last moved (tcphold.go).
+	// its clock last moved (tcphold.go; in cookie mode over UDP too, for the
+	// refusal breaker).
 	relayBenchUntil map[string]time.Time
 	relaySeated     map[string]bool
 	// askSeats (TCP): how many of the leases out on (slot, credential) on a relay
@@ -3035,7 +3037,7 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr strin
 				cp.saveToDisk()
 				return "", nil, -1, 0, park
 			}
-			if until := cp.clockLocked(got, dial); time.Now().Before(until) {
+			if until := cp.barredUntilLocked(got, dial); time.Now().Before(until) {
 				wait := time.Until(until).Round(time.Second)
 				cp.armHealthWakeLocked(until)
 				wake := cp.slotAvailableCh
@@ -3223,7 +3225,7 @@ func (cp *credPool) release(slot int, creds *TURNCreds, addr string) {
 		cp.relayLeaseEndedLocked(addr, now)
 	}
 	if !holds {
-		roomNow := on && cp.mode == credCacheModeCookie && seatsBefore == cp.capOnLocked(addr) && cp.relayGotRoomLocked(addr, now)
+		roomNow := on && cp.mode == credCacheModeCookie && seatsBefore == cp.capOnLocked(addr) && cp.seatFreedLocked(slot, addr, now)
 		refilled := cp.pool[slot].creds != nil
 		live := cp.liveLeasesLocked()
 		cp.mu.Unlock()
@@ -3253,7 +3255,8 @@ func (cp *credPool) release(slot int, creds *TURNCreds, addr string) {
 	//      skips a benched relay even when fresh and below cap.
 	//
 	// …or, with 2 and 3 not holding, an ask of the relay may be handed there
-	// (handsOutOnLocked): under a bar that is the one way a seat is given.
+	// (handsOutOnLocked): under a bar that is the one way a seat is given. One
+	// that is due LATER has the pool's wake armed for it (seatFreedLocked).
 	var slotBecomesUsable bool
 	if !on {
 		slotBecomesUsable = cp.pool[slot].active == cp.capLocked(slot) &&
@@ -3268,7 +3271,7 @@ func (cp *credPool) release(slot int, creds *TURNCreds, addr string) {
 		cp.pool[slot].active--
 	}
 	if on { // behind the count's change: an ask asks for the room
-		slotBecomesUsable = seatsBefore == cp.capOnLocked(addr) && cp.handsOutOnLocked(slot, addr, now)
+		slotBecomesUsable = seatsBefore == cp.capOnLocked(addr) && cp.seatFreedLocked(slot, addr, now)
 	}
 	if counted {
 		if !on {
@@ -3279,7 +3282,7 @@ func (cp *credPool) release(slot int, creds *TURNCreds, addr string) {
 				// The last seat of a slot whose relay the TURN override list
 				// dropped (cookie mode): the slot may take a free entry now.
 				cp.rebindOverrideSlotsLocked("the last lease on the dropped relay ended")
-				slotBecomesUsable = cp.usableLocked(slot) && !now.Before(cp.markLocked(slot, cp.dialNowLocked(slot)))
+				slotBecomesUsable = cp.hasRelayLocked(slot) && cp.seatFreedLocked(slot, cp.dialNowLocked(slot), now)
 			}
 		}
 	}
@@ -3461,7 +3464,7 @@ func (cp *credPool) markSaturatedAt(slot int, creds *TURNCreds, addr string, sta
 	// A credential renewed while the relay's answer was on its way: in cookie mode
 	// the account's seats all the same (relayseats.go).
 	holds := cp.holdsLocked(slot, creds)
-	if !holds && !cp.accountsRefusalLocked(slot, creds, addr) {
+	if !holds && !cp.accountsRefusalLocked(creds, addr) {
 		cp.noteStaleQuotaRefusalLocked()
 		log.Printf("credpool: a 486 on slot %d names a credential the slot no longer holds — nothing is marked and the breaker's freshness test does not see it (the slot was refilled or emptied since that lease)", slot)
 		return 0
@@ -3474,7 +3477,7 @@ func (cp *credPool) markSaturatedAt(slot int, creds *TURNCreds, addr string, sta
 	// (seatcool.go).
 	if over, ok := cp.relaysSecondLocked(slot, creds, addr, time.Now()); ok {
 		cp.noteRelaysSecondLocked(slot, over, time.Now())
-		cp.pathAskClaimEndsLocked(slot, addr, over, hand) // if that was an ask of the relay (pathask.go): it is over, and its point is not spent
+		cp.pathAskClaimEndsLocked(slot, creds, addr, over, hand) // if that was an ask of the relay (pathask.go): it is over, and its point is not spent
 		return 0
 	}
 
@@ -3484,11 +3487,13 @@ func (cp *credPool) markSaturatedAt(slot int, creds *TURNCreds, addr string, sta
 	// a short bench, and the breaker's freshness test does not see it
 	// (tcphold.go).
 	if now := time.Now(); cp.notLetGoYetLocked(slot, addr, now) {
-		return cp.noteNotLetGoLocked(slot, addr, now, hand)
+		return cp.noteNotLetGoLocked(slot, creds, addr, now, hand)
 	}
-	hist := cp.histLocked(slot, addr)
+	lastUsedAt := cp.lastUseOnLocked(slot, addr)
 	active := entry.active
-	if addr != "" {
+	if !holds {
+		active = cp.seatsOnRelayLocked(addr) // the account's, whatever the slot holds by now
+	} else if addr != "" {
 		active = cp.seatsOnLocked(slot, addr)
 	}
 	// The relay-refusal breaker hears of every 486 here, native and csqtt
@@ -3498,8 +3503,8 @@ func (cp *credPool) markSaturatedAt(slot int, creds *TURNCreds, addr string, sta
 	} else {
 		cp.quota.refusals++ // …of the credential before: no evidence of the one that sits there now
 	}
-	age := time.Since(hist.lastUsedAt)
-	hasRecentLastUsed := !hist.lastUsedAt.IsZero() && age < activeAllocationsWindow
+	age := time.Since(lastUsedAt)
+	hasRecentLastUsed := !lastUsedAt.IsZero() && age < activeAllocationsWindow
 
 	cooldown := vkSaturationCooldown
 	reason := "ghost-likely (no active conns and lastUsedAt not in active window)"
@@ -3511,10 +3516,25 @@ func (cp *credPool) markSaturatedAt(slot int, creds *TURNCreds, addr string, sta
 		reason = fmt.Sprintf("active-recent (lastUsedAt %s ago)", age.Round(time.Second))
 	}
 
-	cp.applySaturationLocked(slot, addr, cooldown, reason)
+	cp.benchSeatsLocked(slot, creds, addr, cooldown, reason)
 	cp.noteRelayRefusedLocked(slot, addr, time.Now(), cooldown) // cookie mode over TCP: the cooldown is the relay's too (tcphold.go)
 	cp.noteQuotaCooldownLocked(slot, creds, addr, time.Now().Add(cooldown)) // and no ask of the relay overcomes it: kept apart from the mark (pathask.go)
 	return cooldown
+}
+
+// benchSeatsLocked: a 486 benches creds' seats on relay for cooldown — on the
+// entry that holds creds (applySaturationLocked). In cookie mode the slot may
+// hold another credential by now, or none: the relay's own bar is all there is
+// then (relayBarLocked — noted by the caller beside this), and its end, which
+// has no timer, is announced by the pool's wake. Caller holds cp.mu.
+func (cp *credPool) benchSeatsLocked(slot int, creds *TURNCreds, relay string, cooldown time.Duration, reason string) {
+	if cp.holdsLocked(slot, creds) {
+		cp.applySaturationLocked(slot, relay, cooldown, reason)
+		return
+	}
+	log.Printf("credpool: relay %s barred for %s — %s (a 486 on a credential slot %d no longer holds: the account's seats there, whichever slot serves it)",
+		relay, cooldown.Round(time.Second), reason, slot)
+	cp.armHealthWakeLocked(time.Now().Add(cooldown))
 }
 
 // applySaturationLocked is the inner state-mutation step shared by
@@ -3652,9 +3672,7 @@ func (cp *credPool) MarkInUseSlotsForPathChange() {
 				continue
 			}
 			h := cp.histLocked(slot, relay)
-			if u := cp.relayUsedAt[relay]; cp.mode == credCacheModeCookie && u.After(cp.born) && u.After(h.lastUsedAt) {
-				h.lastUsedAt = cp.relayUsedAt[relay] // …by a session of a credential renewed under it (relayseats.go)
-			}
+			h.lastUsedAt = cp.lastUseOnLocked(slot, relay) // …by a session of a credential renewed under it too (relayseats.go)
 			// Seats the relay has GIVEN since the last path change are
 			// allocations of the network that has just gone, and they are
 			// benched — a hold, a window and asks of their own — WHATEVER stands

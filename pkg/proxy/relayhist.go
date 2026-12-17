@@ -245,7 +245,8 @@ func (cp *credPool) seedClockLocked(slot int, creds *TURNCreds, hist relayHist, 
 }
 
 // markLocked: until when the credential in slot is benched ON relay (a 486
-// from it, a path change's smart-pause over the seats held there). A relay
+// from it, a path change's smart-pause over the seats held there) — in cookie
+// mode by a 486 of the account's on ANY credential (relayBarLocked). A relay
 // without a quota is never benched. Zero: not benched. Caller holds cp.mu.
 func (cp *credPool) markLocked(slot int, relay string) time.Time {
 	if slot < 0 || slot >= len(cp.pool) {
@@ -254,7 +255,11 @@ func (cp *credPool) markLocked(slot int, relay string) time.Time {
 	if relay != "" && cp.override.unlimited(relay) {
 		return time.Time{}
 	}
-	return cp.histLocked(slot, relay).saturatedUntil
+	mark := cp.histLocked(slot, relay).saturatedUntil
+	if bar := cp.relayBarLocked(relay); bar.After(mark) {
+		return bar
+	}
+	return mark
 }
 
 // capOnLocked is how many connections a credential may seat ON relay: the

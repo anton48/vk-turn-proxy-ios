@@ -337,7 +337,7 @@ func TestASeatGivenBackInAPathEventsPauseWakesNobody(t *testing.T) {
 			t.Errorf("the pause is %v — the fixture is not the case", left)
 		}
 		cp.mu.Unlock()
-		time.Sleep(5 * time.Second)      // …and an ask due inside it
+		time.Sleep(5 * time.Second) // …and an ask due inside it
 		woke := cp.slotAvailableChannel()
 		cp.release(ten[0].slot, ten[0].creds, ten[0].addr)
 		if isClosed(woke) {

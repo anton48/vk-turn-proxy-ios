@@ -364,16 +364,13 @@ func (cp *credPool) pathAskAcceptedLocked(slot int, creds *TURNCreds, relay stri
 	return true
 }
 
-// pathAskRefusedLocked: a 486 inside a path change's window on slot's seats at
+// pathAskRefusedLocked: a 486 inside a path change's window on creds' seats at
 // relay, for an Allocate made on the hand-out stamped hand. The state is no
 // longer open, the ask points that have passed are spent, the claim of the
 // ask it answers is over (answered), and the refusal's moment is kept (an
 // Allocate that began before it opens nothing). Caller holds cp.mu.
-func (cp *credPool) pathAskRefusedLocked(slot int, relay string, now time.Time, hand uint64) {
-	if slot < 0 || slot >= len(cp.pool) || cp.pool[slot].creds == nil || len(cp.pathAsks) == 0 {
-		return
-	}
-	st := cp.pathAsks[cp.seatsKeyLocked(slot, cp.pool[slot].creds.Username, relay)]
+func (cp *credPool) pathAskRefusedLocked(slot int, creds *TURNCreds, relay string, now time.Time, hand uint64) {
+	st := cp.pathAsks[cp.seatsKeyLocked(slot, creds.Username, relay)]
 	if st == nil {
 		return
 	}
@@ -388,18 +385,15 @@ func (cp *credPool) pathAskRefusedLocked(slot int, relay string, now time.Time, 
 	cp.armPathAskWakeLocked(now)
 }
 
-// pathAskClaimEndsLocked: a 486 on slot's seats at relay that says nothing of
+// pathAskClaimEndsLocked: a 486 on creds' seats at relay that says nothing of
 // the old seats — it came inside the relay's second behind a seat this side
 // gave back (seatcool.go), which is refused whatever the old seats are. If an
 // ask was out there, its point is NOT spent and its claim is cut to the end of
 // that second (`over`): the next hand-out that parks behind it asks again. Seen on a stand: read as an answer never given, such
 // a refusal left the claim standing its twenty seconds and the ten-second
 // point was asked at the twenty-second. Caller holds cp.mu.
-func (cp *credPool) pathAskClaimEndsLocked(slot int, relay string, over time.Time, hand uint64) {
-	if slot < 0 || slot >= len(cp.pool) || cp.pool[slot].creds == nil || len(cp.pathAsks) == 0 {
-		return
-	}
-	if st := cp.pathAsks[cp.seatsKeyLocked(slot, cp.pool[slot].creds.Username, relay)]; st != nil && !st.outUntil.IsZero() && (hand == 0 || hand == st.outHand) { // the ask that is out, not an earlier one answered late
+func (cp *credPool) pathAskClaimEndsLocked(slot int, creds *TURNCreds, relay string, over time.Time, hand uint64) {
+	if st := cp.pathAsks[cp.seatsKeyLocked(slot, creds.Username, relay)]; st != nil && !st.outUntil.IsZero() && (hand == 0 || hand == st.outHand) { // the ask that is out, not an earlier one answered late
 		// `over` is where the pool stops COUNTING the given-back seat; a 486
 		// on the credential goes on being read as the relay's second to
 		// seatLagGrace behind the give-back. The claim stands to there — cut
@@ -441,8 +435,9 @@ func (cp *credPool) takeSeatsGivenLocked() map[string]bool {
 // noteQuotaCooldownLocked: a 486 that IS saturation benched slot's credential
 // on relay until `until` — kept for those seats apart from whatever mark
 // stands on them, so that an ask of the relay can tell it from the path's
-// hold (askPeekLocked — its one reader; over UDP nobody asks). creds is the
-// credential the slot holds (markSaturatedAt has checked). Caller holds cp.mu.
+// hold (askReadyAtLocked), and — cookie mode — so that it bars the relay for
+// whichever slot serves it (relayBarLocked). creds is the credential the refused
+// Allocate was made on. Caller holds cp.mu.
 func (cp *credPool) noteQuotaCooldownLocked(slot int, creds *TURNCreds, relay string, until time.Time) {
 	now := time.Now()
 	for k, t := range cp.quotaUntil {

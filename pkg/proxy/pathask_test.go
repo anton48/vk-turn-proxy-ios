@@ -90,6 +90,12 @@ func rewind(cp *credPool, d time.Duration) {
 	back(&cp.health.pathChangedAt) // an Allocate is judged against it
 	cp.born = cp.born.Add(-d)      // the stamps stay this process's own (a stamp from before the pool's birth reads as a cache file's)
 	cp.pauseAcquireUntil = time.Time{}
+	if at := cp.healthWakeAt.Add(-d); cp.healthTimer != nil && cp.healthTimer.Stop() { // the pool's wake: given by then, or that much nearer
+		cp.healthTimer, cp.healthWakeAt = nil, time.Time{}
+		if time.Now().Before(at) {
+			cp.armHealthWakeLocked(at)
+		}
+	}
 }
 
 func askOf(cp *credPool, key string) pathAsk {

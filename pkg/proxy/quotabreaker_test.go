@@ -420,7 +420,7 @@ func TestTheBreakerHooksSitOnEveryMintPath(t *testing.T) {
 			from += i + len(step)
 		}
 	}
-	inOrder("func (cp *credPool) markSaturatedAt(", "entry := cp.pool[slot]", "cp.noteQuotaRefusalLocked(slot, time.Now())", "cp.applySaturationLocked(slot, addr, cooldown, reason)")
+	inOrder("func (cp *credPool) markSaturatedAt(", "entry := cp.pool[slot]", "cp.noteQuotaRefusalLocked(slot, time.Now())", "cp.benchSeatsLocked(slot, creds, addr, cooldown, reason)")
 	inOrder("func (cp *credPool) handOut(", "cp.mintPausedLocked(time.Now()); paused {", "wake := cp.slotAvailableCh", "cp.mu.Unlock()", "minting paused", "Phase 2 cold-start cap")
 	inOrder("func (cp *credPool) tryFill(", "cp.mintPausedLocked(time.Now()); paused {", "cp.mu.Unlock()", "return false", "gen := cp.claimForFetchLocked(slot)")
 	if strings.Count(c, "cp.noteQuotaRefusalLocked(") != 1 {

@@ -183,8 +183,8 @@ func (cp *credPool) noteQuotaRefusalLocked(slot int, now time.Time) {
 	if e.allocated > 0 {
 		return // this identity has been accepted before: its quota, not the relay's refusal
 	}
-	if relay := cp.dialNowLocked(slot); cp.mode == credCacheModeCookie && cp.seatsOnRelayLocked(relay) > cp.seats[leaseKeyOf(slot, e.creds)][relay] {
-		return // a credential renewed under the account's sessions there (relayseats.go): no identity the relay has never seen
+	if cp.mode == credCacheModeCookie && cp.relaySeated[cp.dialNowLocked(slot)] {
+		return // a credential renewed under the account's sessions there (relayseats.go): no identity the relay has never ACCEPTED — 🚫 not «some lease is out there»: one whose Allocate is under way is no word of the relay's
 	}
 	q.fresh = keepSince(append(q.fresh, now), now.Add(-quotaRefusalWindow))
 	if len(q.fresh) < quotaRefusalTrip || now.Before(q.pausedUntil) {

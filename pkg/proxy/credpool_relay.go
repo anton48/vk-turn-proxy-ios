@@ -867,16 +867,16 @@ func (cp *credPool) armMintPauseWakeLocked(asked time.Time) {
 	cp.armHealthWakeLocked(next) // the zero time: no pause running, nothing armed
 }
 
-// armClockWakeLocked arms the wake for the NEAREST end of a relay clock that
-// was still running at `asked`, over every slot, on the relay connIdx would
-// dial. A clock out since then is armed for at once (armHealthWakeLocked's
+// armClockWakeLocked arms the wake for the NEAREST end of a relay clock — or of
+// a bar the relay's refusals left (barredUntilLocked) — that was still running
+// at `asked`, over every slot, on the relay connIdx would dial. A clock out since then is armed for at once (armHealthWakeLocked's
 // millisecond); one out BEFORE `asked` was no reason for the park. The timer
 // keeps the earliest moment asked for; whoever is woken and parks again arms
 // the next. Caller holds cp.mu.
 func (cp *credPool) armClockWakeLocked(connIdx int, asked time.Time) {
 	var next time.Time
 	for slot := range cp.pool {
-		until := cp.clockLocked(slot, cp.peekAddrLocked(slot, connIdx))
+		until := cp.barredUntilLocked(slot, cp.peekAddrLocked(slot, connIdx))
 		if until.After(asked) && (next.IsZero() || until.Before(next)) {
 			next = until
 		}
@@ -1043,8 +1043,9 @@ func (cp *credPool) quarantinedRelays() []string {
 	// the bench and no lease that ever ended: both sets of keys are asked.
 	seen := map[string]bool{}
 	var out []string
+	now := time.Now()
 	add := func(relay string) {
-		if !seen[relay] && !cp.relayQuarantineUntilLocked(relay).IsZero() {
+		if !seen[relay] && (!cp.relayQuarantineUntilLocked(relay).IsZero() || now.Before(cp.relayBarLocked(relay))) {
 			seen[relay] = true
 			out = append(out, relay)
 		}
@@ -1053,6 +1054,9 @@ func (cp *credPool) quarantinedRelays() []string {
 		add(relay)
 	}
 	for relay := range cp.relayBenchUntil {
+		add(relay)
+	}
+	for relay := range cp.quotaUntil { // over UDP a refusal benches no relay, and moves no clock while other sessions run there
 		add(relay)
 	}
 	sort.Strings(out)

@@ -1074,6 +1074,11 @@ func sleptThrough(t *testing.T, f askFile, script string, changes []time.Duratio
 			held = held[1:]
 			if at%(2*full) == 0 {
 				cp.releaseGivenBack(l.slot, l.creds, l.addr, time.Now())
+				if len(held) > 0 { // …and another one behind it, inside the relay's second
+					l := held[0]
+					held = held[1:]
+					time.AfterFunc(500*time.Millisecond, func() { cp.releaseGivenBack(l.slot, l.creds, l.addr, time.Now()) })
+				}
 			} else {
 				cp.release(l.slot, l.creds, l.addr)
 			}

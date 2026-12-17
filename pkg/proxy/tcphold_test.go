@@ -693,10 +693,24 @@ func TestARelayBenchedOnItsFirstAllocationIsQuarantinedForTheMinter(t *testing.T
 			t.Fatalf("the relays the minter is told to avoid: %q — want the refused one alone", got)
 		}
 	})
+	t.Run("the step inside a window, no quota's cooldown", func(t *testing.T) {
+		cp := holdPool(t, 6, "", true)
+		creds := seatTen(t, cp, 0, relayA, "step-alone")
+		cp.mu.Lock()
+		cp.relayAssumedUntil = map[string]time.Time{relayA: time.Now().Add(tcpLostPathWindow)}
+		cp.mu.Unlock()
+		if left := cp.markSaturated(0, creds, relayA); left != tcpNotLetGoStep {
+			t.Fatalf("the precondition: the refusal answered %s, want the step", left)
+		}
+		if got := list(cp); got != relayA {
+			t.Fatalf("the relays the minter is told to avoid: %q — want the one benched for the step", got)
+		}
+	})
 	t.Run("a bench that has run out", func(t *testing.T) {
 		cp := refusedFirst(t)
 		cp.mu.Lock()
 		cp.relayBenchUntil[relayA] = time.Now().Add(-time.Second)
+		cp.quotaUntil[relayA] = time.Now().Add(-time.Second)
 		cp.mu.Unlock()
 		if got := list(cp); got != "" {
 			t.Fatalf("the relays the minter is told to avoid: %q — want none, the bench is over", got)
