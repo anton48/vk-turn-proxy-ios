@@ -68,7 +68,8 @@ func TestAClientsDatagramsReachTheWireClockBothWays(t *testing.T) {
 	srv := newFakeServer(t, "wire-pw")
 	c, _, got := startClient(t, srv, 2, KeysWrap)
 	eventually(t, "both streams ready", func() bool { return c.Stats().Ready == 2 })
-	if first := c.WireQuiet(); first.Out == 0 || first.In == 0 || first.Span <= 0 || first.Span > 30*time.Second {
+	first := c.WireQuiet()
+	if first.Out == 0 || first.In == 0 || first.Span <= 0 || first.Span > 30*time.Second {
 		t.Fatalf("the set-up's own stretch %+v: the asks and the server's answers of two streams are datagrams too, and the measure began with the client — moments ago", first)
 	}
 	const n = 20
@@ -82,8 +83,10 @@ func TestAClientsDatagramsReachTheWireClockBothWays(t *testing.T) {
 	if q.Out < n || q.In < n {
 		t.Fatalf("after %d packets out and their echoes: %+v — want at least %d each way", n, q, n)
 	}
-	if q.Span <= 0 || q.Longest > q.Span || q.Longest >= QuietFloor {
-		t.Fatalf("the take %+v: the longest stretch is inside the span, and a busy stretch of this length has no quiet one", q)
+	// A stretch belongs, whole, to the take it ENDS in: the first one here may
+	// have begun in the take before — never before that one's own beginning.
+	if q.Span <= 0 || q.Longest > first.Span+q.Span || q.Longest >= QuietFloor {
+		t.Fatalf("the take %+v: the longest stretch lies inside this take and the one before it, and a busy stretch of this length has no quiet one", q)
 	}
 	if again := c.WireQuiet(); again.Out >= n || again.In >= n {
 		t.Fatalf("the take behind it %+v still carries the %d datagrams of the one before: a take starts the next measure", again, n)
