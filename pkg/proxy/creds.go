@@ -1269,6 +1269,9 @@ type credPool struct {
 	// first connection, alone until it succeeds (beginBootstrap). While one
 	// is, a due peer recovery check stands back (peerRecoveryChoiceLocked).
 	bootstraps int
+	// bootSeq numbers them (beginBootstrap): what a peer probe's reservation
+	// made for the bootstrap's connection names (peerProbeClaimedLocked).
+	bootSeq uint64
 
 	// Cumulative valid handshake deadlines and corroborated peer-path failures.
 	peerTimeouts uint64
@@ -2804,6 +2807,14 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr strin
 		wake := cp.slotAvailableCh
 		cp.mu.Unlock()
 		return "", nil, -1, 0, &poolParkError{msg: fmt.Sprintf("credpool: paused for path-change settle, %s remaining", remaining), wake: wake}
+	}
+
+	// The peer probe's alternate under an assumed bar (relayhandshake.go): an
+	// ask of that relay, AHEAD of the ordinary pick — which would seat this
+	// connection once more on the relay whose handshake has just timed out.
+	if addr, creds, slot, hand, ok := cp.handOutPeerProbeAskLocked(connIdx, time.Now()); ok {
+		cp.mu.Unlock()
+		return addr, creds, slot, hand, nil
 	}
 
 	// ownSlot is the slot this conn would prefer to live on, by

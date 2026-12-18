@@ -20,6 +20,7 @@ type relayHandshakeProbe struct {
 	slot, conn         int
 	pending            bool
 	claimedUntil       time.Time
+	boot               uint64 // the pool's bootstrap number (bootSeq) when it was planned: made under a bootstrap, the claim stands while THAT bootstrap lasts (peerProbeClaimedLocked)
 	next               time.Time
 	retries            int
 }
@@ -124,19 +125,101 @@ func (cp *credPool) planPeerProbeLocked(connIdx int, relay string) {
 	if probe.primary == "" {
 		probe.primary = relay
 	}
-	if probe.primary != relay || now.Before(probe.next) || probe.pending && now.Before(probe.claimedUntil) {
+	if probe.primary != relay || now.Before(probe.next) || cp.peerProbeClaimedLocked() {
 		return
 	}
-	for slot := 0; slot < cp.size && slot < len(cp.pool); slot++ {
-		for _, candidate := range cp.candidatesLocked(slot) {
-			if candidate == relay || probe.alternate != "" && candidate != probe.alternate || !cp.peerRelayReadyLocked(slot, candidate) {
-				continue
+	// A relay that is READY first; else one that an ASSUMED clock bars and an
+	// ask may be made of (peerRelayAskLocked).
+	for _, byAsk := range []bool{false, true} {
+		for slot := 0; slot < cp.size && slot < len(cp.pool); slot++ {
+			for _, candidate := range cp.candidatesLocked(slot) {
+				if candidate == relay || probe.alternate != "" && candidate != probe.alternate {
+					continue
+				}
+				if byAsk && cp.peerRelayAskLocked(slot, candidate, time.Now()) == nil || !byAsk && !cp.peerRelayReadyLocked(slot, candidate) {
+					continue
+				}
+				probe.alternate, probe.slot, probe.conn = candidate, slot, connIdx
+				probe.pending, probe.claimedUntil, probe.boot = true, now.Add(relayProbeClaim), cp.bootSeq
+				return
 			}
-			probe.alternate, probe.slot, probe.conn = candidate, slot, connIdx
-			probe.pending, probe.claimedUntil = true, now.Add(relayProbeClaim)
-			return
 		}
 	}
+}
+
+// peerRelayAskLocked: the ask of the relay by which an alternate that is NOT
+// ready may still be explored — a relay barred by an ASSUMED clock alone (a
+// path change's hold, the cache file's stamp of a use: pathask.go, fileask.go)
+// whose next ask is due and has none out. nil: no such ask. A relay marked
+// unreachable is asked nothing by askOnLocked's own rule.
+//
+// 🚫 Without it a start that is ALONE could not get off a relay that never
+// carries the handshake (a field log, 2026-12-18; cookie mode, one call): the
+// relay everything had run on stood under the file's stamp of the stop, the
+// dead one — not used lately — was the only relay free, so conn 0 was SEATED
+// on it (no park, hence no ask), nobody was up to witness it, and "ready" was
+// asked of the alternate: the dead relay seven times, the start given up, or
+// up when the stamp ran out — minutes on, past the app's own two.
+// Caller holds cp.mu.
+func (cp *credPool) peerRelayAskLocked(slot int, relay string, now time.Time) *pathAsk {
+	if cp.configuredOffLocked(slot) {
+		return nil
+	}
+	return cp.askOnLocked(slot, relay, now)
+}
+
+// peerProbeClaimedLocked: an alternate is reserved for the probe's connection
+// and the reservation stands — for relayProbeClaim, and, planned for the
+// bootstrap's connection, for as long as that bootstrap lasts: conn 0 is
+// alone and comes back at its next attempt, 10 to 60 s behind the failure
+// that planned it — a claim of 45 s had run out before the bootstrap's sixth
+// and seventh attempts (waits of 50 and 60 s), and each of them dialled the
+// relay that had just failed with its alternate free. THAT bootstrap, by its
+// number: a later one (a
+// ForceReconnect, the next start) is not owed an earlier one's reservation.
+// Caller holds cp.mu.
+func (cp *credPool) peerProbeClaimedLocked() bool {
+	probe := cp.peerProbe
+	return probe.pending && (cp.health.now().Before(probe.claimedUntil) || cp.bootstraps > 0 && probe.boot == cp.bootSeq)
+}
+
+// peerProbeAskLocked names the seat connIdx is handed as the probe's ASK at
+// `now` — its reserved alternate, not ready, with an ask to be made of it —
+// and takes nothing: the one choice behind the hand-out (handOut, ahead of
+// the ordinary pick, which would seat the connection on the relay that has
+// just failed) and behind a waiter's look (lookOfWaiter). A reserved
+// alternate that IS ready is the ordinary pick's (peerProbeChoiceLocked).
+// ok=false: none. Caller holds cp.mu.
+func (cp *credPool) peerProbeAskLocked(connIdx int, now time.Time) (int, string, *pathAsk, bool) {
+	probe := cp.peerProbe
+	if probe.conn != connIdx || !cp.peerProbeClaimedLocked() {
+		return -1, "", nil, false
+	}
+	for _, relay := range cp.candidatesLocked(probe.slot) {
+		if relay == probe.alternate {
+			if st := cp.peerRelayAskLocked(probe.slot, relay, now); st != nil {
+				return probe.slot, relay, st, true
+			}
+		}
+	}
+	return -1, "", nil, false
+}
+
+// handOutPeerProbeAskLocked hands connIdx its probe's ask, if one is to be
+// made now: the ask's claim, the seat and the stamp, and the lease marked as
+// an ask's — what askBehindPark does for a hand-out that parked. Caller holds
+// cp.mu.
+func (cp *credPool) handOutPeerProbeAskLocked(connIdx int, now time.Time) (string, *TURNCreds, int, uint64, bool) {
+	slot, relay, st, ok := cp.peerProbeAskLocked(connIdx, now)
+	if !ok {
+		return "", nil, -1, 0, false
+	}
+	log.Printf("credpool: conn %d peer handshake probe asks %s for a seat under its bar (slot %d), in place of %s", connIdx, relay, slot, cp.peerProbe.primary)
+	st.outUntil = now.Add(tcpAskClaim)
+	stamp := cp.handOutLocked(connIdx, slot, relay) // (it takes the probe's reservation: claimPeerProbeLocked)
+	cp.noteAskLeaseLocked(slot, relay)
+	st.outHand = stamp
+	return relay, cp.pool[slot].creds, slot, stamp, true
 }
 
 func (cp *credPool) hasPeerRelayLocked(relay string) bool {
@@ -153,7 +236,7 @@ func (cp *credPool) hasPeerRelayLocked(relay string) bool {
 // Peek and allocation use the same reservation, consumed by handOutLocked.
 func (cp *credPool) peerProbeChoiceLocked(connIdx int) (int, string, bool) {
 	probe := cp.peerProbe
-	if !probe.pending || probe.conn != connIdx || !cp.health.now().Before(probe.claimedUntil) || !cp.peerRelayReadyLocked(probe.slot, probe.alternate) {
+	if probe.conn != connIdx || !cp.peerProbeClaimedLocked() || !cp.peerRelayReadyLocked(probe.slot, probe.alternate) {
 		return 0, "", false
 	}
 	for _, relay := range cp.candidatesLocked(probe.slot) {

@@ -278,6 +278,7 @@ func (cp *credPool) hasSeatableAliveLocked(slot int, cands []string) bool {
 func (cp *credPool) beginBootstrap() {
 	cp.mu.Lock()
 	cp.bootstraps++
+	cp.bootSeq++
 	cp.mu.Unlock()
 }
 
@@ -812,6 +813,10 @@ func (cp *credPool) lookOfWaiter(connIdx int) waiterLook {
 	defer cp.armNextEndsLocked(connIdx, asked)
 	if asked.Before(cp.pauseAcquireUntil) {
 		return waiterLook{} // the pause's end has a timer of its own
+	}
+	// The peer probe's ask (relayhandshake.go) is what a hand-out takes first.
+	if _, addr, _, ok := cp.peerProbeAskLocked(connIdx, asked); ok {
+		return waiterLook{on: addr, ask: true}
 	}
 	ownSlot := cp.ownSlotLocked(connIdx)
 	if slot, addr, _ := cp.pickAcquireSlotLocked(connIdx, ownSlot, false); slot >= 0 {
