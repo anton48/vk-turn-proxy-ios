@@ -3499,6 +3499,7 @@ func (cp *credPool) markSaturatedAt(slot int, creds *TURNCreds, addr string, sta
 	if over, ok := cp.relaysSecondLocked(slot, creds, addr, time.Now()); ok {
 		cp.noteRelaysSecondLocked(slot, over, time.Now())
 		cp.pathAskClaimEndsLocked(slot, creds, addr, over, hand) // if that was an ask of the relay (pathask.go): it is over, and its point is not spent
+		cp.peerProbeTurnBackLocked(hand)                         // …and if it was the peer probe's turn on its alternate, the turn is given back (relayhandshake.go)
 		return 0
 	}
 
@@ -3508,6 +3509,7 @@ func (cp *credPool) markSaturatedAt(slot int, creds *TURNCreds, addr string, sta
 	// a short bench, and the breaker's freshness test does not see it
 	// (tcphold.go).
 	if now := time.Now(); cp.notLetGoYetLocked(slot, addr, now) {
+		cp.peerProbeTurnBackLocked(hand) // the peer probe's turn, if this was it, is given back: the relay's reach to the peer was not tried (relayhandshake.go)
 		return cp.noteNotLetGoLocked(slot, creds, addr, now, hand)
 	}
 	lastUsedAt := cp.lastUseOnLocked(slot, addr)

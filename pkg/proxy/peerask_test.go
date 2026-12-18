@@ -454,3 +454,157 @@ func TestAProbesReservationOutlivesTheBootstrapsWait(t *testing.T) {
 		})
 	}
 }
+
+// ── A probe's turn that the relay refused for a while ────────────────────────
+//
+// A review of f963df4: the probe's ask of the alternate was refused with a
+// 486 — the relay had not let the old seats go yet, twenty seconds into a
+// quick restart — and the turn was spent all the same: the probe's minute on
+// top of the ask's own wait, three more dials of the relay that cannot reach
+// the peer, the first connection up at the 145th second with the good relay
+// free from the 26th.
+
+// The start is up at the bootstrap's first attempt behind the moment the good
+// relay lets the old seats go — 45, 75, 115 s behind the start — not a probe's
+// minute later.
+func TestARefusedAskOfTheAlternateCostsTheStartNoMinute(t *testing.T) {
+	good, dead := relayA, relayB
+	for _, order := range [][]string{{good, dead}, {dead, good}} {
+		for _, c := range []struct{ held, by time.Duration }{
+			{30 * time.Second, 46 * time.Second}, {40 * time.Second, 46 * time.Second},
+			{60 * time.Second, 76 * time.Second}, {100 * time.Second, 116 * time.Second},
+		} {
+			inFakeTime(t, fmt.Sprintf("VK names the good relay first: %v, held %v", order[0] == good, c.held), func(t *testing.T) {
+				r := restartBesideADeadRelay(t, order, []string{good}, map[string]bool{dead: true}, 4*time.Second, map[string]time.Duration{good: c.held})
+				if !r.up || r.at > c.by {
+					t.Fatalf("up=%v at %v, handed %v — want conn 0 up by %v: the relay lets the old seats go %v behind the start", r.up, r.at.Round(100*time.Millisecond), r.dials, c.by, c.held-4*time.Second)
+				}
+			})
+		}
+	}
+}
+
+// probeTurnOn hands conn 0 its probe's turn on relay B behind a timeout on
+// relay A (the cache file's stamps as given) and returns the lease.
+func probeTurnOn(t *testing.T, cp *credPool) (askLease, uint64) {
+	t.Helper()
+	timesOutOn(t, cp, 0, relayA)
+	addr, l, hand := asked(cp, 0)
+	if p := probeOf(cp); addr != relayB || p.pending || p.retries != 1 || p.hand != hand {
+		t.Fatalf("the fixture: conn 0 was handed %q on hand-out %d, the probe %+v — want its turn on relay B, taken by that hand-out", addr, hand, p)
+	}
+	return l, hand
+}
+
+// The turn is given back by a 486 that benches nothing — inside the window of
+// the bar the ask was made under, or inside the relay's second — to the
+// bootstrap's connection of the bootstrap under way, for the hand-out that
+// took it, once. Not by a refusal that benches, not by another hand-out's.
+func TestAProbesTurnRefusedForAWhileIsGivenBack(t *testing.T) {
+	stamp := map[string]time.Duration{relayB: 20 * time.Second}
+	for _, c := range []struct {
+		name   string
+		stamp  map[string]time.Duration
+		boot   bool
+		before func(cp *credPool)                          // behind the reservation's making, ahead of the turn
+		answer func(cp *credPool, l askLease, hand uint64) // the relay's answer to the turn's Allocate
+		back   bool
+	}{
+		{"a 486 inside the stamp's window, the bootstrap's", stamp, true, nil, nil, true},
+		{"the same with no bootstrap under way", stamp, false, nil, nil, false},
+		{"the same, another bootstrap's by then", stamp, true, nil, func(cp *credPool, l askLease, hand uint64) {
+			cp.endBootstrap()
+			cp.beginBootstrap()
+			cp.markSaturatedAt(l.slot, l.creds, l.addr, time.Now(), hand)
+		}, false},
+		{"a 486 that names another hand-out", stamp, true, nil, func(cp *credPool, l askLease, hand uint64) {
+			cp.markSaturatedAt(l.slot, l.creds, l.addr, time.Now(), hand+1000)
+		}, false},
+		{"a 486 that names none", stamp, true, nil, func(cp *credPool, l askLease, hand uint64) {
+			cp.markSaturatedAt(l.slot, l.creds, l.addr, time.Now(), 0)
+		}, false},
+		{"the same 486 told twice", stamp, true, nil, func(cp *credPool, l askLease, hand uint64) {
+			cp.markSaturatedAt(l.slot, l.creds, l.addr, time.Now(), hand)
+			cp.markSaturatedAt(l.slot, l.creds, l.addr, time.Now(), hand)
+		}, true},
+		{"an Allocate accepted and the handshake timed out", stamp, true, nil, func(cp *credPool, l askLease, hand uint64) {
+			begun := time.Now()
+			cp.noteAllocatedAt(l.slot, l.creds, l.addr, begun, hand)
+			cp.notePeerHandshakeResult(context.Background(), 0, hand, l.addr, handshakeObservation{started: begun, lastRetry: begun.Add(7 * time.Second), ended: begun.Add(15 * time.Second), timedOut: true}, context.DeadlineExceeded, nil)
+		}, false},
+		{"a ready alternate: a 486 inside the relay's second", nil, true, func(cp *credPool) {
+			addr, creds, slot, hand, err := cp.handOut(10, false) // a seat of relay B's, given back a moment ahead of the turn
+			if err != nil || addr != relayB {
+				panic(fmt.Sprintf("the fixture: conn 10 was handed %q, %v", addr, err))
+			}
+			cp.noteAllocatedAt(slot, creds, addr, time.Now(), hand)
+			cp.releaseGivenBack(slot, creds, addr, time.Now())
+		}, nil, true},
+		{"a ready alternate: a 486 that benches", nil, true, nil, nil, false},
+	} {
+		inFakeTime(t, c.name, func(t *testing.T) {
+			cookieTestMode(t)
+			cp := startPool(t, 2, cookieFileOf(t, []string{relayA, relayB}, c.stamp, nil), true)
+			if c.boot {
+				cp.beginBootstrap()
+			}
+			timesOutOn(t, cp, 0, relayA)
+			if c.before != nil {
+				c.before(cp)
+			}
+			addr, l, hand := asked(cp, 0)
+			if p := probeOf(cp); addr != relayB || p.pending || p.retries != 1 || p.hand != hand {
+				t.Fatalf("the fixture: conn 0 was handed %q on hand-out %d, the probe %+v — want its turn on relay B, taken by that hand-out", addr, hand, p)
+			}
+			if c.answer != nil {
+				c.answer(cp, l, hand)
+			} else {
+				cp.markSaturatedAt(l.slot, l.creds, l.addr, time.Now(), hand)
+			}
+			cp.release(l.slot, l.creds, l.addr)
+			p := probeOf(cp)
+			if back := p.pending && p.retries == 0 && !p.next.After(time.Now()); back != c.back || !c.back && (p.pending || p.retries != 1 || !p.next.After(time.Now())) {
+				t.Fatalf("behind the answer the probe is %+v — want the turn given back: %v (reserved again, no turn counted, no backoff), else spent whole", p, c.back)
+			}
+		})
+	}
+}
+
+// Given back, the turn is taken again when the ask's own schedule has the
+// relay asked next — and a later bootstrap, owed nothing of the reservation,
+// is not kept waiting by a backoff the turn-back took away.
+func TestATurnGivenBackIsTakenAtTheAsksNextPoint(t *testing.T) {
+	inFakeTime(t, "next", func(t *testing.T) {
+		cookieTestMode(t)
+		cp := startPool(t, 2, cookieFileOf(t, []string{relayA, relayB}, map[string]time.Duration{relayB: 20 * time.Second}, nil), true)
+		cp.beginBootstrap()
+		l, hand := probeTurnOn(t, cp)
+		cp.markSaturatedAt(l.slot, l.creds, l.addr, time.Now(), hand)
+		cp.release(l.slot, l.creds, l.addr)
+		if look := cp.lookOfWaiter(0); look.on != relayA || look.ask {
+			t.Fatalf("conn 0's look right behind the refusal: %+v, want relay A — the ask's next point is not due", look)
+		}
+		time.Sleep(30 * time.Second)
+		if look := cp.lookOfWaiter(0); look.on != relayB || !look.ask {
+			t.Fatalf("conn 0's look half a minute on: %+v, want relay B, as an ask", look)
+		}
+		if addr, _, _ := asked(cp, 0); addr != relayB {
+			t.Fatalf("conn 0 was handed %q half a minute on, want relay B", addr)
+		}
+	})
+	inFakeTime(t, "the next bootstrap", func(t *testing.T) {
+		cookieTestMode(t)
+		cp := startPool(t, 2, cookieFileOf(t, []string{relayA, relayB}, map[string]time.Duration{relayB: 20 * time.Second}, nil), true)
+		cp.beginBootstrap()
+		l, hand := probeTurnOn(t, cp)
+		cp.markSaturatedAt(l.slot, l.creds, l.addr, time.Now(), hand)
+		cp.release(l.slot, l.creds, l.addr)
+		cp.endBootstrap()
+		cp.beginBootstrap()
+		time.Sleep(relayProbeClaim) // the reservation's own 45 s are over: nothing of it is the new bootstrap's
+		timesOutOn(t, cp, 0, relayA)
+		if look := cp.lookOfWaiter(0); look.on != relayB || !look.ask {
+			t.Fatalf("the next bootstrap's conn 0, behind its own timeout on relay A: %+v, want relay B reserved anew, as an ask", look)
+		}
+	})
+}

@@ -20,7 +20,9 @@ type relayHandshakeProbe struct {
 	slot, conn         int
 	pending            bool
 	claimedUntil       time.Time
-	boot               uint64 // the pool's bootstrap number (bootSeq) when it was planned: made under a bootstrap, the claim stands while THAT bootstrap lasts (peerProbeClaimedLocked)
+	hand               uint64    // the hand-out that took the probe's turn on its alternate (claimPeerProbeLocked); what a refusal names to give the turn back
+	turnNext           time.Time // `next` as it stood before that turn
+	boot               uint64    // the pool's bootstrap number (bootSeq) when it was planned: made under a bootstrap, the claim stands while THAT bootstrap lasts (peerProbeClaimedLocked)
 	next               time.Time
 	retries            int
 }
@@ -251,10 +253,41 @@ func (cp *credPool) claimPeerProbeLocked(connIdx, slot int, relay string) {
 	probe := &cp.peerProbe
 	if probe.pending && probe.conn == connIdx && probe.slot == slot && probe.alternate == relay {
 		probe.pending = false
+		probe.hand, probe.turnNext = cp.handSeq+1, probe.next // the stamp this hand-out gets next, under the same hold of the lock (handOutLocked)
 		probe.next = cp.health.now().Add(probeBackoff(probe.retries))
 		probe.retries++
 		log.Printf("credpool: conn %d: probing relay %s after a peer handshake timeout via %s", connIdx, relay, probe.primary)
 	}
+}
+
+// peerProbeTurnBackLocked: the Allocate made on the hand-out stamped hand was
+// refused FOR A WHILE — inside the relay's second, or as "not let go yet"
+// inside a hold's window (markSaturatedAt's two branches that bench nothing).
+// If that hand-out was the peer probe's turn on its alternate, the turn is
+// given back: the reservation stands again, the probe's backoff and its count
+// are as they were. Whether the relay carries the handshake was never tried,
+// and WHEN it may be asked again is the ask's own schedule (pathask.go).
+//
+// 🚫 Without it one such 486 — the relay everything had run on not having let
+// the old seats go at the bootstrap's second attempt, which a restart within
+// half a minute of a stop meets — cost the alternate the probe's whole minute
+// on top of the ask's own wait: the relay that cannot reach the peer was
+// dialled three more times and the first connection was up at the 145th
+// second, the relay having let go at the 26th (a review of f963df4).
+//
+// For the bootstrap's connection of the bootstrap under way alone — its
+// reservation then stands without a clock (peerProbeClaimedLocked) — and for
+// THAT hand-out alone, once: a late 486 of an earlier one restores nothing.
+// A handshake that timed out on the alternate keeps its minute. Caller holds
+// cp.mu.
+func (cp *credPool) peerProbeTurnBackLocked(hand uint64) {
+	probe := &cp.peerProbe
+	if hand == 0 || probe.hand != hand || probe.pending || cp.bootstraps == 0 || probe.boot != cp.bootSeq {
+		return
+	}
+	probe.pending = true
+	probe.next, probe.retries = probe.turnNext, probe.retries-1
+	log.Printf("credpool: conn %d peer handshake probe: %s refused its seat for a while — the probe's turn is given back", probe.conn, probe.alternate)
 }
 
 func (cp *credPool) peerHandshakeStats() (timeouts, marked uint64) {
