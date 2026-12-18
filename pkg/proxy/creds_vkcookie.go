@@ -9,6 +9,7 @@ import (
 	"log"
 	neturl "net/url"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -408,6 +409,16 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 		cookieNoteSlotRelay(slot, relay)
 		creds, err := cookieMintCachedLocked(ctx, links[slot%len(links)], ch)
 		if err != nil {
+			// A fixed entry is no relay of any call's: whichever call has a credential
+			// that is good serves it, as this slot's own would.
+			for _, linkID := range links {
+				if cc := cookieCache[linkID]; cc != nil && credsValid(cc.creds) {
+					creds, err = cc.creds, nil
+					break
+				}
+			}
+		}
+		if err != nil {
 			return nil, err
 		}
 		return &TURNCreds{Username: creds.Username, Password: creds.Password, Address: relay, Addresses: []string{relay}}, nil
@@ -419,6 +430,20 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 			}
 		}
 		return cookieRelayRef{}, false
+	}
+	// credFor: a credential the pool will hand out, for addr — its own call's, else
+	// another call's that VK named this address with as well. 🚫 The list keeps ONE call
+	// an address (the first that named it), and that call's credential may be the one
+	// that is over: a second call answered with the same pair and a good credential, and
+	// the slot was turned away with it in the cache (a review of 1ca5a3d).
+	credFor := func(addr string) *TURNCreds {
+		own, _ := byAddr(addr)
+		for _, linkID := range append([]string{own.linkID}, links...) {
+			if cc := cookieCache[linkID]; cc != nil && credsValid(cc.creds) && (linkID == own.linkID || slices.Contains(cc.creds.Addresses, addr)) {
+				return cc.creds
+			}
+		}
+		return nil
 	}
 	// avoid: relays whose quota clock runs in the pool (quarantined) — another
 	// distinct relay is preferred, one of these taken only when nothing else is
@@ -455,12 +480,17 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 	// and something is free, or every call link has been minted (no more
 	// relays to find).
 	ref, ok := pick()
-	// 🚫 With a relay in hand — free, none to avoid — the search is for the slot's OWN relay, the
-	// s-th — a preference of shape — and nothing it meets further on takes back what it
-	// has: a call that does not answer, or the caller's time running out, left the slot
-	// with neither and out for two minutes, with a free relay just named (a review of
+	// 🚫 With a relay in hand the search is for the slot's OWN relay, the s-th — a
+	// preference of shape — and nothing it meets further on takes back what it has: a
+	// call that does not answer, or the caller's time running out, left the slot with
+	// neither and out for two minutes, with a free relay just named (a review of
 	// 88dbeea). Nor is it waited for longer than any request for another relay.
-	inHand := func() bool { return ok && !avoidSet[ref.address] }
+	// 🚫 In hand is a relay that is free, none to avoid, AND comes with a credential the
+	// pool will hand out. A free relay whose credential is over is a request still to be
+	// made, and may fail: counted as in hand, it cut the search at ten seconds — one
+	// before the next call would have named a good pair — and left the slot with
+	// nothing (a review of 1ca5a3d).
+	inHand := func() bool { return ok && !avoidSet[ref.address] && credFor(ref.address) != nil }
 	for (len(cookieRelayList) <= vslot || !ok) && cookieDiscoverIdx < len(links) {
 		if err := cookieTimeLeft(ctx); err != nil {
 			if inHand() {
@@ -476,7 +506,7 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 		}
 		creds, err := cookieMintCachedLocked(look, linkID, ch)
 		done()
-		if err != nil && inHand() {
+		if err != nil && ok && !avoidSet[ref.address] { // in hand, or free with its credential still to be asked for: below
 			log.Printf("vk-cookie: slot %d: looking for a relay of its own, a call did not answer (%v) — it takes one that is known", slot, err)
 			break
 		}
@@ -490,7 +520,9 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 		// From the call this slot's relays come from (two a call), and on.
 		for i := range links {
 			linkID := links[(vslot/2+i)%len(links)]
-			if !cookieAskAgainLocked(ctx, linkID, ch, slot) {
+			// Cut short only with something to fall back on: the relay picked, with a
+			// credential that is good.
+			if !cookieAskAgainLocked(ctx, linkID, ch, slot, ok && credFor(ref.address) != nil) {
 				continue
 			}
 			if ref, ok = pick(); ok && !avoidSet[ref.address] {
@@ -509,19 +541,18 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 		return nil, &mintHeldOffError{until: from, err: unfilled}
 	}
 	cookieNoteSlotRelay(slot, ref.address) // 🚫 before the request: a slot whose mint fails keeps its relay, and the next one asks another call
-	creds, err := cookieMintCachedLocked(ctx, ref.linkID, ch)
-	if err != nil {
-		// The relay picked is one whose call's credential is due for another, and VK does
-		// not give it. A free relay of a call whose credential is good is as good a seat.
-		if ref, ok = pickWith(func(a string) bool {
-			other, _ := byAddr(a)
-			cc := cookieCache[other.linkID]
-			return free(a) && !avoidSet[a] && cc != nil && credsValid(cc.creds)
-		}); !ok {
-			return nil, err
+	creds := credFor(ref.address)
+	if creds == nil {
+		var err error
+		if creds, err = cookieMintCachedLocked(ctx, ref.linkID, ch); err != nil {
+			// The relay picked has no credential that is good, and VK does not give one.
+			// A relay in hand — by the same three conditions — is as good a seat.
+			if ref, ok = pickWith(func(a string) bool { return free(a) && !avoidSet[a] && credFor(a) != nil }); !ok {
+				return nil, err
+			}
+			creds = credFor(ref.address)
+			cookieNoteSlotRelay(slot, ref.address)
 		}
-		creds = cookieCache[ref.linkID].creds
-		cookieNoteSlotRelay(slot, ref.address)
 	}
 	return &TURNCreds{
 		Username:  creds.Username,
@@ -574,13 +605,20 @@ func cookieNoteRelaysLocked(creds *TURNCreds, linkID string) {
 // slot's mint by itself, a rejected cookie included: the slot gets what it got before VK
 // was asked at all — a credential on a relay whose seats will be let go, if one is
 // known; a cookie that is dead is told when a credential is really due. Caller holds cookieMu.
-func cookieAskAgainLocked(ctx context.Context, linkID, ch string, slot int) bool {
+//
+// short: there is a credential to fall back on, and the request is given up after
+// cookieAskAgainTimeout. 🚫 Without one it has the caller's whole time: there is nothing
+// to hurry back to.
+func cookieAskAgainLocked(ctx context.Context, linkID, ch string, slot int, short bool) bool {
 	if cookieCache[linkID].askedJustNow() || cookieTimeLeft(ctx) != nil {
 		return false // 🚫 asked in vain counts as asked: the slots of one change came one after another, each with a request of its own for every call (a review of 346d07d)
 	}
 	log.Printf("vk-cookie: every relay known for slot %d is one to avoid now or another slot's — asking VK for others", slot)
-	ctx, cancel := context.WithTimeout(ctx, cookieAskAgainTimeout)
-	defer cancel()
+	if short {
+		var cancel func()
+		ctx, cancel = context.WithTimeout(ctx, cookieAskAgainTimeout)
+		defer cancel()
+	}
 	if _, err := cookieRefreshLocked(ctx, linkID, ch); err != nil {
 		log.Printf("vk-cookie: asked for other relays in vain (%v) — slot %d is left with what is known", err, slot)
 		return false

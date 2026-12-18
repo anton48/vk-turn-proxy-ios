@@ -943,6 +943,143 @@ func TestASlotWhoseMintFailedKeepsItsRelay(t *testing.T) {
 	})
 }
 
+// A free relay is in hand only with a credential the pool will hand out. One whose
+// credential is over is a request still to be made: it does not cut the search for
+// another short, and where that request fails the slot is not left with nothing.
+func TestAFreeRelayWithNoGoodCredentialIsNotInHand(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		left   time.Duration // of the first call's credential; the call answers no more
+		second time.Duration // the second call names C and D, so long after it is asked
+		want   string
+		in     time.Duration
+	}{
+		{"a good credential: B, the search cut at ten seconds", 7 * time.Hour, 11 * time.Second, relayB, 10 * time.Second},
+		{"ten minutes left: the second call's, though it takes eleven seconds", 10 * time.Minute, 11 * time.Second, relayC, 11 * time.Second},
+		{"…or nine", 10 * time.Minute, 9 * time.Second, relayC, 9 * time.Second},
+		{"expired", -time.Minute, 11 * time.Second, relayC, 11 * time.Second},
+	} {
+		inFakeTime(t, c.name, func(t *testing.T) {
+			cookieTestMode(t, "https://vk.ru/call/join/one", "https://vk.ru/call/join/two")
+			standInForVK(func(ctx context.Context, link, _ string) (*TURNCreds, error) {
+				if link == "one" {
+					return nil, errors.New("down")
+				}
+				select {
+				case <-time.After(c.second):
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				return &TURNCreds{Username: futureUser("two"), Password: "p", Address: relayC, Addresses: []string{relayC, relayD}}, nil
+			})
+			old := &TURNCreds{Username: userExpiring(c.left, "one"), Password: "p", Address: relayA, Addresses: []string{relayA, relayB}}
+			cookieMu.Lock()
+			cookieNoteRelaysLocked(old, "one")
+			cookieCache["one"] = &cookieCachedCred{creds: old, at: time.Now().Add(-7 * time.Hour)}
+			cookieDiscoverIdx = 1
+			cookieMu.Unlock()
+			ctx, done := context.WithTimeout(context.Background(), 30*time.Second)
+			defer done()
+			start := time.Now()
+			got, err := cookieCredForSlot(ctx, 2, nil, []string{relayA}, nil) // A's ten seats are another slot's
+			if err != nil || got.Address != c.want || time.Since(start) != c.in {
+				t.Fatalf("%v, %v, %v behind; want %s in %v", got, err, time.Since(start), label(c.want), c.in)
+			}
+		})
+	}
+}
+
+// …and a call that fails further on does not take it either: its own call is asked for
+// the credential, and may well answer.
+func TestAFreeRelayWhoseCredentialIsDueIsStillAskedFor(t *testing.T) {
+	inFakeTime(t, "", func(t *testing.T) {
+		cookieTestMode(t, "https://vk.ru/call/join/one", "https://vk.ru/call/join/two")
+		asked := ""
+		standInForVK(func(_ context.Context, link, _ string) (*TURNCreds, error) {
+			asked = strings.TrimSpace(asked + " " + link)
+			if link == "two" {
+				return nil, errors.New("down")
+			}
+			return &TURNCreds{Username: futureUser("renewed"), Password: "p", Address: relayA, Addresses: []string{relayA, relayB}}, nil
+		})
+		old := &TURNCreds{Username: userExpiring(10*time.Minute, "one"), Password: "p", Address: relayA, Addresses: []string{relayA, relayB}}
+		cookieMu.Lock()
+		cookieNoteRelaysLocked(old, "one")
+		cookieCache["one"] = &cookieCachedCred{creds: old, at: time.Now().Add(-7 * time.Hour)}
+		cookieDiscoverIdx = 1
+		cookieMu.Unlock()
+		got, err := cookieCredForSlot(context.Background(), 2, nil, []string{relayA}, nil)
+		if err != nil || got.Address != relayB || !strings.HasSuffix(got.Username, "renewed") || asked != "two one" {
+			t.Fatalf("%v, %v, VK asked for %q; want B with its call's credential renewed", got, err, asked)
+		}
+	})
+}
+
+// The list keeps one call an address, the first that named it. When that call's
+// credential is over and another call has named the same address with a good one, the
+// address is served with that — its place in the list, and the order of choosing, as before.
+func TestAnAddressTwoCallsNameIsServedByTheGoodCredential(t *testing.T) {
+	for _, left := range []time.Duration{-time.Minute, 10 * time.Minute} {
+		inFakeTime(t, fmt.Sprintf("the first call's credential has %v left", left), func(t *testing.T) {
+			cookieTestMode(t, "https://vk.ru/call/join/one", "https://vk.ru/call/join/two")
+			asked := ""
+			standInForVK(func(_ context.Context, link, _ string) (*TURNCreds, error) {
+				asked = strings.TrimSpace(asked + " " + link)
+				if link == "one" {
+					return nil, errors.New("down")
+				}
+				return &TURNCreds{Username: futureUser("two"), Password: "p", Address: relayA, Addresses: []string{relayA, relayB}}, nil
+			})
+			old := &TURNCreds{Username: userExpiring(left, "one"), Password: "p", Address: relayA, Addresses: []string{relayA, relayB}}
+			cookieMu.Lock()
+			cookieNoteRelaysLocked(old, "one")
+			cookieCache["one"] = &cookieCachedCred{creds: old, at: time.Now().Add(-7 * time.Hour)}
+			cookieDiscoverIdx = 1
+			cookieMu.Unlock()
+			for slot, want := range []string{relayA, relayB} {
+				got, err := cookieCredForSlot(context.Background(), slot+2, nil, nil, nil)
+				if err != nil || got.Address != want || !strings.HasSuffix(got.Username, "two") {
+					t.Fatalf("slot %d: %v, %v; want %s with the second call's credential", slot+2, got, err, label(want))
+				}
+			}
+			if asked != "two" {
+				t.Errorf("VK asked for %q; want the second call once, and the first not at all — its addresses have a credential", asked)
+			}
+			cookieMu.Lock()
+			first := cookieRelayList[0]
+			cookieMu.Unlock()
+			if first.address != relayA || first.linkID != "one" || len(cookieRelayList) != 2 {
+				t.Errorf("the list: %v", cookieRelayList)
+			}
+		})
+	}
+}
+
+// A fixed entry of an override is no call's relay: when the call its slot takes its
+// credential from does not answer, another call's good one serves it.
+func TestAFixedEntryIsServedByAnyGoodCredential(t *testing.T) {
+	inFakeTime(t, "", func(t *testing.T) {
+		cookieTestMode(t, "https://vk.ru/call/join/one", "https://vk.ru/call/join/two")
+		standInForVK(func(_ context.Context, link, _ string) (*TURNCreds, error) {
+			if link == "one" {
+				return nil, errors.New("down")
+			}
+			return &TURNCreds{Username: futureUser("two"), Password: "p", Address: relayA, Addresses: []string{relayA, relayB}}, nil
+		})
+		override := []string{relayO, relayF}
+		if got, err := cookieCredForSlot(context.Background(), 0, override, nil, nil); err == nil {
+			t.Fatalf("the precondition: slot 0 of the first call, which is down, got %v", got)
+		}
+		if got, err := cookieCredForSlot(context.Background(), 1, override, nil, nil); err != nil || got.Address != relayF {
+			t.Fatalf("slot 1: %v, %v", got, err)
+		}
+		time.Sleep(cookieAskAnewFloor)
+		if got, err := cookieCredForSlot(context.Background(), 0, override, nil, nil); err != nil || got.Address != relayO || !strings.HasSuffix(got.Username, "two") {
+			t.Fatalf("slot 0: %v, %v; want its own relay with the second call's credential", got, err)
+		}
+	})
+}
+
 // What a mint leaves its slot with, over every small world: calls that answer at once or
 // late, fail, hang, or name relays already known; relays held by other slots or to be
 // avoided; a call known already; any time left. 🚫 A slot is never turned away with a
@@ -962,10 +1099,12 @@ func TestWhatAMintLeavesItsSlotWith(t *testing.T) {
 			{300 * time.Millisecond, true, nil},
 			{28500 * time.Millisecond, false, pair[i]},
 			{28500 * time.Millisecond, true, nil},
+			{11 * time.Second, false, pair[i]},
 			{time.Hour, true, nil},
 			{300 * time.Millisecond, false, pair[0]},
 		}
 	}
+	answers[0] = append(answers[0], answer{11 * time.Second, false, pair[1]}) // asked again, it names another pair — late
 	inFakeTime(t, "", func(t *testing.T) {
 		worlds, seated, off, failed := 0, 0, 0, 0
 		for slot := 0; slot < 4; slot++ {
@@ -1030,14 +1169,32 @@ func TestWhatAMintLeavesItsSlotWith(t *testing.T) {
 								}
 								free := ""
 								cookieMu.Lock()
-								for _, ref := range cookieRelayList {
-									if !strings.Contains(barred, ref.address) && credsValid(cookieCache[ref.linkID].creds) {
-										free = ref.address
+								for _, cc := range cookieCache { // whichever call it came with
+									for _, addr := range cc.credential().addresses() {
+										if !strings.Contains(barred, addr) && credsValid(cc.creds) {
+											free = addr
+										}
 									}
 								}
 								cookieMu.Unlock()
 								if free != "" {
 									t.Fatal("turned away with a free relay known: ", what)
+								}
+								// …nor while a call would have named one in the time there was — the
+								// other call answering at once, or not to be asked, or failing BEHIND it.
+								// (🚫 Not: a call that fails AHEAD of this one — the first to be
+								// discovered, or the slot's own, due for a renewal. That ends the mint,
+								// and the next call is the next attempt's: a choice on record.)
+								for i, a := range []answer{one, two} {
+									other := []answer{two, one}[i]
+									quick := other.takes <= time.Second && !(other.fails && (i == 0 || known == 0 || known > time.Hour && slot < 2)) || i == 1 && known == time.Second
+									if !a.fails && quick && a.takes+3*time.Second <= left && (i == 1 || known == 0 || known > time.Second) {
+										for _, addr := range a.names {
+											if !strings.Contains(barred, addr) {
+												t.Fatalf("turned away %v before call %d would have named a free relay: %s", a.takes, i+1, what)
+											}
+										}
+									}
 								}
 								if h := new(mintHeldOffError); errors.As(err, &h) {
 									off++

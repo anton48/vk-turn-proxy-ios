@@ -516,3 +516,18 @@ func TestTheLoadTrustsTheFilesRelayClockOverTheEntriesAddress(t *testing.T) {
 		}
 	})
 }
+
+// credential, addresses: nil-safe looks for the tests.
+func (cc *cookieCachedCred) credential() *TURNCreds {
+	if cc == nil {
+		return nil
+	}
+	return cc.creds
+}
+
+func (c *TURNCreds) addresses() []string {
+	if c == nil {
+		return nil
+	}
+	return c.Addresses
+}
