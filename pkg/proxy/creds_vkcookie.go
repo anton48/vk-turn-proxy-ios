@@ -504,12 +504,6 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 		return r, credFor(r.address), true
 	}
 	inHand := func() bool { _, _, got := ready(); return got }
-	// fallback: what a request for OTHER relays falls back on — a relay in hand, or a
-	// free one the pool avoids with a good credential: a seat once its seats are let go.
-	fallback := func() bool {
-		_, got := pickWith(func(a string) bool { return free(a) && credFor(a) != nil })
-		return got
-	}
 	for (len(cookieRelayList) <= vslot || !ok) && cookieDiscoverIdx < len(links) {
 		if err := cookieTimeLeft(ctx); err != nil {
 			if inHand() {
@@ -525,28 +519,46 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 		}
 		creds, err := cookieMintCachedLocked(look, linkID, ch)
 		done()
-		if err != nil && ok && !avoidSet[ref.address] { // in hand, or free with its credential still to be asked for: below
+		// A call did not answer. What is known is not lost by it: a relay in hand; a free
+		// one whose credential is still to be asked for (below); and one the pool avoids
+		// that has a good credential — the next mint would hand that very relay out, so
+		// calling this one failed bought two minutes and nothing else.
+		if err != nil && ok && (!avoidSet[ref.address] || credFor(ref.address) != nil) {
 			log.Printf("vk-cookie: slot %d: looking for a relay of its own, a call did not answer (%v) — it takes one that is known", slot, err)
 			break
 		}
 		if err != nil {
+			// The call used the time up, and another may be asked — one still to be
+			// discovered, or one known that the request for other relays would turn to:
+			// late, the next worker goes on with it (the same rule as below).
+			if late := cookieTimeLeft(ctx); late != nil && slices.ContainsFunc(links, func(l string) bool { return !cookieCache[l].askedJustNow() }) {
+				return nil, late
+			}
 			return nil, err
 		}
 		cookieNoteRelaysLocked(creds, linkID) // (a mint cached before the list knew of it)
 		ref, ok = pick()
 	}
-	// late: a call that might have been asked was not, for want of time.
-	late := false
+	// late: a call that might have been asked was not, for want of time — as
+	// cookieTimeLeft says it.
+	var late error
 	if !ok || avoidSet[ref.address] {
 		// From the call this slot's relays come from (two a call), and on.
 		for i := range links {
 			linkID := links[(vslot/2+i)%len(links)]
-			if !cookieCache[linkID].askedJustNow() && cookieTimeLeft(ctx) != nil {
-				late = true
+			if !cookieCache[linkID].askedJustNow() {
+				if err := cookieTimeLeft(ctx); err != nil {
+					late = err
+				}
 			}
-			// Cut short only with something to fall back on: a free relay with a
-			// credential that is good, one to avoid included.
-			if !cookieAskAgainLocked(ctx, linkID, ch, slot, fallback()) {
+			// Cut short only with something to fall back on, and that is the relay THIS
+			// mint will hand out — the one picked, with a credential that is good.
+			// 🚫 Not "some free relay with a good credential, one to avoid included":
+			// the pick may be another, whose credential is over, and behind the request
+			// cut at ten seconds a relay to avoid is not what is taken in its place — the
+			// slot was left with nothing a second before the call named a free pair (a
+			// review of d3c5d26).
+			if !cookieAskAgainLocked(ctx, linkID, ch, slot, ok && credFor(ref.address) != nil) {
 				continue
 			}
 			if ref, ok = pick(); ok && !avoidSet[ref.address] {
@@ -568,10 +580,18 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 		// beside a call that would have named a free pair in a moment (a review of
 		// 37a2728). The next worker goes on: the call that has just failed is kept from
 		// it by its floor.
-		if late {
+		if late != nil {
 			return nil, &mintHeldOffError{until: time.Now(), late: true, err: unfilled}
 		}
 		return nil, &mintHeldOffError{until: from, err: unfilled}
+	}
+	// 🚫 The same with a relay picked and no credential that is good for it: the only
+	// thing left is to ask its call, and that call is the one this mint has just asked
+	// in vain — its floor stands, and the mint read as one that asked and met the floor:
+	// failed, two minutes, beside a call there was no time for that would have named a
+	// free pair (a review of d3c5d26).
+	if late != nil && credFor(ref.address) == nil {
+		return nil, late
 	}
 	cookieNoteSlotRelay(slot, ref.address) // 🚫 before the request: a slot whose mint fails keeps its relay, and the next one asks another call
 	creds := credFor(ref.address)
