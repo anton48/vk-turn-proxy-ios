@@ -126,6 +126,7 @@ func (cc *cookieCachedCred) askFrom() time.Time {
 type mintHeldOffError struct {
 	until time.Time
 	err   error // what stands in its stead: the failure VK was asked in vain with, …
+	late  bool  // the caller's time was over (cookieTimeLeft), not the floor's in force
 }
 
 func (e *mintHeldOffError) Error() string { return "not asked again yet: " + e.err.Error() }
@@ -333,14 +334,16 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 	vslot := slot
 	cookieMu.Lock()
 	defer cookieMu.Unlock()
-	// 🚫 Held off is a mint that asked VK for NOTHING. One whose request for other relays
-	// has just failed meets the floor of that very request at its end — that is a mint
-	// that failed, and its slot's pause is the whole one: else a slot would ask anew
-	// every five seconds for as long as VK is down.
+	// Which of the two a mint left with nothing is: one that failed, or one held off.
+	// 🚫 Having asked and met the floor is to have failed: a request of its own that
+	// failed has that very floor behind it, and a slot held off by it would ask anew
+	// every five seconds for as long as VK is down. But a mint that asked until its TIME
+	// ran out is not done: the next worker goes on from the call it stopped at (a review
+	// of 88dbeea) — and is as long about it, so that is no hurry either.
 	before := cookieRequests
 	defer func() {
 		var off *mintHeldOffError
-		if cookieRequests != before && errors.As(mintErr, &off) {
+		if errors.As(mintErr, &off) && cookieRequests != before && !off.late {
 			mintErr = off.err
 		}
 	}()
@@ -452,13 +455,31 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 	// and something is free, or every call link has been minted (no more
 	// relays to find).
 	ref, ok := pick()
+	// 🚫 With a relay in hand — free, none to avoid — the search is for the slot's OWN relay, the
+	// s-th — a preference of shape — and nothing it meets further on takes back what it
+	// has: a call that does not answer, or the caller's time running out, left the slot
+	// with neither and out for two minutes, with a free relay just named (a review of
+	// 88dbeea). Nor is it waited for longer than any request for another relay.
+	inHand := func() bool { return ok && !avoidSet[ref.address] }
 	for (len(cookieRelayList) <= vslot || !ok) && cookieDiscoverIdx < len(links) {
 		if err := cookieTimeLeft(ctx); err != nil {
-			return nil, err // the call stays one to discover
+			if inHand() {
+				break
+			}
+			return nil, err // the call stays one to discover, by whoever comes next
 		}
 		linkID := links[cookieDiscoverIdx]
 		cookieDiscoverIdx++
-		creds, err := cookieMintCachedLocked(ctx, linkID, ch)
+		look, done := ctx, func() {}
+		if inHand() {
+			look, done = context.WithTimeout(ctx, cookieAskAgainTimeout)
+		}
+		creds, err := cookieMintCachedLocked(look, linkID, ch)
+		done()
+		if err != nil && inHand() {
+			log.Printf("vk-cookie: slot %d: looking for a relay of its own, a call did not answer (%v) — it takes one that is known", slot, err)
+			break
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -487,11 +508,20 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 		}
 		return nil, &mintHeldOffError{until: from, err: unfilled}
 	}
-	cookieNoteSlotRelay(slot, ref.address)
-
+	cookieNoteSlotRelay(slot, ref.address) // 🚫 before the request: a slot whose mint fails keeps its relay, and the next one asks another call
 	creds, err := cookieMintCachedLocked(ctx, ref.linkID, ch)
 	if err != nil {
-		return nil, err
+		// The relay picked is one whose call's credential is due for another, and VK does
+		// not give it. A free relay of a call whose credential is good is as good a seat.
+		if ref, ok = pickWith(func(a string) bool {
+			other, _ := byAddr(a)
+			cc := cookieCache[other.linkID]
+			return free(a) && !avoidSet[a] && cc != nil && credsValid(cc.creds)
+		}); !ok {
+			return nil, err
+		}
+		creds = cookieCache[ref.linkID].creds
+		cookieNoteSlotRelay(slot, ref.address)
 	}
 	return &TURNCreds{
 		Username:  creds.Username,
@@ -599,7 +629,7 @@ func cookieTimeLeft(ctx context.Context) error {
 	if err == nil {
 		return nil
 	}
-	return &mintHeldOffError{until: time.Now(), err: fmt.Errorf("its time was over before VK could be asked: %w", err)}
+	return &mintHeldOffError{until: time.Now(), late: true, err: fmt.Errorf("its time was over before VK could be asked: %w", err)}
 }
 
 // cookieMintCachedLocked returns the cached (or freshly minted) multi-relay cred

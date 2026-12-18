@@ -775,9 +775,11 @@ func TestTheMintPauseOfAMintHeldOffEndsWhenVKMayBeAsked(t *testing.T) {
 		want time.Duration
 	}{
 		{"a mint that failed", func() error { return failed }, 2 * time.Minute},
-		{"held off for 4 s", func() error { return fmt.Errorf("x: %w", &mintHeldOffError{time.Now().Add(4 * time.Second), failed}) }, 4 * time.Second},
-		{"held off until a moment past", func() error { return &mintHeldOffError{time.Now().Add(-time.Second), failed} }, time.Millisecond},
-		{"held off for longer than a pause", func() error { return &mintHeldOffError{time.Now().Add(time.Hour), failed} }, 2 * time.Minute},
+		{"held off for 4 s", func() error {
+			return fmt.Errorf("x: %w", &mintHeldOffError{until: time.Now().Add(4 * time.Second), err: failed})
+		}, 4 * time.Second},
+		{"held off until a moment past", func() error { return &mintHeldOffError{until: time.Now().Add(-time.Second), err: failed} }, time.Millisecond},
+		{"held off for longer than a pause", func() error { return &mintHeldOffError{until: time.Now().Add(time.Hour), err: failed} }, 2 * time.Minute},
 	} {
 		for _, grower := range []bool{false, true} {
 			inFakeTime(t, fmt.Sprintf("%s, grower=%v", c.name, grower), func(t *testing.T) {
@@ -798,4 +800,260 @@ func TestTheMintPauseOfAMintHeldOffEndsWhenVKMayBeAsked(t *testing.T) {
 			})
 		}
 	}
+}
+
+// The search for a slot's OWN relay gives up nothing it has met on the way: with slots 0,
+// 1 and 3 waiting on their relays' clocks and slot 2 empty, the first of two calls names
+// free relays — however late, and whatever becomes of the second — and the start is up.
+func TestAFreeRelayInHandOutlivesTheSearchForAnother(t *testing.T) {
+	for _, second := range []string{"answers", "fails", "hangs"} {
+		for _, first := range []time.Duration{900 * time.Millisecond, 10 * time.Second, 27 * time.Second, 28 * time.Second, 28500 * time.Millisecond, 29500 * time.Millisecond} {
+			inFakeTime(t, fmt.Sprintf("the first call in %v, the second %s", first, second), func(t *testing.T) {
+				cookieTestMode(t, "https://vk.ru/call/join/one", "https://vk.ru/call/join/two")
+				standInForVK(func(ctx context.Context, link, _ string) (*TURNCreds, error) {
+					takes, pair := first, []string{relayD, relayE}
+					if link == "two" {
+						takes, pair = 300*time.Millisecond, []string{relayF, relayO}
+						if second == "hangs" {
+							takes = time.Hour
+						}
+					}
+					select {
+					case <-time.After(takes):
+					case <-ctx.Done():
+						return nil, ctx.Err()
+					}
+					if link == "two" && second == "fails" {
+						return nil, errors.New("down")
+					}
+					return &TURNCreds{Username: futureUser("new-" + link), Password: "p", Address: pair[0], Addresses: pair}, nil
+				})
+				ctx, cancel := context.WithCancel(context.Background())
+				var cp *credPool
+				cp = newCredPool(ctx, 4, 2*time.Minute, "", func(_ bool, slot int) (string, *TURNCreds, error) {
+					mctx, done := context.WithTimeout(context.Background(), 30*time.Second)
+					defer done()
+					got, err := cookieCredForSlot(mctx, slot, nil, cp.heldRelaysExcept(slot), cp.quarantinedRelays())
+					if err != nil {
+						return "", nil, err
+					}
+					return got.Address, got, nil
+				}, withControlTCP(true))
+				cp.mu.Lock()
+				for slot, relay := range map[int]string{0: relayA, 1: relayB, 3: relayC} {
+					cp.pool[slot] = credPoolEntry{addr: relay, addrs: []string{relay}, creds: &TURNCreds{Username: futureUser("cached"), Password: "p", Address: relay, Addresses: []string{relay}}, ts: time.Now()}
+					cp.pool[slot].availableAt = time.Now().Add(10 * time.Minute)
+				}
+				cp.mu.Unlock()
+				if _, at, up := bootTo(cp, ctx, cancel, nil); !up || at > 31*time.Second || at > first+11*time.Second {
+					t.Errorf("up=%v %v behind the start", up, at.Round(10*time.Millisecond))
+				}
+			})
+		}
+	}
+}
+
+// …but a relay the pool avoids is none in hand: the slot is not left on it while
+// another call may name a better one, nor put on it in place of a mint that failed.
+func TestARelayToAvoidIsNoRelayInHand(t *testing.T) {
+	avoid := []string{relayA, relayB}
+	for _, c := range []struct {
+		name    string
+		takes   time.Duration // the first call, naming the two to avoid
+		renewal bool          // …or it is known, its relays free, its credential due for another; the second call's are to be avoided
+		late    bool
+	}{
+		{"the time runs out behind the first call", 28500 * time.Millisecond, false, true},
+		{"the second call fails", 300 * time.Millisecond, false, false},
+		{"a renewal fails", 0, true, false},
+	} {
+		inFakeTime(t, c.name, func(t *testing.T) {
+			cookieTestMode(t, "https://vk.ru/call/join/one", "https://vk.ru/call/join/two")
+			answers := false
+			standInForVK(func(_ context.Context, link, _ string) (*TURNCreds, error) {
+				if link == "two" && answers {
+					return &TURNCreds{Username: futureUser("two"), Password: "p", Address: relayC, Addresses: []string{relayC, relayD}}, nil
+				}
+				time.Sleep(c.takes)
+				if link == "two" || c.renewal {
+					return nil, errors.New("down")
+				}
+				return &TURNCreds{Username: futureUser("one"), Password: "p", Address: relayA, Addresses: avoid}, nil
+			})
+			slot := 2
+			if c.renewal {
+				slot = 0
+				cookieMu.Lock()
+				for i, link := range cookieLinks() {
+					creds := &TURNCreds{Username: userExpiring(10*time.Minute, "due"), Password: "p", Addresses: []string{relayC}}
+					if i == 1 {
+						creds = &TURNCreds{Username: futureUser("good"), Password: "p", Addresses: avoid}
+					}
+					cookieNoteRelaysLocked(creds, link)
+					cookieCache[link] = &cookieCachedCred{creds: creds, at: time.Now().Add(-time.Hour)}
+				}
+				cookieDiscoverIdx = 2
+				cookieMu.Unlock()
+			}
+			ctx, done := context.WithTimeout(context.Background(), 30*time.Second)
+			defer done()
+			got, err := cookieCredForSlot(ctx, slot, nil, nil, avoid)
+			if off := new(mintHeldOffError); err == nil || errors.As(err, &off) != c.late {
+				t.Fatalf("%v, %v; want no credential, the mint held off: %v", got, err, c.late)
+			}
+			if answers = true; c.late {
+				if got, err := cookieCredForSlot(context.Background(), slot, nil, nil, avoid); err != nil || got.Address != relayC {
+					t.Fatalf("the next worker: %v, %v; want the relay the second call names", got, err)
+				}
+			}
+		})
+	}
+}
+
+// A slot whose mint failed keeps the relay it was to have: the next slots look further,
+// and VK is asked for another call — not for the one that fails, over and over.
+func TestASlotWhoseMintFailedKeepsItsRelay(t *testing.T) {
+	inFakeTime(t, "", func(t *testing.T) {
+		cookieTestMode(t, "https://vk.ru/call/join/one", "https://vk.ru/call/join/two")
+		asked := ""
+		standInForVK(func(_ context.Context, link, _ string) (*TURNCreds, error) {
+			asked = strings.TrimSpace(asked + " " + link)
+			if link == "one" {
+				return nil, errors.New("down")
+			}
+			return &TURNCreds{Username: futureUser("two"), Password: "p", Address: relayC, Addresses: []string{relayC, relayD}}, nil
+		})
+		cookieMu.Lock()
+		for _, link := range cookieLinks() { // both known, both due for another, the second's relays the first's
+			creds := &TURNCreds{Username: userExpiring(10*time.Minute, "due"), Password: "p", Addresses: []string{relayA, relayB}}
+			cookieNoteRelaysLocked(creds, link)
+			cookieCache[link] = &cookieCachedCred{creds: creds, at: time.Now().Add(-time.Hour)}
+		}
+		cookieDiscoverIdx = 2
+		cookieMu.Unlock()
+		for slot := 0; slot < 2; slot++ {
+			if got, err := cookieCredForSlot(context.Background(), slot, nil, nil, nil); err == nil {
+				t.Fatalf("slot %d: %v", slot, got)
+			}
+			time.Sleep(cookieAskAnewFloor)
+		}
+		if got, err := cookieCredForSlot(context.Background(), 2, nil, nil, nil); err != nil || got.Address != relayC || asked != "one one two" {
+			t.Fatalf("slot 2: %v, %v, VK asked for %q; want the second call's relay", got, err, asked)
+		}
+	})
+}
+
+// What a mint leaves its slot with, over every small world: calls that answer at once or
+// late, fail, hang, or name relays already known; relays held by other slots or to be
+// avoided; a call known already; any time left. 🚫 A slot is never turned away with a
+// free relay known that comes with a credential of the pool's; and it is turned away as
+// FAILED only for a request of its own that failed, or with every call asked for.
+func TestWhatAMintLeavesItsSlotWith(t *testing.T) {
+	type answer struct {
+		takes time.Duration
+		fails bool
+		names []string
+	}
+	pair := [][]string{{relayA, relayB}, {relayC, relayD}}
+	var answers [2][]answer
+	for i := range answers {
+		answers[i] = []answer{
+			{300 * time.Millisecond, false, pair[i]},
+			{300 * time.Millisecond, true, nil},
+			{28500 * time.Millisecond, false, pair[i]},
+			{28500 * time.Millisecond, true, nil},
+			{time.Hour, true, nil},
+			{300 * time.Millisecond, false, pair[0]},
+		}
+	}
+	inFakeTime(t, "", func(t *testing.T) {
+		worlds, seated, off, failed := 0, 0, 0, 0
+		for slot := 0; slot < 4; slot++ {
+			for _, one := range answers[0] {
+				for _, two := range answers[1] {
+					for bits := 0; bits < 1<<8; bits++ { // each relay: held, to be avoided
+						for _, known := range []time.Duration{0, time.Second, time.Minute, 7*time.Hour + 50*time.Minute} { // the first call answered so long ago (0: never)
+							for _, left := range []time.Duration{time.Second, 11 * time.Second, 30 * time.Second} {
+								if bits&(bits>>4)&15 != 0 || (one.takes > time.Second && left == time.Second) {
+									continue
+								}
+								worlds++
+								SetVKCookieAuth(true, "remixsid=x", []string{"https://vk.ru/call/join/one", "https://vk.ru/call/join/two"})
+								var held, avoid []string
+								for i, r := range []string{relayA, relayB, relayC, relayD} {
+									if bits&(1<<i) != 0 {
+										held = append(held, r)
+									}
+									if bits&(16<<i) != 0 {
+										avoid = append(avoid, r)
+									}
+								}
+								asked := map[string]bool{}
+								ownFailed := false
+								standInForVK(func(ctx context.Context, link, _ string) (*TURNCreds, error) {
+									a := one
+									if link == "two" {
+										a = two
+									}
+									asked[link] = true
+									select {
+									case <-time.After(a.takes):
+									case <-ctx.Done():
+										ownFailed = true
+										return nil, ctx.Err()
+									}
+									if a.fails {
+										ownFailed = true
+										return nil, errors.New("down")
+									}
+									return &TURNCreds{Username: futureUser(link), Password: "p", Address: a.names[0], Addresses: a.names}, nil
+								})
+								if known != 0 {
+									cookieMu.Lock()
+									creds := &TURNCreds{Username: userExpiring(8*time.Hour-known, "known"), Password: "p", Address: relayA, Addresses: pair[0]}
+									cookieCache["one"] = &cookieCachedCred{creds: creds, at: time.Now().Add(-known)}
+									cookieNoteRelaysLocked(creds, "one")
+									cookieDiscoverIdx = 1
+									cookieMu.Unlock()
+								}
+								ctx, done := context.WithTimeout(context.Background(), left)
+								got, err := cookieCredForSlot(ctx, slot, nil, held, avoid)
+								done()
+								barred := strings.Join(append(append([]string{}, held...), avoid...), " ")
+								what := fmt.Sprintf("slot %d, the calls %+v and %+v, the first known for %v, %v left, held %d avoided %d, asked %v: %v", slot, one, two, known, left, len(held), len(avoid), asked, err)
+								if err == nil {
+									seated++
+									if strings.Contains(strings.Join(held, " "), got.Address) {
+										t.Fatal("a relay another slot holds: ", what)
+									}
+									continue
+								}
+								free := ""
+								cookieMu.Lock()
+								for _, ref := range cookieRelayList {
+									if !strings.Contains(barred, ref.address) && credsValid(cookieCache[ref.linkID].creds) {
+										free = ref.address
+									}
+								}
+								cookieMu.Unlock()
+								if free != "" {
+									t.Fatal("turned away with a free relay known: ", what)
+								}
+								if h := new(mintHeldOffError); errors.As(err, &h) {
+									off++
+									if ownFailed && !h.late || h.until.After(time.Now().Add(cookieAskAgainFloor)) {
+										t.Fatal("held off behind a request of its own that failed, or for too long: ", what)
+									}
+								} else if failed++; !ownFailed && (known == 0 && !asked["one"] || !asked["two"]) {
+									t.Fatal("failed, with no failure of its own and a call not asked for: ", what)
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		t.Logf("%d worlds: %d seated, %d held off, %d failed", worlds, seated, off, failed)
+		cookieTestMode(t)
+	})
 }
