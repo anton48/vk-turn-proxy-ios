@@ -1272,6 +1272,9 @@ type credPool struct {
 	// bootSeq numbers them (beginBootstrap): what a peer probe's reservation
 	// made for the bootstrap's connection names (peerProbeClaimedLocked).
 	bootSeq uint64
+	// bootAskToken: the bootstrap's next scheduled attempt may ask the peer probe's
+	// alternate whatever the ask's points say — once (noteScheduledBootAttempt).
+	bootAskToken bool
 
 	// Cumulative valid handshake deadlines and corroborated peer-path failures.
 	peerTimeouts uint64

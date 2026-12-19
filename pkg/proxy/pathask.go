@@ -250,6 +250,25 @@ func (cp *credPool) askOnLocked(i int, relay string, now time.Time) *pathAsk {
 	return st
 }
 
+// askOnOffPointsLocked is askOnLocked for an ask that does not wait for its
+// state's next POINT: everything else an ask is bound by stands — one out, the
+// relay's second behind a close, a real refusal's cooldown, the bar's window,
+// room, the relay not marked. For the peer probe's alternate at a scheduled
+// attempt of the bootstrap alone (relayhandshake.go).
+//
+// The ONE body of the rule answers: an open state's ask waits for no point
+// (askDueLocked), so the state is read as open for this one question, under
+// the lock, and left as it was. Caller holds cp.mu.
+func (cp *credPool) askOnOffPointsLocked(i int, relay string, now time.Time) *pathAsk {
+	st := cp.askStateLocked(i, relay)
+	if st == nil || st.open {
+		return cp.askOnLocked(i, relay, now)
+	}
+	st.open = true
+	defer func() { st.open = false }()
+	return cp.askOnLocked(i, relay, now)
+}
+
 // handsOutOnLocked: would a connection that dials relay be handed a seat on
 // slot's credential at `now` — an ordinary one, or an ask of the relay: the two
 // ways a seat is given. What a seat's return asks before it wakes the parked.

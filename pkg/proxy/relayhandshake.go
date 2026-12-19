@@ -138,7 +138,7 @@ func (cp *credPool) planPeerProbeLocked(connIdx int, relay string) {
 				if candidate == relay || probe.alternate != "" && candidate != probe.alternate {
 					continue
 				}
-				if byAsk && cp.peerRelayAskLocked(slot, candidate, time.Now()) == nil || !byAsk && !cp.peerRelayReadyLocked(slot, candidate) {
+				if byAsk && cp.peerRelayAskLocked(slot, candidate, time.Now(), false) == nil || !byAsk && !cp.peerRelayReadyLocked(slot, candidate) {
 					continue
 				}
 				probe.alternate, probe.slot, probe.conn = candidate, slot, connIdx
@@ -163,9 +163,12 @@ func (cp *credPool) planPeerProbeLocked(connIdx int, relay string) {
 // asked of the alternate: the dead relay seven times, the start given up, or
 // up when the stamp ran out — minutes on, past the app's own two.
 // Caller holds cp.mu.
-func (cp *credPool) peerRelayAskLocked(slot int, relay string, now time.Time) *pathAsk {
+func (cp *credPool) peerRelayAskLocked(slot int, relay string, now time.Time, offPoints bool) *pathAsk {
 	if cp.configuredOffLocked(slot) {
 		return nil
+	}
+	if offPoints {
+		return cp.askOnOffPointsLocked(slot, relay, now)
 	}
 	return cp.askOnLocked(slot, relay, now)
 }
@@ -185,21 +188,57 @@ func (cp *credPool) peerProbeClaimedLocked() bool {
 	return probe.pending && (cp.health.now().Before(probe.claimedUntil) || cp.bootstraps > 0 && probe.boot == cp.bootSeq)
 }
 
+// peerProbeReservedLocked: the peer probe has an alternate reserved for
+// connIdx, and the reservation stands. Caller holds cp.mu.
+func (cp *credPool) peerProbeReservedLocked(connIdx int) bool {
+	return cp.peerProbe.conn == connIdx && cp.peerProbeClaimedLocked()
+}
+
+// noteScheduledBootAttempt: the bootstrap is about to make a SCHEDULED attempt
+// (Proxy.startConnections). That attempt's hand-out may ask the probe's
+// alternate between two of the ask's points (handOutPeerProbeAskLocked).
+//
+// 🚫 Without it the wait's asks at the pool's points cost more than they
+// bought: an ask taken at a point leaves the next scheduled attempt with none
+// due, so that attempt went to the relay that had just failed — fifteen
+// seconds in which the next point passed. Measured over 216 restarts with the
+// good relay letting the old seats go every five seconds: 42 later than with
+// no asks in the wait at all, 9 of them out of the app's 120 s; with this,
+// none later and 156 sooner. The price is asks: about half as many again.
+func (cp *credPool) noteScheduledBootAttempt() {
+	cp.mu.Lock()
+	cp.bootAskToken = true
+	cp.mu.Unlock()
+}
+
+// peerProbeReserved: the same, for a waiter that is not asking for a hand-out
+// — the bootstrap behind an attempt whose handshake with the peer timed out
+// (Proxy.bootstrapWait): with an alternate reserved the pool HAS something to
+// say behind that failure — the alternate's seat, its ask of the relay, or
+// the moment of its next ask, which the pool's wake announces (a look arms
+// it: armPathAskWakeLocked).
+func (cp *credPool) peerProbeReserved(connIdx int) bool {
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	return cp.peerProbeReservedLocked(connIdx)
+}
+
 // peerProbeAskLocked names the seat connIdx is handed as the probe's ASK at
 // `now` — its reserved alternate, not ready, with an ask to be made of it —
 // and takes nothing: the one choice behind the hand-out (handOut, ahead of
 // the ordinary pick, which would seat the connection on the relay that has
 // just failed) and behind a waiter's look (lookOfWaiter). A reserved
 // alternate that IS ready is the ordinary pick's (peerProbeChoiceLocked).
-// ok=false: none. Caller holds cp.mu.
-func (cp *credPool) peerProbeAskLocked(connIdx int, now time.Time) (int, string, *pathAsk, bool) {
+// offPoints: the ask does not wait for its next point (the bootstrap's
+// scheduled attempt; never a look). ok=false: none. Caller holds cp.mu.
+func (cp *credPool) peerProbeAskLocked(connIdx int, now time.Time, offPoints bool) (int, string, *pathAsk, bool) {
 	probe := cp.peerProbe
-	if probe.conn != connIdx || !cp.peerProbeClaimedLocked() {
+	if !cp.peerProbeReservedLocked(connIdx) {
 		return -1, "", nil, false
 	}
 	for _, relay := range cp.candidatesLocked(probe.slot) {
 		if relay == probe.alternate {
-			if st := cp.peerRelayAskLocked(probe.slot, relay, now); st != nil {
+			if st := cp.peerRelayAskLocked(probe.slot, relay, now, offPoints); st != nil {
 				return probe.slot, relay, st, true
 			}
 		}
@@ -212,7 +251,16 @@ func (cp *credPool) peerProbeAskLocked(connIdx int, now time.Time) (int, string,
 // an ask's — what askBehindPark does for a hand-out that parked. Caller holds
 // cp.mu.
 func (cp *credPool) handOutPeerProbeAskLocked(connIdx int, now time.Time) (string, *TURNCreds, int, uint64, bool) {
-	slot, relay, st, ok := cp.peerProbeAskLocked(connIdx, now)
+	// The bootstrap's scheduled attempt (noteScheduledBootAttempt) asks the
+	// alternate whether or not the ask's next point is due: its own moments
+	// are ask moments too, as they were before the wait took asks at the
+	// points in between. The token is the scheduled attempt's own hand-out's,
+	// whatever that is handed.
+	offPoints := cp.bootAskToken && connIdx == cp.peerProbe.conn
+	if offPoints {
+		cp.bootAskToken = false
+	}
+	slot, relay, st, ok := cp.peerProbeAskLocked(connIdx, now, offPoints)
 	if !ok {
 		return "", nil, -1, 0, false
 	}
@@ -238,7 +286,7 @@ func (cp *credPool) hasPeerRelayLocked(relay string) bool {
 // Peek and allocation use the same reservation, consumed by handOutLocked.
 func (cp *credPool) peerProbeChoiceLocked(connIdx int) (int, string, bool) {
 	probe := cp.peerProbe
-	if probe.conn != connIdx || !cp.peerProbeClaimedLocked() || !cp.peerRelayReadyLocked(probe.slot, probe.alternate) {
+	if !cp.peerProbeReservedLocked(connIdx) || !cp.peerRelayReadyLocked(probe.slot, probe.alternate) {
 		return 0, "", false
 	}
 	for _, relay := range cp.candidatesLocked(probe.slot) {

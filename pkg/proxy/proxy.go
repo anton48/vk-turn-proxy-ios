@@ -1148,6 +1148,7 @@ attempts:
 			}
 		}
 
+		p.credPool.noteScheduledBootAttempt()
 		err = spawnConn0()
 		if err == nil {
 			log.Printf("proxy: bootstrap attempt %d/%d succeeded", attempt+1, maxBootstrapAttempts)
@@ -1327,7 +1328,14 @@ func (w bootWait) firstEnd() (time.Time, bootWaitEnd) {
 //     failed (isNetworkClassFailure): the pool has nothing to say about
 //     that. The rest is the plain backoff: deaf, to the soft end (a
 //     saturated pool's wait, begun behind such a failure, listens all the
-//     same — w.listenAlways: it has no seat to have failed behind).
+//     same — w.listenAlways: it has no seat to have failed behind) —
+//     UNLESS the peer probe reserved an alternate for conn 0 behind that
+//     failure (credPool.peerProbeReserved): then the pool has the alternate
+//     to say. The wait looks at once and listens on; the alternate — a
+//     seat, or an ask of the relay at each of the ask's points — is an
+//     extra attempt, and what the pool has on the relay that failed is
+//     passed over (waiterLook.left), but for the one dial of it right
+//     behind a scheduled attempt the relay refused.
 //
 // The second result is the latest extra attempt's error, when one was made
 // and failed; the third is the proxy's context's.
@@ -1348,6 +1356,19 @@ func (p *Proxy) bootstrapWait(w bootWait, spawn func() error) (bootWaitEnd, erro
 	var extraErr error // the latest extra attempt's failure
 	early, extras, asks := false, 0, 0
 	again := false // look at the pool once more without waiting for a wake
+	// forProbe: the wait listens on ONLY for the peer probe's alternate — it
+	// would be deaf otherwise, behind a failure the pool has nothing to say
+	// about. From there to its end nothing a wake brings is the scheduled
+	// attempt: a seat is an extra one. 🚫 Brought forward, the scheduled
+	// attempt was spent where the deaf wait had kept it — the bar on the good
+	// relay ran out at the 186th second, the relay still held the old seats,
+	// and the seventh attempt went there instead of the 225th second, where
+	// the start had come up: given up instead.
+	forProbe := false
+	// The next look is the one the wait owes itself right behind the SCHEDULED
+	// attempt's refusal by the relay — the one look in which the relay that
+	// failed the peer is a seat all the same (below).
+	owedAfterScheduled := false
 
 	// behind: what the wait does behind a FAILED ATTEMPT — the scheduled one
 	// it begins behind, and every extra one it makes itself. ONE answer to
@@ -1373,6 +1394,7 @@ func (p *Proxy) bootstrapWait(w bootWait, spawn func() error) (bootWaitEnd, erro
 			// relay marked). The pool acted on it — look at once, on a channel
 			// taken anew, and listen on.
 			again = true
+			owedAfterScheduled = scheduled
 		case bootLeftSilentRelay:
 			// The relay did not answer: this one relay. The pool has moved the
 			// connection's cursor on; no seat on that address again in this
@@ -1396,6 +1418,14 @@ func (p *Proxy) bootstrapWait(w bootWait, spawn func() error) (bootWaitEnd, erro
 			slotCh = nil
 			if !scheduled {
 				toSoftEnd(bootWaitBehindSeat)
+			}
+			// …unless the peer probe reserved an alternate for conn 0 behind
+			// this very failure (relayhandshake.go): then the pool has the
+			// alternate to say — a seat, an ask of the relay now, or the
+			// moment of its next ask. Look at once, on a channel taken anew,
+			// and listen on; the relay that failed is no seat meanwhile.
+			if p.credPool.peerProbeReserved(0) {
+				again, forProbe = true, true
 			}
 		}
 	}
@@ -1432,6 +1462,26 @@ func (p *Proxy) bootstrapWait(w bootWait, spawn func() error) (bootWaitEnd, erro
 			toSoftEnd(bootWaitBehindSeat)
 			continue
 		}
+		firstBehindScheduled := owedAfterScheduled
+		owedAfterScheduled = false
+		if look.left && !firstBehindScheduled {
+			// What the pool has for conn 0 — a seat, or an ask — is on the
+			// relay its handshake with the peer has just timed out on, the
+			// probe's alternate reserved. Not taken while the wait lasts: not
+			// as the scheduled attempt a wake would bring forward (the wait's
+			// own attempts make the pool broadcast), not as an extra one —
+			// fifteen seconds on the relay that failed, across the alternate's
+			// next ask. That ask is what the wait is for; the look has armed
+			// the pool's wake for its moment (armPathAskWakeLocked).
+			//
+			// 🚫 But for the ONE look right behind the scheduled attempt's
+			// refusal by the relay (firstBehindScheduled): there the relay
+			// that failed is dialled once more, as it was before the wait
+			// listened — a failure that was the moment's and not the relay's
+			// is found by that dial, twenty seconds and more ahead of the
+			// next scheduled attempt (measured: 45 s for 60).
+			continue
+		}
 		seat := seatOn != ""
 		switch {
 		case look.ask:
@@ -1442,7 +1492,7 @@ func (p *Proxy) bootstrapWait(w bootWait, spawn func() error) (bootWaitEnd, erro
 			// of the seven a start on a cache the relay still held gave up at its
 			// eightieth second, where a start that asked nothing came up at the
 			// clock's end.
-		case seat && woken:
+		case seat && woken && !forProbe:
 			// The pool's own news — a bench ran out, a clock, a fill landed:
 			// the scheduled attempt, now.
 			if w.floorSeat {

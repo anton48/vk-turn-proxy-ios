@@ -39,14 +39,30 @@ func (s deadRelayStart) on(relay string) (n int) {
 	return n
 }
 
-// restartBesideADeadRelay: a session on the relays `used` (six connections on
-// each, a minute), a stop, and `gap` later a start on the saved file with the
-// app's fresh seed naming `order`. A relay of `dead` accepts an Allocate and its
-// handshake times out at 15 s; a relay of `held` refuses every Allocate until that long
-// behind the stop (the relay has not let the old seats go). VK names `order`
-// at every mint.
+// deadRelayWorld is a restart beside a relay that does not reach the peer: a
+// session on the relays `used` (six connections on each, a minute), a stop,
+// and `gap` later a start on the saved file with the app's fresh seed naming
+// `order`. A relay of `dead` accepts an Allocate and its handshake times out
+// at 15 s — for good, or (heals) until that long behind the START, a failure
+// that was the moment's and not the relay's; a relay of `held` refuses every
+// Allocate until that long behind the STOP (it has not let the old seats go).
+// VK names `order` at every mint.
+type deadRelayWorld struct {
+	order, used []string
+	dead        map[string]bool
+	heals       map[string]time.Duration
+	gap         time.Duration
+	held        map[string]time.Duration
+}
+
 func restartBesideADeadRelay(t *testing.T, order, used []string, dead map[string]bool, gap time.Duration, held map[string]time.Duration) deadRelayStart {
 	t.Helper()
+	return deadRelayWorld{order: order, used: used, dead: dead, gap: gap, held: held}.restart(t)
+}
+
+func (w deadRelayWorld) restart(t *testing.T) deadRelayStart {
+	t.Helper()
+	order, used, dead, gap, held := w.order, w.used, w.dead, w.gap, w.held
 	path := filepath.Join(t.TempDir(), "creds-pool.json")
 	mint := func(context.Context, string, string) (*TURNCreds, error) {
 		return &TURNCreds{Username: futureUser("vk"), Password: "p", Address: order[0], Addresses: append([]string(nil), order...)}, nil
@@ -127,7 +143,7 @@ func restartBesideADeadRelay(t *testing.T, order, used []string, dead map[string
 		}
 		next.noteAllocatedAt(slot, creds, addr, begun, hand)
 		hs := time.Now()
-		if dead[addr] {
+		if heal, heals := w.heals[addr]; dead[addr] && (!heals || time.Since(start) < heal) {
 			time.Sleep(15 * time.Second)
 			next.notePeerHandshakeResult(ctx, 0, hand, addr, handshakeObservation{started: hs, lastRetry: hs.Add(7 * time.Second), ended: time.Now(), timedOut: true}, context.DeadlineExceeded, nil)
 			next.release(slot, creds, addr)
@@ -372,11 +388,11 @@ func TestTheProbeAsksNothingOfASlotSwitchedOff(t *testing.T) {
 		cp := startPool(t, 2, cookieFileOf(t, []string{relayA, relayB}, map[string]time.Duration{relayB: 20 * time.Second}, nil), true)
 		cp.mu.Lock()
 		defer cp.mu.Unlock()
-		if cp.peerRelayAskLocked(1, relayB, time.Now()) == nil {
+		if cp.peerRelayAskLocked(1, relayB, time.Now(), false) == nil {
 			t.Fatal("the fixture: relay B under its stamp has no ask to be made")
 		}
 		cp.override.setServers([]string{relayA})
-		if cp.peerRelayAskLocked(1, relayB, time.Now()) != nil {
+		if cp.peerRelayAskLocked(1, relayB, time.Now(), false) != nil {
 			t.Fatal("an ask was to be made on a slot the list has switched off")
 		}
 	})
@@ -392,8 +408,8 @@ func TestAReadyAlternateComesBeforeAnAsk(t *testing.T) {
 		if p := probeOf(cp); !p.pending || p.alternate != relayC {
 			t.Fatalf("the probe: %+v, want the free relay C reserved, not relay B under its stamp", p)
 		}
-		if look := cp.lookOfWaiter(0); look.on != relayC || look.ask {
-			t.Fatalf("conn 0's look: %+v, want relay C, an ordinary seat", look)
+		if look := cp.lookOfWaiter(0); look.on != relayC || look.ask || look.left {
+			t.Fatalf("conn 0's look: %+v, want relay C, an ordinary seat — and not the relay that failed", look)
 		}
 		addr, l, _ := asked(cp, 0)
 		cp.mu.Lock()
@@ -607,4 +623,245 @@ func TestATurnGivenBackIsTakenAtTheAsksNextPoint(t *testing.T) {
 			t.Fatalf("the next bootstrap's conn 0, behind its own timeout on relay A: %+v, want relay B reserved anew, as an ask", look)
 		}
 	})
+}
+
+// ── The alternate's asks while the bootstrap waits ───────────────────────────
+//
+// Behind a handshake that timed out the bootstrap's wait was deaf, and the
+// alternate was asked at the scheduled attempts alone — 25, 45, 75, 115 s
+// behind the start, the good relay free for up to forty seconds before the
+// next one. With the probe's reservation standing the wait listens: the
+// alternate is asked at each of the ask's own points as well, the scheduled
+// attempts go on asking it at their moments, and the relay that failed is
+// dialled once behind each of those refusals, as before.
+
+// The start is up at the first ask behind the moment the good relay lets the
+// old seats go — a point of the ask's or a scheduled attempt, whichever comes
+// first — in both worlds: the relay that failed free (the session before ran
+// on one relay), and both relays under the file's stamp.
+func TestTheAlternateIsAskedAtItsPointsAndAtEveryScheduledAttempt(t *testing.T) {
+	good, dead := relayA, relayB
+	type row struct{ held, by time.Duration }
+	free := []row{ // (the relay lets go 4 s sooner behind the START than `held` says)
+		{10 * time.Second, 17 * time.Second}, {20 * time.Second, 21500 * time.Millisecond}, {25 * time.Second, 26500 * time.Millisecond},
+		{30 * time.Second, 42 * time.Second}, {45 * time.Second, 46500 * time.Millisecond}, {60 * time.Second, 61500 * time.Millisecond},
+		{75 * time.Second, 76500 * time.Millisecond}, {90 * time.Second, 91500 * time.Millisecond}, {100 * time.Second, 101500 * time.Millisecond},
+		{115 * time.Second, 116500 * time.Millisecond},
+	}
+	parked := []row{
+		{20 * time.Second, 31500 * time.Millisecond}, {35 * time.Second, 36500 * time.Millisecond}, {40 * time.Second, 51500 * time.Millisecond},
+		{55 * time.Second, 61500 * time.Millisecond}, {65 * time.Second, 66500 * time.Millisecond}, {70 * time.Second, 81500 * time.Millisecond},
+		{85 * time.Second, 101500 * time.Millisecond}, {105 * time.Second, 106500 * time.Millisecond},
+	}
+	for _, c := range []struct {
+		name        string
+		order, used []string
+		rows        []row
+	}{
+		{"the relay that fails is free, VK names the good one first", []string{good, dead}, []string{good}, free},
+		{"the relay that fails is free, VK names it first", []string{dead, good}, []string{good}, free},
+		{"both under the stamp, VK names the dead one first", []string{dead, good}, []string{good, dead}, free},
+		{"both under the stamp, VK names the good one first", []string{good, dead}, []string{good, dead}, parked},
+	} {
+		for _, r := range c.rows {
+			inFakeTime(t, fmt.Sprintf("%s, held %v", c.name, r.held), func(t *testing.T) {
+				s := deadRelayWorld{order: c.order, used: c.used, dead: map[string]bool{dead: true}, gap: 4 * time.Second, held: map[string]time.Duration{good: r.held}}.restart(t)
+				if !s.up || s.at > r.by {
+					t.Fatalf("up=%v at %v, handed %v — want conn 0 up by %v: the good relay lets the old seats go %v behind the start", s.up, s.at.Round(100*time.Millisecond), s.dials, r.by, r.held-4*time.Second)
+				}
+			})
+		}
+	}
+}
+
+// A relay whose failure was the moment's — it carries the handshake from the
+// thirtieth second on, while the alternate still holds the old seats — is
+// found by the one dial of it behind the scheduled attempt the alternate
+// refused, not a scheduled attempt later.
+func TestARelayWhoseFailureWasTheMomentsIsDialledBehindARefusedScheduledAsk(t *testing.T) {
+	first, other := relayA, relayB
+	for _, c := range []struct{ heals, held, by time.Duration }{
+		{30 * time.Second, 60 * time.Second, 46500 * time.Millisecond},
+		{30 * time.Second, 121 * time.Second, 46500 * time.Millisecond},
+		{50 * time.Second, 121 * time.Second, 76500 * time.Millisecond},
+	} {
+		inFakeTime(t, fmt.Sprintf("heals at %v, the other held %v", c.heals, c.held), func(t *testing.T) {
+			s := deadRelayWorld{order: []string{first, other}, used: []string{other}, dead: map[string]bool{first: true}, heals: map[string]time.Duration{first: c.heals},
+				gap: 4 * time.Second, held: map[string]time.Duration{other: c.held}}.restart(t)
+			if !s.up || s.at > c.by {
+				t.Fatalf("up=%v at %v, handed %v — want conn 0 up by %v, on the first relay once it carries the handshake", s.up, s.at.Round(100*time.Millisecond), s.dials, c.by)
+			}
+		})
+	}
+}
+
+// The server down — both relays accept and neither carries the handshake:
+// the start is given up when it was, a few dials more and no storm of them.
+func TestWithThePeerDownTheStartIsGivenUpAsItWas(t *testing.T) {
+	a, b := relayA, relayB
+	for _, used := range [][]string{{a}, {a, b}} {
+		inFakeTime(t, fmt.Sprint(len(used)), func(t *testing.T) {
+			s := deadRelayWorld{order: []string{a, b}, used: used, dead: map[string]bool{a: true, b: true}, gap: 4 * time.Second}.restart(t)
+			if s.up || s.at < 314*time.Second || s.at > 325*time.Second || len(s.dials) > 10 {
+				t.Fatalf("up=%v at %v, %d dials %v — want the start given up between 315 and 325 s, ten dials at most", s.up, s.at.Round(time.Second), len(s.dials), s.dials)
+			}
+		})
+	}
+}
+
+// A relay that does not let the old seats go while the bootstrap lasts costs
+// the start none of its scheduled attempts: what a wake brings to a wait that
+// listens for the probe alone is an extra attempt. The good relay free from
+// the 196th second — up by the 226th, as before the wait listened; never free
+// — given up no sooner than it was, and the relay that failed dialled no
+// oftener: once behind each scheduled attempt the good relay refused.
+func TestAWakeInAWaitThatListensForTheProbeSpendsNoScheduledAttempt(t *testing.T) {
+	good, dead := relayA, relayB
+	for _, order := range [][]string{{good, dead}, {dead, good}} {
+		for _, used := range [][]string{{good}, {good, dead}} {
+			name := fmt.Sprintf("VK names the good relay first: %v, the session used %d", order[0] == good, len(used))
+			inFakeTime(t, name+", free at 196 s", func(t *testing.T) {
+				s := deadRelayWorld{order: order, used: used, dead: map[string]bool{dead: true}, gap: 4 * time.Second, held: map[string]time.Duration{good: 200 * time.Second}}.restart(t)
+				if !s.up || s.at > 226*time.Second {
+					t.Fatalf("up=%v at %v, handed %v — want conn 0 up by 226 s", s.up, s.at.Round(100*time.Millisecond), s.dials)
+				}
+			})
+			inFakeTime(t, name+", never free", func(t *testing.T) {
+				s := deadRelayWorld{order: order, used: used, dead: map[string]bool{dead: true}, gap: 4 * time.Second, held: map[string]time.Duration{good: 400 * time.Second}}.restart(t)
+				if s.up || s.at < 214*time.Second || s.on(dead) > 6 {
+					t.Fatalf("up=%v at %v, %d dials of the dead relay, handed %v — want the start given up no sooner than the 215th second, the dead relay dialled six times at most (once behind each scheduled attempt the good one refused)", s.up, s.at.Round(100*time.Millisecond), s.on(dead), s.dials)
+				}
+			})
+		}
+	}
+}
+
+// What a waiter is told of the relay that failed the peer: a seat on it, or an
+// ask of it, is marked as left behind — while the probe's reservation stands,
+// for the connection it was made for.
+func TestAWaitersLookMarksTheRelayThatFailedThePeer(t *testing.T) {
+	stampB := map[string]time.Duration{relayB: 20 * time.Second}
+	both := map[string]time.Duration{relayA: 20 * time.Second, relayB: 20 * time.Second}
+	for _, c := range []struct {
+		name  string
+		stamp map[string]time.Duration
+		boot  bool
+		wait  time.Duration
+		want  waiterLook
+	}{
+		{"a seat on it, the reservation standing", stampB, true, 0, waiterLook{on: relayA, left: true}},
+		{"a seat on it, the reservation run out", stampB, false, relayProbeClaim, waiterLook{on: relayA}},
+		{"an ask of it, the reservation standing", both, true, 2 * time.Second, waiterLook{on: relayA, ask: true, left: true}},
+		{"an ask of it, the reservation run out", both, false, relayProbeClaim, waiterLook{on: relayA, ask: true}},
+	} {
+		inFakeTime(t, c.name, func(t *testing.T) {
+			cookieTestMode(t)
+			cp := startPool(t, 2, cookieFileOf(t, []string{relayA, relayB}, c.stamp, nil), true)
+			if c.boot {
+				cp.beginBootstrap()
+			}
+			l, hand := probeTurnOn(t, cp) // relay A timed out for the peer, relay B asked…
+			cp.markSaturatedAt(l.slot, l.creds, l.addr, time.Now(), hand)
+			cp.release(l.slot, l.creds, l.addr) // …and refused: nothing of relay B's is to be had now
+			time.Sleep(c.wait)
+			if look := cp.lookOfWaiter(0); look != c.want {
+				t.Fatalf("conn 0's look: %+v, want %+v", look, c.want)
+			}
+			if look := cp.lookOfWaiter(1); look.left {
+				t.Fatalf("conn 1's look: %+v — the relay failed conn 0's handshake, not this connection's", look)
+			}
+		})
+	}
+}
+
+// An ask of a THIRD relay — neither the one that failed nor the reserved
+// alternate — is a waiter's to take, reservation or not.
+func TestAWaitersLookLeavesAnAskOfAnotherRelayAlone(t *testing.T) {
+	inFakeTime(t, "third", func(t *testing.T) {
+		cookieTestMode(t)
+		all := map[string]time.Duration{relayA: 20 * time.Second, relayB: 20 * time.Second, relayC: 20 * time.Second}
+		cp := startPool(t, 3, cookieFileOf(t, []string{relayA, relayB, relayC}, all, nil), true)
+		cp.beginBootstrap()
+		l, hand := probeTurnOn(t, cp)
+		cp.markSaturatedAt(l.slot, l.creds, l.addr, time.Now(), hand)
+		cp.release(l.slot, l.creds, l.addr)
+		cp.mu.Lock()
+		st := cp.askStateLocked(0, relayA) // relay A's next ask is somebody's already
+		st.outUntil, st.outHand = time.Now().Add(tcpAskClaim), 1<<40
+		cp.mu.Unlock()
+		if look := cp.lookOfWaiter(0); look != (waiterLook{on: relayC, ask: true}) {
+			t.Fatalf("conn 0's look: %+v, want an ask of relay C, not marked", look)
+		}
+	})
+}
+
+// A scheduled attempt of the bootstrap asks the alternate between two of the
+// ask's points — that attempt's hand-out alone, once; everything else an ask
+// is bound by stands.
+func TestAScheduledAttemptAsksTheAlternateBetweenTwoPoints(t *testing.T) {
+	for _, c := range []struct {
+		name   string
+		before func(t *testing.T, cp *credPool, l askLease)
+		want   string
+	}{
+		{"nothing in the way", nil, relayB},
+		{"another connection's hand-out comes first: the token is not its", func(t *testing.T, cp *credPool, l askLease) {
+			if addr, _, _ := asked(cp, 1); addr != relayA {
+				t.Fatalf("the fixture: conn 1 was handed %q", addr)
+			}
+		}, relayB},
+		{"conn 0's own hand-out came first: the token is spent", func(t *testing.T, cp *credPool, l askLease) {
+			if addr, l2, _ := asked(cp, 0); addr != relayB {
+				t.Fatalf("the fixture: the scheduled attempt was handed %q", addr)
+			} else {
+				cp.release(l2.slot, l2.creds, l2.addr)
+			}
+		}, relayA},
+		{"a real refusal's cooldown stands on the alternate", func(t *testing.T, cp *credPool, l askLease) {
+			cp.mu.Lock()
+			cp.noteQuotaCooldownLocked(l.slot, l.creds, relayB, time.Now().Add(5*time.Minute))
+			cp.mu.Unlock()
+		}, relayA},
+		{"an ask of the alternate is out", func(t *testing.T, cp *credPool, l askLease) {
+			cp.mu.Lock()
+			st := cp.askStateLocked(1, relayB)
+			st.outUntil, st.outHand = time.Now().Add(tcpAskClaim), 1<<40
+			cp.mu.Unlock()
+		}, relayA},
+		{"the bootstrap is over and the reservation run out", func(t *testing.T, cp *credPool, l askLease) {
+			cp.endBootstrap()
+			time.Sleep(relayProbeClaim)
+			cp.noteScheduledBootAttempt()
+		}, relayA},
+	} {
+		inFakeTime(t, c.name, func(t *testing.T) {
+			cookieTestMode(t)
+			cp := startPool(t, 2, cookieFileOf(t, []string{relayA, relayB}, map[string]time.Duration{relayB: 20 * time.Second}, nil), true)
+			cp.beginBootstrap()
+			l, hand := probeTurnOn(t, cp)
+			cp.markSaturatedAt(l.slot, l.creds, l.addr, time.Now(), hand)
+			cp.release(l.slot, l.creds, l.addr)
+			if addr, l2, _ := asked(cp, 0); addr != relayA {
+				t.Fatalf("with no scheduled attempt told, conn 0 was handed %q between two points, want relay A", addr)
+			} else {
+				cp.release(l2.slot, l2.creds, l2.addr)
+			}
+			cp.noteScheduledBootAttempt()
+			if c.before != nil {
+				c.before(t, cp, l)
+			}
+			addr, l3, h3 := asked(cp, 0)
+			if addr != c.want {
+				t.Fatalf("the hand-out was on %q, want %q", addr, c.want)
+			}
+			if addr == relayB {
+				cp.mu.Lock()
+				st, out := cp.askStateLocked(l3.slot, relayB), cp.asksOutLocked(l3.slot, relayB)
+				cp.mu.Unlock()
+				if st.open || st.outHand != h3 || out != 1 {
+					t.Fatalf("the ask off its points: state %+v, asks out %d — want it claimed by this hand-out as an ask, the state not opened", st, out)
+				}
+			}
+		})
+	}
 }

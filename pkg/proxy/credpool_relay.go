@@ -802,6 +802,7 @@ func (cp *credPool) lookForWaiterOn(connIdx int) (seatOn string, mint bool) {
 type waiterLook struct {
 	on   string // the relay the seat is on; "": no seat
 	ask  bool   // the seat is an ASK of the relay (pathask.go): the relay may well refuse it, and the pool will have another at the next point — no news that a slot is ready
+	left bool   // the seat — or the ask — is on the relay this connection's handshake with the peer has just timed out on, the peer probe's alternate reserved (relayhandshake.go): what a waiter waits for then is the alternate, whose asks the pool announces
 	mint bool   // no seat, and a slot is open for a mint
 }
 
@@ -815,17 +816,17 @@ func (cp *credPool) lookOfWaiter(connIdx int) waiterLook {
 		return waiterLook{} // the pause's end has a timer of its own
 	}
 	// The peer probe's ask (relayhandshake.go) is what a hand-out takes first.
-	if _, addr, _, ok := cp.peerProbeAskLocked(connIdx, asked); ok {
+	if _, addr, _, ok := cp.peerProbeAskLocked(connIdx, asked, false); ok {
 		return waiterLook{on: addr, ask: true}
 	}
 	ownSlot := cp.ownSlotLocked(connIdx)
 	if slot, addr, _ := cp.pickAcquireSlotLocked(connIdx, ownSlot, false); slot >= 0 {
-		return waiterLook{on: addr}
+		return waiterLook{on: addr, left: addr == cp.peerProbe.primary && cp.peerProbeReservedLocked(connIdx)}
 	}
 	// …or the seat a hand-out would be given as an ask of the relay behind a
 	// path change (pathask.go) — the same choice, and no claim taken by a look.
 	if _, addr, _, ok := cp.askPeekLocked(connIdx, asked); ok {
-		return waiterLook{on: addr, ask: true}
+		return waiterLook{on: addr, ask: true, left: addr == cp.peerProbe.primary && cp.peerProbeReservedLocked(connIdx)}
 	}
 	if cp.healthParkLocked() != nil {
 		return waiterLook{}
