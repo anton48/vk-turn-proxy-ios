@@ -43,6 +43,14 @@ readonly_mod=-mod=readonly
 goflags=(-count=1 "$readonly_mod")
 [ "$RACE" = "1" ] && goflags+=(-race)
 
+# 🚨 A PACKAGE'S TIME LIMIT IS SAID HERE, NOT LEFT TO THE go COMMAND. Left alone,
+# `go test` ends a package's test binary after ten minutes, and pkg/proxy under
+# the race detector with the slow tests on runs for almost nine: a few more
+# tests and the gate would go red on a panic that names no failing test. The
+# flag is a limit for a HANG, not time to grow into — a package that nears it
+# wants its tests looked at, not the number raised.
+goflags+=(-timeout=15m)
+
 # 🚨 THE GATE RUNS THE SLOW TESTS TOO. A test that waits for a library's own
 # timer (pion refreshes a permission every 120 s) skips itself unless VKTP_SLOW is
 # set, so that a bare `go test` stays quick -- and a test that only a human or a
