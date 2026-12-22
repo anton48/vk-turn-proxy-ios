@@ -13,14 +13,20 @@ package proxy
 import (
 	"context"
 	"errors"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	fhttp "github.com/bogdanfinn/fhttp"
@@ -33,7 +39,8 @@ type dialScript struct {
 	byAddress []string
 	byName    []string
 	fail      map[string]error
-	silent    map[string]bool // an address that never answers: its dial ends with its context
+	silent    map[string]bool // an address that never answers: its dial ends with its context…
+	silentFor time.Duration   // …or, if set, by itself after this long, as a dialer with a timeout does
 	onAddress func(addr string)
 }
 
@@ -48,8 +55,18 @@ func (d *dialScript) dialer(known map[string][]string) *sessionDialer {
 				d.onAddress(addr)
 			}
 			if d.silent[addr] {
-				<-ctx.Done()
-				return nil, ctx.Err()
+				if d.silentFor <= 0 {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				gaveUp := time.NewTimer(d.silentFor)
+				defer gaveUp.Stop()
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-gaveUp.C:
+					return nil, errors.New("i/o timeout")
+				}
 			}
 			if err := d.fail[addr]; err != nil {
 				return nil, err
@@ -224,6 +241,97 @@ func TestSilentAddressesLeaveTheNameItsShareOfTheRequest(t *testing.T) {
 	}
 }
 
+// The request that dials may have less time than its client: a context of its
+// own (the cookie mode's ask-again has ten seconds, a caller's may have any).
+// The addresses' share is of THAT time — whatever the request's end, the name
+// is asked no later than half-way to it, and with a request that has no end
+// of its own the client's share stands. Swept over the request's time and the
+// number of silent addresses, on a clock the test owns; a silent address is
+// given up by its own dialer after sessionDialPerAddress, as the real one's.
+func TestTheNameIsAskedByHalfOfWhateverTimeTheRequestHas(t *testing.T) {
+	const client = 20 * time.Second // the session clients' own timeout
+	budgets := []time.Duration{0, 100 * time.Millisecond, 400 * time.Millisecond, time.Second, 4 * time.Second,
+		9900 * time.Millisecond, 10 * time.Second, 10100 * time.Millisecond, 15 * time.Second,
+		19900 * time.Millisecond, 20 * time.Second, 20100 * time.Millisecond, 30 * time.Second, 5 * time.Minute}
+	// The ceiling: the session clients' own, and none (a dialer built without
+	// one still owes the name half of a request that has an end).
+	for _, ceiling := range []time.Duration{sessionDialAddressesShare(client), 0} {
+		for _, budget := range budgets { // 0: the request has no end of its own
+			for silent := 1; silent <= 5; silent++ {
+				name := fmt.Sprintf("ceiling %v, request %v, %d silent addresses", ceiling, budget, silent)
+				t.Run(name, func(t *testing.T) {
+					synctest.Test(t, func(t *testing.T) {
+						silentSweepCase(t, name, ceiling, budget, silent)
+					})
+				})
+			}
+		}
+	}
+}
+
+func silentSweepCase(t *testing.T, name string, ceiling, budget time.Duration, silent int) {
+	var ips []string
+	quiet := map[string]bool{}
+	for i := 1; i <= silent; i++ {
+		ips = append(ips, fmt.Sprintf("192.0.2.%d", i))
+		quiet[fmt.Sprintf("192.0.2.%d:443", i)] = true
+	}
+	script := &dialScript{silent: quiet, silentFor: sessionDialPerAddress}
+	d := script.dialer(map[string][]string{"calls.test": ips})
+	d.addresses = ceiling
+	ctx, cancel := context.Background(), context.CancelFunc(func() {})
+	if budget > 0 {
+		ctx, cancel = context.WithTimeout(ctx, budget)
+	}
+	defer cancel()
+	start := time.Now()
+	conn, err := d.DialContext(ctx, "tcp", "calls.test:443")
+	took := time.Since(start)
+	if err != nil {
+		t.Fatalf("%s: the dial failed (%v) after %v — the name was never asked", name, err, took)
+	}
+	if got := conn.(scriptedConn).to; got != "calls.test:443" {
+		t.Errorf("%s: connected to %s, want the name", name, got)
+	}
+	// What the addresses may take: half the request's own time, never more
+	// than the ceiling (0: no share at all — every address has its time);
+	// the name is asked at that moment, or sooner if every address gave up
+	// before it.
+	share := ceiling
+	if budget > 0 && (share == 0 || budget/2 < share) {
+		share = budget / 2
+	}
+	want := time.Duration(silent) * sessionDialPerAddress
+	if share > 0 && want > share {
+		want = share
+	}
+	if took != want {
+		t.Errorf("%s: the name was asked %v into the request, want %v", name, took, want)
+	}
+	if budget > 0 && took > budget/2 {
+		t.Errorf("%s: the name was asked %v into a request of %v — later than half-way", name, took, budget)
+	}
+	tried := int((want + sessionDialPerAddress - 1) / sessionDialPerAddress)
+	if len(script.byAddress) != tried {
+		t.Errorf("%s: %d addresses dialled, want %d", name, len(script.byAddress), tried)
+	}
+}
+
+// A request whose time is already over dials nothing at all.
+func TestARequestWithNoTimeLeftDialsNothing(t *testing.T) {
+	script := &dialScript{}
+	d := script.dialer(map[string][]string{"calls.test": {"192.0.2.1"}})
+	d.addresses = 10 * time.Second
+	ctx, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancel()
+	if conn, err := d.DialContext(ctx, "tcp", "calls.test:443"); err == nil {
+		t.Errorf("a dial with the request over returned a connection to %s", conn.(scriptedConn).to)
+	}
+	if len(script.byAddress)+len(script.byName) != 0 {
+		t.Errorf("dialled %v by address and %v by name behind the request's end", script.byAddress, script.byName)
+	}
+}
+
 func TestTheDialersUnderASessionDialer(t *testing.T) {
 	seen := []string{}
 	h := func(network, address string) error { seen = append(seen, address); return nil }
@@ -341,6 +449,99 @@ func TestTheSessionClientsDialWithTheSessionDialer(t *testing.T) {
 		if d.byName == nil || d.byAddress == nil {
 			t.Errorf("%s's dialer lacks a dial", name)
 		}
+	}
+}
+
+// The map is a START's own: a start or a probe that carries none empties it,
+// and the session clients then go by name. (The processes outlive a start —
+// the extension's across connects, the app's across probes.)
+func TestAStartWithNoAddressesEmptiesTheMapOfTheOneBefore(t *testing.T) {
+	t.Cleanup(func() { SetVKHostIPs(nil) })
+	SetVKHostIPs(map[string][]string{"earlier.test": {"192.0.2.9"}})
+	for _, none := range []map[string][]string{nil, {}} {
+		SetVKHostIPs(map[string][]string{"earlier.test": {"192.0.2.9"}})
+		SetVKHostIPs(none)
+		if got := resolvedVKHostIPs("earlier.test"); len(got) != 0 {
+			t.Errorf("behind a start with no addresses (%#v) the earlier start's are still there: %v", none, got)
+		}
+	}
+	script := &dialScript{}
+	d := script.dialer(nil)
+	d.known = resolvedVKHostIPs
+	if _, err := d.DialContext(context.Background(), "tcp", "earlier.test:443"); err != nil {
+		t.Fatal(err)
+	}
+	if len(script.byAddress) != 0 || !reflect.DeepEqual(script.byName, []string{"earlier.test:443"}) {
+		t.Errorf("dialled %v by address and %v by name, want the name alone", script.byAddress, script.byName)
+	}
+}
+
+// …and the bridge hands the map over at every start and every probe, whatever
+// it holds: read on the AST of the bridge's two files — each call of
+// proxy.SetVKHostIPs is a statement of its function's own body, under no
+// condition (a call inside `if len(…) > 0` left the last start's map standing
+// when a start carried none), and there are the three of them: the native
+// start, the csqtt start, the probe.
+func TestEveryStartAndProbeHandsItsAddressMapOver(t *testing.T) {
+	fset := token.NewFileSet()
+	found := map[string]int{}
+	for _, name := range []string{"bridge.go", "csqtt_bridge.go"} {
+		path := filepath.Join("..", "..", "WireGuardBridge", name)
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		isSet := func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return false
+			}
+			sel, ok := call.Fun.(*ast.SelectorExpr)
+			if !ok || sel.Sel.Name != "SetVKHostIPs" {
+				return false
+			}
+			pkg, ok := sel.X.(*ast.Ident)
+			return ok && pkg.Name == "proxy"
+		}
+		for _, decl := range file.Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Body == nil {
+				continue
+			}
+			all := 0
+			ast.Inspect(fn.Body, func(n ast.Node) bool {
+				if isSet(n) {
+					all++
+				}
+				return true
+			})
+			top := 0
+			for _, stmt := range fn.Body.List {
+				if es, ok := stmt.(*ast.ExprStmt); ok && isSet(es.X) {
+					top++
+				}
+			}
+			if all != top {
+				t.Errorf("%s: %s calls proxy.SetVKHostIPs %d time(s) under a condition or in a nested block — a start that carries no addresses must still replace the map", name, fn.Name.Name, all-top)
+			}
+			if all > 0 {
+				found[fn.Name.Name] += all
+			}
+		}
+	}
+	want := map[string]int{"wgStartVKBootstrap": 1, "wgProbeVKCreds": 1}
+	csqttStarts := 0
+	for fn, n := range found {
+		if want[fn] == 0 {
+			csqttStarts += n
+			continue
+		}
+		if n != want[fn] {
+			t.Errorf("%s hands the map over %d times, want %d", fn, n, want[fn])
+		}
+	}
+	if len(found) != 3 || csqttStarts != 1 || found["wgStartVKBootstrap"] != 1 || found["wgProbeVKCreds"] != 1 {
+		t.Errorf("the map is handed over by %v — want the native start, the probe and the csqtt start, once each", found)
 	}
 }
 

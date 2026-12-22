@@ -74,8 +74,10 @@ var (
 	vkHostIPs   = make(map[string][]string) // host (no port) → list of IPs (all A-records)
 )
 
-// SetVKHostIPs replaces the host→[]IP map. Called from bridge.go's
-// wgStartVKBootstrap when proxyConfig is unmarshalled.
+// SetVKHostIPs replaces the host→[]IP map — with an empty one too. Called by
+// every start (bridge.go's wgStartVKBootstrap, csqtt_bridge.go's) and every
+// probe (wgProbeVKCreds), unconditionally: the map is the start's own, and a
+// process that outlives a start must not keep the last one's.
 func SetVKHostIPs(m map[string][]string) {
 	vkHostIPsMu.Lock()
 	defer vkHostIPsMu.Unlock()

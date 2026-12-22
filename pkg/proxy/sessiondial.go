@@ -25,13 +25,20 @@ package proxy
 // them; on a network with no IPv4 source they fail at once (EADDRNOTAVAIL) and
 // the name is what remains.
 //
-// 🚨 The addresses TOGETHER have half the request's time, never all of it
-// (sessionDialAddressesShare). An address that refuses costs nothing; one that
-// is silent costs its five seconds, and a host has as many addresses as its
-// name had — four silent ones would be the request's whole twenty seconds,
-// every request, with the name never asked. Addresses go silent for good
-// where the network changes under a long tunnel, and the name is what worked
-// there before this file: its half is kept for it.
+// 🚨 The addresses TOGETHER have half the request's time, never all of it. An
+// address that refuses costs nothing; one that is silent costs its five
+// seconds, and a host has as many addresses as its name had — four silent ones
+// would be the request's whole twenty seconds, every request, with the name
+// never asked. Addresses go silent for good where the network changes under a
+// long tunnel, and the name is what worked there before this file: its half
+// is kept for it.
+//
+// 🚨 "The request's time" is read off the request that DIALS (its context's
+// deadline — the library puts the client's timeout there too), at the dial:
+// a request may have less than its client (the cookie mode's ask-again has
+// ten seconds), and a share computed once from the client's twenty was all of
+// such a request. The client's own share (sessionDialAddressesShare) is the
+// ceiling, and what a dial with no deadline at all goes by.
 //
 // The dialer underneath is vkDiagDialer's: the dial hook and the line that
 // names the address are on every address tried (dialhook.go).
@@ -60,7 +67,7 @@ type sessionDialer struct {
 	known     func(host string) []string
 	byName    func(ctx context.Context, network, addr string) (net.Conn, error)
 	byAddress func(ctx context.Context, network, addr string) (net.Conn, error)
-	addresses time.Duration // what the addresses may take together (0: no bound of their own)
+	addresses time.Duration // the most the addresses may take together, whatever the request (0: no ceiling)
 }
 
 // newSessionDialer builds the dialer for a client whose whole request may take
@@ -70,10 +77,10 @@ func newSessionDialer(timeout time.Duration, localAddr *net.TCPAddr) *sessionDia
 	return &sessionDialer{known: resolvedVKHostIPs, byName: named.DialContext, byAddress: each.DialContext, addresses: sessionDialAddressesShare(timeout)}
 }
 
-// sessionDialAddressesShare is how long a host's pre-resolved addresses may be
-// tried, all of them together, in a request that may take timeout: half of it,
-// so that the name always has the other half. A client with no timeout of its
-// own gives them two addresses' worth.
+// sessionDialAddressesShare is the ceiling on how long a host's pre-resolved
+// addresses may be tried, all of them together, by a client whose requests may
+// take timeout: half of it. A client with no timeout of its own gives them two
+// addresses' worth. What one dial gets is shareOf's to say.
 func sessionDialAddressesShare(timeout time.Duration) time.Duration {
 	if timeout <= 0 {
 		return 2 * sessionDialPerAddress
@@ -108,6 +115,26 @@ func (s *sessionDialer) Dial(network, addr string) (net.Conn, error) {
 	return s.DialContext(context.Background(), network, addr)
 }
 
+// shareOf is how long the addresses may be tried, together, in the dial that
+// begins at now under ctx: half of what the request still has, and never more
+// than the client's ceiling; 0 is no bound (no deadline, no ceiling). over: the
+// request's deadline has passed.
+func (s *sessionDialer) shareOf(ctx context.Context, now time.Time) (share time.Duration, over bool) {
+	share = s.addresses
+	end, ends := ctx.Deadline()
+	if !ends {
+		return share, false
+	}
+	left := end.Sub(now)
+	if left <= 0 {
+		return 0, true
+	}
+	if half := left / 2; share <= 0 || half < share {
+		share = half
+	}
+	return share, false
+}
+
 func (s *sessionDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil || net.ParseIP(host) != nil {
@@ -117,10 +144,15 @@ func (s *sessionDialer) DialContext(ctx context.Context, network, addr string) (
 	if len(ips) == 0 {
 		return s.byName(ctx, network, addr)
 	}
-	shared := ctx // the addresses' own share of the request's time
-	if s.addresses > 0 {
+	share, over := s.shareOf(ctx, time.Now())
+	if over {
+		return nil, context.DeadlineExceeded // the request's time is up: nothing is dialled for it
+	}
+	shared, spent := ctx, time.Time{} // the addresses' own stretch of the request, and its end
+	if share > 0 {
+		spent = time.Now().Add(share)
 		var done context.CancelFunc
-		shared, done = context.WithTimeout(ctx, s.addresses)
+		shared, done = context.WithDeadline(ctx, spent)
 		defer done()
 	}
 	var last error
@@ -134,7 +166,7 @@ func (s *sessionDialer) DialContext(ctx context.Context, network, addr string) (
 		if ctx.Err() != nil {
 			return nil, derr // the request itself is over: nothing is tried behind it
 		}
-		if shared.Err() != nil {
+		if share > 0 && !time.Now().Before(spent) {
 			break // the addresses' share is spent: what is left of the request is the name's
 		}
 	}

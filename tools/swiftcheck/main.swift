@@ -2689,7 +2689,7 @@ do {
               "…and the repair's names the repair")
         // The wiring.
         var probeTyped = false
-        if let pf = tm.range(of: "private func probeFreshCredWithoutUI(config: TunnelConfig) async -> UIlessProbe {") {
+        if let pf = tm.range(of: "private func probeFreshCredWithoutUI(config: TunnelConfig, vkHostIPs: [String: [String]]) async -> UIlessProbe {") {
             let body = String(tm[pf.upperBound...]).prefix(2200)
             probeTyped = body.contains("return .captcha\n") && body.contains("return .failed") && body.contains("return .seed(address:")
         }
@@ -2704,7 +2704,7 @@ do {
                // releaseHold in the function" would be that one.
                let r = body.range(of: "LiveActivityController.shared.releaseHold()", range: e.upperBound..<body.endIndex),
                let ret = body.range(of: "return .refusedUnseeded(reason: why)"),
-               let start = body.range(of: "try await applyConfigurationAndStart(config: config, seededTURN: seed") {
+               let start = body.range(of: "try await applyConfigurationAndStart(config: config, vkHostIPs: vkHostIPs, seededTURN: seed") {
                 refusal = d.lowerBound < e.lowerBound && e.lowerBound < r.lowerBound && r.lowerBound < ret.lowerBound
                     && ret.lowerBound < start.lowerBound
                     && body.contains("transport: config.useCsqtt ? .csqtt : .native")
@@ -5003,10 +5003,9 @@ do {
     let tm = codeWithoutComments("VKTurnProxy/VKTurnProxy/TunnelManager.swift")
     check(tm.contains("static func turnOverrideHosts(_ servers: [String]) -> [String] {"),
           "TunnelConfig names the override's hostnames (not its IP literals) in one helper")
-    check(tm.contains("let overrideHosts = TunnelConfig.turnOverrideHosts(config.turnServerOverrides)") && tm.contains("self.resolveVKHosts(extra: overrideHosts + workspaceHosts)"),
-          "🚨 connect pre-resolves the override's hostnames beside the VK hosts — the map reaches Go as vk_host_ips")
-    check(tm.contains("nonisolated private func resolveVKHosts(extra: [String]) -> [String: [String]] {"),
-          "resolveVKHosts takes the extra hosts")
+    check(tm.contains("overrideHosts: TunnelConfig.turnOverrideHosts(config.turnServerOverrides))")
+          && CallListRules.hostsResolvedBeforeStart(useCookieAuth: true, link: "", overrideHosts: ["turn.example.org", "turn2.example.org"]).suffix(2) == ["turn.example.org", "turn2.example.org"],
+          "🚨 a start pre-resolves the override's hostnames beside the VK hosts — the map reaches Go as vk_host_ips")
     for f in ["VKTurnProxy/VKTurnProxy/ConfigValidation.swift", "VKTurnProxy/VKTurnProxy/ServerEditView.swift", "VKTurnProxy/VKTurnProxy/AppConfig.swift"] {
         check(!source(f).contains("IP:port"), "\(f) says host:port, not IP:port — a name is accepted")
     }
@@ -5070,7 +5069,7 @@ do {
     // field's own text, entries the parser dropped included.
     check(tm.contains("turnServerOverrideText: s.turnServerOverride,"), "the config carries the override field's own text, unparsed")
     let written = tm.range(of: "TURN relay override as written in the settings:")
-    let resolve = tm.range(of: "let overrideHosts = TunnelConfig.turnOverrideHosts(config.turnServerOverrides)")
+    let resolve = tm.range(of: "let vkHostIPs = await preResolveHosts(config: config, within: nil)")
     check(written != nil && resolve != nil && written!.lowerBound < resolve!.lowerBound, "🚨 the connect logs the override as written before anything acts on the list")
     check(tm.contains("as written in the settings: \\(config.turnServerOverrideText"), "🚨 the line says the field's text, not the parsed list")
 }
@@ -5168,7 +5167,7 @@ do {
           "both pre-bootstrap paths (cookie and anonymous) keep the list a fresh probe named")
     check(tm.contains("return .seed(address: addr, username: user, password: pass, addresses: addrs)")
           && tm.contains("seedAddresses = addresses")
-          && tm.contains("applyConfigurationAndStart(config: config, seededTURN: seed, seedAddresses: seedAddresses)"),
+          && tm.contains("applyConfigurationAndStart(config: config, vkHostIPs: vkHostIPs, seededTURN: seed, seedAddresses: seedAddresses)"),
           "the start without UI (the card, a repair) carries a fresh probe's list too")
     check(tm.contains("seededTURN: seeded,\n                                                 seedAddresses: seedAddresses)")
           && tm.contains("buildProxyConfig(config: config, vkHostIPs: vkHostIPs, seededTURN: seededTURN, seedAddresses: seedAddresses)"),
@@ -5537,6 +5536,8 @@ do {
           "🚨 the WorkSpace calls host and API host are the ones Go's front names (creds_workspace.go)")
     check(goWS.contains("workspaceOKAPIServer = \"https://\(CallListRules.callAPIHost)\"\n"),
           "🚨 the call API host the app resolves before a connect is the one Go's fronts ask (creds_workspace.go's workspaceOKAPIServer)")
+    check(source("pkg/proxy/creds_vkcalls.go").contains("\tvkCallsAPIHost = \"\(CallListRules.vkCallsAPIHost)\"\n"),
+          "🚨 the VK Calls API host the app resolves is the one Go's anonymous path asks first (creds_vkcalls.go's vkCallsAPIHost)")
 
     // — where it is plugged in —
     let tm = source("VKTurnProxy/VKTurnProxy/TunnelManager.swift")
@@ -5545,11 +5546,77 @@ do {
           "both probes — the connect's and the UI-less one — take the link id from the one rule, never from the last path component")
     check(tm.contains("cookieLinks: CallListRules.cookieModeLines(lines),"),
           "the lines handed to cookie mode, and counted for its connection cap, are VK's")
-    check(tm.contains("let workspaceHosts = !config.useCookieAuth && CallListRules.isWorkspaceLink(config.vkLink)\n                ? [CallListRules.workspaceAPIHost] : []")
-          && tm.contains("self.resolveVKHosts(extra: overrideHosts + workspaceHosts)"),
-          "the WorkSpace API host is resolved before the connect when the guest join will run — the first line WorkSpace's, the cookie switch off")
-    check(tm.contains("var hosts = [\"login.vk.ru\", \"api.vk.ru\", \"id.vk.ru\", CallListRules.callAPIHost]\n"),
-          "the call API host is resolved before EVERY connect, beside VK's own three — every mint path ends at it, in every mode (issue #133)")
+    // — the names resolved before a start: the rule, run —
+    do {
+        let ws = "https://\(CallListRules.workspaceCallsHost)/join/0123456789abcdefghij"
+        let vk = "https://vk.ru/call/join/0123456789abcdefghij"
+        let always = ["login.vk.ru", "api.vk.ru", "id.vk.ru", CallListRules.callAPIHost]
+        check(CallListRules.isWorkspaceLink(ws) && !CallListRules.isWorkspaceLink(vk), "(the two fixtures are a WorkSpace link and a VK one)")
+        check(CallListRules.hostsResolvedBeforeStart(useCookieAuth: true, link: vk, overrideHosts: []) == always
+              && CallListRules.hostsResolvedBeforeStart(useCookieAuth: true, link: ws, overrideHosts: []) == always,
+              "in cookie mode a start resolves VK's own three hosts and the call API — every mint path ends at it (issue #133) — and no front's host, whatever the first line")
+        check(CallListRules.hostsResolvedBeforeStart(useCookieAuth: false, link: ws, overrideHosts: []) == always + [CallListRules.workspaceAPIHost],
+              "with the cookie switch off and a WorkSpace link first, the WorkSpace API host is resolved too — and not the VK Calls one")
+        check(CallListRules.hostsResolvedBeforeStart(useCookieAuth: false, link: vk, overrideHosts: []) == always + [CallListRules.vkCallsAPIHost]
+              && CallListRules.hostsResolvedBeforeStart(useCookieAuth: false, link: "", overrideHosts: []) == always + [CallListRules.vkCallsAPIHost],
+              "with the cookie switch off and any other first line, the VK Calls API host is — the anonymous path's first three requests go to it")
+        check(CallListRules.hostsResolvedBeforeStart(useCookieAuth: false, link: vk, overrideHosts: ["relay.example.org", "api.vk.ru", "relay.example.org"])
+              == always + [CallListRules.vkCallsAPIHost, "relay.example.org"],
+              "the override's names come last, each once, and a name already in the list is not asked twice")
+    }
+    // — and where the rule is plugged in: ONE pre-resolution for both ways a start begins —
+    check(tm.components(separatedBy: "CallListRules.hostsResolvedBeforeStart(").count - 1 == 1
+          && tm.components(separatedBy: "self.resolveVKHosts(").count - 1 == 1
+          && tm.components(separatedBy: "self.resolveHost(").count - 1 == 1,
+          "the names are chosen and resolved in one place of TunnelManager (preResolveHosts)")
+    check(tm.components(separatedBy: "await preResolveHosts(config: config, within: ").count - 1 == 2
+          && tm.contains("let vkHostIPs = await preResolveHosts(config: config, within: nil)\n")
+          && tm.contains("let vkHostIPs = await preResolveHosts(config: config, within: Self.uiLessPreResolveBudget)\n"),
+          "🚨 both ways a start begins make it — the Connect button's unbounded, the one without UI (the card's switch, a DIRECT repair) inside a bound")
+    do {
+        var uiLess = false
+        if let sw = tm.range(of: "func switchAndReconnect(") {
+            let body = String(tm[sw.upperBound...]).prefix(7000)
+            if let stop = body.range(of: "await awaitTerminal()"),
+               let pre = body.range(of: "await preResolveHosts(config: config, within: Self.uiLessPreResolveBudget)"),
+               let probe = body.range(of: "await probeFreshCredWithoutUI(config: config, vkHostIPs: vkHostIPs)"),
+               let start = body.range(of: "try await applyConfigurationAndStart(config: config, vkHostIPs: vkHostIPs, seededTURN: seed") {
+                uiLess = stop.lowerBound < pre.lowerBound && pre.lowerBound < probe.lowerBound && probe.lowerBound < start.lowerBound
+            }
+        }
+        check(uiLess, "🚨 the start without UI resolves behind the stop of the old tunnel and hands the addresses to its probe AND to the extension")
+    }
+    check(tm.contains("switch await probeVKCreds(linkID: linkID, vkHostIPsJSON: Self.hostIPsJSON(vkHostIPs)) {")
+          && !tm.contains("vkHostIPsJSON: \"\""),
+          "the UI-less probe is handed the addresses — no probe is called with an empty list spelled out")
+    check(!tm.contains("vkHostIPs: [String: [String]] = [:]")
+          && tm.components(separatedBy: "vkHostIPs: [String: [String]],\n").count - 1 == 2,
+          "🚨 neither the start nor the config builder has a default for the addresses: a caller cannot leave them out")
+    // — the bounded lookups, run —
+    do {
+        let t0 = Date()
+        let fast = BoundedLookups.gather(["a.example", "b.example", "none.example"], within: 5) { $0 == "none.example" ? [] : ["192.0.2.1", $0] }
+        let quick = Date().timeIntervalSince(t0)
+        check(fast == ["a.example": ["192.0.2.1", "a.example"], "b.example": ["192.0.2.1", "b.example"]],
+              "bounded lookups return every name's answer, and no entry for a name with none")
+        check(quick < 2, "…as soon as the last lookup is back — not at the bound (took \(quick) s of 5)")
+        let t1 = Date()
+        let partial = BoundedLookups.gather(["slow.example", "a.example", "slow2.example", "b.example"], within: 0.4) { name in
+            if name.hasPrefix("slow") { Thread.sleep(forTimeInterval: 3) }
+            return ["192.0.2.2"]
+        }
+        let bounded = Date().timeIntervalSince(t1)
+        check(partial == ["a.example": ["192.0.2.2"], "b.example": ["192.0.2.2"]],
+              "🚨 a lookup that is still out at the bound is left out — the names that answered are returned (got \(partial.keys.sorted()))")
+        check(bounded >= 0.35 && bounded < 2, "🚨 …at the bound, not when the slow lookup comes back (took \(bounded) s; the bound 0.4, the slow lookup 3)")
+        let t2 = Date()
+        let serial = BoundedLookups.gather(["a.example", "b.example", "c.example", "d.example"], within: 5) { _ in
+            Thread.sleep(forTimeInterval: 0.3)
+            return ["192.0.2.3"]
+        }
+        let together = Date().timeIntervalSince(t2)
+        check(serial.count == 4 && together < 1.0, "the lookups run at once, not one after another (four of 0.3 s took \(together) s)")
+    }
     let settingsView = source("VKTurnProxy/VKTurnProxy/ContentView.swift")
     let editView = source("VKTurnProxy/VKTurnProxy/ServerEditView.swift")
     let cap = "TunnelConfig.cookieConnCap(callLinks: CallListRules.cookieModeLines(vkLinkLines).count)"

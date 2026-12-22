@@ -533,10 +533,10 @@ func csqttStartImpl(proxyConfigJSON string) int32 {
 	// The same process-wide switches wgStartVKBootstrap applies: the
 	// pre-resolved VK hosts (the extension cannot resolve them itself before
 	// setTunnelNetworkSettings), the captcha-path flag, and cookie auth OFF
-	// unless asked (the extension process is reused across connects).
-	if len(cfg.VKHostIPs) > 0 {
-		proxy.SetVKHostIPs(cfg.VKHostIPs)
-	}
+	// unless asked (the extension process is reused across connects). The
+	// host map is REPLACED by this configuration's, an empty one included: it
+	// belongs to the start, never to an earlier one.
+	proxy.SetVKHostIPs(cfg.VKHostIPs)
 	proxy.SetForceLegacyCaptcha(cfg.ForceLegacyCaptcha)
 	if !cfg.UseCookieAuth {
 		proxy.SetVKCookieAuth(false, "", nil)

@@ -140,6 +140,35 @@ enum CallListRules {
     /// once the tunnel is up (pkg/proxy/sessiondial.go).
     static let callAPIHost = "calls.okcdn.ru"
 
+    /// The API host of the VK Calls app: the anonymous path's first three
+    /// requests go to it, before anything is asked of the call API (Go:
+    /// creds_vkcalls.go's vkCallsAPIHost; swiftcheck compares the two).
+    static let vkCallsAPIHost = "api.vk.me"
+
+    /// VK's own hosts, asked in every mode.
+    static let vkHosts = ["login.vk.ru", "api.vk.ru", "id.vk.ru"]
+
+    /// The names resolved before a start — in the app's process, on the
+    /// physical path — for a profile with this auth mode, this first call link
+    /// and these TURN override names. The addresses are what the probe and
+    /// then the extension dial their requests for credentials by, for the
+    /// tunnel's whole life (pkg/proxy/sessiondial.go): a name that is missing
+    /// here is left to a resolver at every later mint.
+    ///
+    /// VK's hosts and the call API in every mode; with the cookie switch off
+    /// the ONE front the first line selects — WorkSpace's API for a WorkSpace
+    /// link, the VK Calls API for any other; the override's names last. One
+    /// rule for every way a start begins: the Connect button's and the one
+    /// without UI (the card's switch, a DIRECT repair).
+    static func hostsResolvedBeforeStart(useCookieAuth: Bool, link: String, overrideHosts: [String]) -> [String] {
+        var hosts = vkHosts + [callAPIHost]
+        if !useCookieAuth {
+            hosts.append(isWorkspaceLink(link) ? workspaceAPIHost : vkCallsAPIHost)
+        }
+        for host in overrideHosts where !hosts.contains(host) { hosts.append(host) }
+        return hosts
+    }
+
     /// The call's token if `line` is a call link of either kind, nil if it is
     /// anything else.
     static func callToken(_ line: String) -> String? { callLink(line)?.token }
@@ -342,5 +371,39 @@ enum CallListRules {
     /// The receipt shown after Import.
     static func receipt(new: Int, old: Int) -> String {
         "VK call links replaced: \(new) now (\(old) before). No server was added or changed. Reconnect to use them."
+    }
+}
+
+/// Blocking lookups, one per key, all at once — and only as long as the caller
+/// has. What has answered when `within` runs out is returned; a lookup still
+/// out then is left to end by itself and its answer is dropped.
+///
+/// For the names resolved before a start without UI: that start may run
+/// inside a Live Activity intent, whose time is counted, and with a cached
+/// credential it asks nothing else of the network — a resolver that does not
+/// answer must not be what it waits for. A name left out goes to the resolver
+/// later, by name, as every name did before the app resolved any.
+enum BoundedLookups {
+    private final class Answers: @unchecked Sendable {
+        private let lock = NSLock()
+        private var found: [String: [String]] = [:]
+        func put(_ key: String, _ value: [String]) { lock.lock(); found[key] = value; lock.unlock() }
+        func all() -> [String: [String]] { lock.lock(); defer { lock.unlock() }; return found }
+    }
+
+    static func gather(_ keys: [String], within: TimeInterval,
+                       lookup: @escaping @Sendable (String) -> [String]) -> [String: [String]] {
+        let answers = Answers()
+        let group = DispatchGroup()
+        for key in keys {
+            group.enter()
+            DispatchQueue.global(qos: .userInitiated).async {
+                let value = lookup(key)
+                if !value.isEmpty { answers.put(key, value) }
+                group.leave()
+            }
+        }
+        _ = group.wait(timeout: .now() + within)
+        return answers.all()
     }
 }

@@ -336,11 +336,15 @@ func wgStartVKBootstrap(proxyConfigJSON *C.char) C.int32_t {
 		pcfg.NumConns = 1
 	}
 
-	// Apply pre-resolved VK host IPs (set by main app before startVPNTunnel).
+	// The host addresses the app resolved before startVPNTunnel belong to THIS
+	// start, so the map is replaced by whatever this configuration carries —
+	// an empty one too. The extension's process is reused across connects: a
+	// map kept from an earlier start names another network's addresses and
+	// another profile's override hosts, and the session clients dial by it.
 	if len(pcfg.VKHostIPs) > 0 {
 		log.Printf("wgStartVKBootstrap: using %d pre-resolved VK host IPs from main app", len(pcfg.VKHostIPs))
-		proxy.SetVKHostIPs(pcfg.VKHostIPs)
 	}
+	proxy.SetVKHostIPs(pcfg.VKHostIPs)
 	proxy.SetForceLegacyCaptcha(pcfg.ForceLegacyCaptcha)
 	proxy.SetMemstatsFastTicks(pcfg.MemstatsFastTicks)
 	proxy.SetInnerTrafficLog(pcfg.InnerTrafficLog)
@@ -1170,16 +1174,17 @@ func wgProbeVKCreds(linkID, vkHostIPsJSON, savedSID, savedKey, savedToken1, save
 	gSavedToken1 := C.GoString(savedToken1)
 	gSavedClientID := C.GoString(savedClientID)
 
-	// Apply pre-resolved VK host IPs — same as we do in wgStartVKBootstrap,
-	// since the probe happens in the same extension process and the dialer
-	// (utls.go) reads from package-level state.
-	if gHostIPsJSON != "" {
-		var hostIPs map[string][]string
-		if err := json.Unmarshal([]byte(gHostIPsJSON), &hostIPs); err == nil {
-			proxy.SetVKHostIPs(hostIPs)
-			log.Printf("wgProbeVKCreds: applied %d pre-resolved VK host IPs", len(hostIPs))
-		}
+	// The host addresses the caller resolved for THIS probe — as
+	// wgStartVKBootstrap does for a start: the dialers read package-level
+	// state (utls.go, sessiondial.go), and the probe runs in the app's
+	// process, which lives across connects. The map is replaced on every
+	// probe: with none handed over, or a list that does not parse, it is
+	// emptied — never left as an earlier probe's.
+	hostIPs := probeHostIPs(gHostIPsJSON)
+	if len(hostIPs) > 0 {
+		log.Printf("wgProbeVKCreds: applied %d pre-resolved VK host IPs", len(hostIPs))
 	}
+	proxy.SetVKHostIPs(hostIPs)
 
 	resp := map[string]interface{}{}
 	creds, err := proxy.GetVKCreds(gLinkID, nil, gSavedSID, gSavedKey, float64(savedTs), float64(savedAttempt), gSavedToken1, gSavedClientID)
@@ -1222,6 +1227,20 @@ func wgProbeVKCreds(linkID, vkHostIPsJSON, savedSID, savedKey, savedToken1, save
 		out = []byte(fmt.Sprintf(`{"status":"error","message":"marshal failed: %s"}`, mErr.Error()))
 	}
 	return C.CString(string(out))
+}
+
+// probeHostIPs reads the host→addresses list a probe was handed: nil for none,
+// and nil for one that does not parse — whole, a half-read list is not the
+// caller's list.
+func probeHostIPs(js string) map[string][]string {
+	if js == "" {
+		return nil
+	}
+	var m map[string][]string
+	if err := json.Unmarshal([]byte(js), &m); err != nil {
+		return nil
+	}
+	return m
 }
 
 // workspaceCallAnswer is wgCreateWorkspaceCall's answer: the JSON the app

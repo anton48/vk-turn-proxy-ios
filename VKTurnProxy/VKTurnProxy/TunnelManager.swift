@@ -502,14 +502,10 @@ class TunnelManager: ObservableObject {
             if !config.turnServerOverrideText.isEmpty {
                 SharedLogger.shared.log("[AppDebug] TunnelManager.connect: TURN relay override as written in the settings: \(config.turnServerOverrideText)")
             }
-            let overrideHosts = TunnelConfig.turnOverrideHosts(config.turnServerOverrides) // the list's DNS names (#105)
-            // A WorkSpace link's guest join asks the WorkSpace API before the
-            // tunnel is up: resolved here beside VK's hosts, on the physical path.
-            let workspaceHosts = !config.useCookieAuth && CallListRules.isWorkspaceLink(config.vkLink)
-                ? [CallListRules.workspaceAPIHost] : []
-            let vkHostIPs = await Task.detached(priority: .userInitiated) { [self] in
-                self.resolveVKHosts(extra: overrideHosts + workspaceHosts)
-            }.value
+            // Which names: CallListRules.hostsResolvedBeforeStart — VK's, the call
+            // API, the front the first link selects, the override list's DNS
+            // names (#105). Unbounded here: the user is watching this start.
+            let vkHostIPs = await preResolveHosts(config: config, within: nil)
             if attemptCancelled() { return }
             if !vkHostIPs.isEmpty {
                 SharedLogger.shared.log("[AppDebug] TunnelManager.connect: pre-resolved VK hosts: \(vkHostIPs)")
@@ -546,14 +542,7 @@ class TunnelManager: ObservableObject {
             // immediately without another VK round-trip.
             // ----------------------------------------------------------------
             let linkID = CallListRules.probeLinkID(config.vkLink)
-            let hostIPsJSONStr: String = {
-                if !vkHostIPs.isEmpty,
-                   let data = try? JSONSerialization.data(withJSONObject: vkHostIPs),
-                   let str = String(data: data, encoding: .utf8) {
-                    return str
-                }
-                return ""
-            }()
+            let hostIPsJSONStr = Self.hostIPsJSON(vkHostIPs)
 
             var savedSID = ""
             var savedKey = ""
@@ -847,7 +836,7 @@ class TunnelManager: ObservableObject {
         case failed
     }
 
-    private func probeFreshCredWithoutUI(config: TunnelConfig) async -> UIlessProbe {
+    private func probeFreshCredWithoutUI(config: TunnelConfig, vkHostIPs: [String: [String]]) async -> UIlessProbe {
         let linkID = CallListRules.probeLinkID(config.vkLink)
 
         if config.useCookieAuth {
@@ -866,7 +855,7 @@ class TunnelManager: ObservableObject {
             wgSetVKCookieAuth(0, "", "[]")
         }
 
-        switch await probeVKCreds(linkID: linkID, vkHostIPsJSON: "") {
+        switch await probeVKCreds(linkID: linkID, vkHostIPsJSON: Self.hostIPsJSON(vkHostIPs)) {
         case .ok(let addr, let user, let pass, let addrs):
             // VK's own address; the TURN override is applied by the pool at hand-out.
             SharedLogger.shared.log("[AppDebug] live-activity: fresh TURN cred acquired (addr=\(addr))")
@@ -971,6 +960,15 @@ class TunnelManager: ObservableObject {
             }
             return .refusedUncleared(reason: blocked)
         }
+        // The names the probe below and then the extension dial by — the same
+        // pre-resolution the Connect button makes (preResolveHosts), which this
+        // path went without: its probe was handed no addresses and its start
+        // none either, so every request for credentials of such a tunnel
+        // depended on a resolver. Behind the stop for the probe's own reason:
+        // with the old tunnel up the names would be asked through it. Bounded,
+        // because this may be a Live Activity intent, whose time is counted, and
+        // with a cached credential nothing else here waits for the network.
+        let vkHostIPs = await preResolveHosts(config: config, within: Self.uiLessPreResolveBudget)
         // A cached cred is free; otherwise go and get one, exactly as the
         // Connect button does — see probeFreshCredWithoutUI for why the
         // extension cannot be left to do it. The probe runs AFTER the stop on
@@ -980,7 +978,7 @@ class TunnelManager: ObservableObject {
         var seedAddresses: [String] = []  // a fresh probe's relay list; a cached seed has its twin on disk
         var probe: UnseededStartPolicy.Probe = seed == nil ? .failed : .seeded
         if seed == nil {
-            switch await probeFreshCredWithoutUI(config: config) {
+            switch await probeFreshCredWithoutUI(config: config, vkHostIPs: vkHostIPs) {
             case .seed(let address, let username, let password, let addresses):
                 seed = (address, username, password)
                 seedAddresses = addresses
@@ -1009,7 +1007,7 @@ class TunnelManager: ObservableObject {
             return .refusedUnseeded(reason: why)
         }
         do {
-            try await applyConfigurationAndStart(config: config, seededTURN: seed, seedAddresses: seedAddresses)
+            try await applyConfigurationAndStart(config: config, vkHostIPs: vkHostIPs, seededTURN: seed, seedAddresses: seedAddresses)
             // Stay alive long enough to SEE it come up, so the card can be told.
             await awaitConnected()
             return .started
@@ -1042,10 +1040,14 @@ class TunnelManager: ObservableObject {
     /// `seededTURN` is optional here: pass a cached cred when one is at hand (it
     /// seeds credPool slot 0 and saves a VK round-trip) or nil to let the
     /// extension fetch. `vkHostIPs` is what the extension's requests for
-    /// credentials are dialled by (a host it lacks goes to the resolver by name).
+    /// credentials are dialled by (a host it lacks goes to the resolver by name)
+    /// — 🚨 with NO default: every way a start begins hands over what
+    /// preResolveHosts gave it, and a caller that has nothing says so in its
+    /// own text. The extension replaces its map with this one, an empty one
+    /// included.
     func applyConfigurationAndStart(
         config: TunnelConfig,
-        vkHostIPs: [String: [String]] = [:],
+        vkHostIPs: [String: [String]],
         seededTURN: (address: String, username: String, password: String)? = nil,
         seedAddresses: [String] = []
     ) async throws {
@@ -2935,7 +2937,7 @@ class TunnelManager: ObservableObject {
 
     private func buildProxyConfig(
         config: TunnelConfig,
-        vkHostIPs: [String: [String]] = [:],
+        vkHostIPs: [String: [String]],
         seededTURN: (address: String, username: String, password: String)? = nil,
         seedAddresses: [String] = []
     ) -> String {
@@ -3220,24 +3222,59 @@ class TunnelManager: ObservableObject {
     /// fall through them on connect failure — relying on a single IP
     /// is brittle when VK rotates DNS A-records or when an upstream
     /// network path to one specific IP is temporarily unreachable.
-    /// `extra`: the TURN override list's DNS names (turnOverrideHosts) — resolved
-    /// here, on the physical path, so Go dials them by IP from the first attempt.
-    ///
-    /// The list is what the extension's requests for credentials are dialled
-    /// by for the tunnel's whole life (pkg/proxy/sessiondial.go): a host that
-    /// is missing here is left to the extension's resolver at every later
-    /// mint. The call API is asked by every mint path, so it is always in.
-    nonisolated private func resolveVKHosts(extra: [String]) -> [String: [String]] {
-        var hosts = ["login.vk.ru", "api.vk.ru", "id.vk.ru", CallListRules.callAPIHost]
-        for h in extra where !hosts.contains(h) { hosts.append(h) }
+    /// Which names is CallListRules.hostsResolvedBeforeStart's to say; this
+    /// asks them one after another and takes as long as the resolver does.
+    nonisolated private func resolveVKHosts(_ hosts: [String]) -> [String: [String]] {
         var resolved: [String: [String]] = [:]
-
         for host in hosts {
+            let ips = resolveHost(host)
+            if !ips.isEmpty {
+                resolved[host] = ips
+            }
+        }
+        return resolved
+    }
+
+    /// How long the start without UI gives the pre-resolution, all names
+    /// together. A healthy resolver answers each in 30–100 ms.
+    private static let uiLessPreResolveBudget: TimeInterval = 3
+
+    /// The ONE pre-resolution, for every way a start begins — the Connect
+    /// button's and the one without UI. What it returns goes to the probe (as
+    /// JSON) and to the extension (applyConfigurationAndStart), both.
+    ///
+    /// `within` nil: one name after another, as long as it takes. Otherwise
+    /// all names at once and only what answered inside the bound
+    /// (BoundedLookups).
+    private func preResolveHosts(config: TunnelConfig, within: TimeInterval?) async -> [String: [String]] {
+        let hosts = CallListRules.hostsResolvedBeforeStart(
+            useCookieAuth: config.useCookieAuth, link: config.vkLink,
+            overrideHosts: TunnelConfig.turnOverrideHosts(config.turnServerOverrides))
+        return await Task.detached(priority: .userInitiated) { [self] in
+            guard let within else { return self.resolveVKHosts(hosts) }
+            return BoundedLookups.gather(hosts, within: within) { self.resolveHost($0) }
+        }.value
+    }
+
+    /// The map as the probe takes it; "" for an empty one (the probe then
+    /// empties its own).
+    nonisolated private static func hostIPsJSON(_ vkHostIPs: [String: [String]]) -> String {
+        if !vkHostIPs.isEmpty,
+           let data = try? JSONSerialization.data(withJSONObject: vkHostIPs),
+           let str = String(data: data, encoding: .utf8) {
+            return str
+        }
+        return ""
+    }
+
+    /// One name's IPv4 addresses, by the system's resolver; none if it gave none.
+    nonisolated private func resolveHost(_ host: String) -> [String] {
+        do {
             let cfhost = CFHostCreateWithName(nil, host as CFString).takeRetainedValue()
             var info: DarwinBoolean = false
             guard CFHostStartInfoResolution(cfhost, .addresses, nil),
                   let addrs = CFHostGetAddressing(cfhost, &info)?.takeUnretainedValue() as? [Data] else {
-                continue
+                return []
             }
             var ips: [String] = []
             for addrData in addrs {
@@ -3259,12 +3296,8 @@ class TunnelManager: ObservableObject {
                     ips.append(ip)
                 }
             }
-            if !ips.isEmpty {
-                resolved[host] = ips
-            }
+            return ips
         }
-
-        return resolved
     }
 
     /// DIAGNOSTIC (build 167): logs every network interface and the address

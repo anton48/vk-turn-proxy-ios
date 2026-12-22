@@ -352,3 +352,17 @@ func TestHeaderDeclaresExactlyTheExports(t *testing.T) {
 		}
 	}
 }
+
+// The list of addresses a probe is handed (wgProbeVKCreds) replaces the
+// process's map whatever it is: none, and one that does not parse, are an
+// EMPTY map — never a half-read one, never the earlier probe's.
+func TestAProbesHostListIsReadWholeOrNotAtAll(t *testing.T) {
+	if got := probeHostIPs(`{"a.test":["192.0.2.1","192.0.2.2"],"b.test":["192.0.2.3"]}`); len(got) != 2 || len(got["a.test"]) != 2 || got["b.test"][0] != "192.0.2.3" {
+		t.Errorf("a list that parses was read as %v", got)
+	}
+	for _, bad := range []string{"", "not json", `{"a.test":["192.0.2.1"],"b.test":5}`, `{"a.test":["192.0.2.1"]`} {
+		if got := probeHostIPs(bad); len(got) != 0 {
+			t.Errorf("%q was read as %v, want no addresses at all", bad, got)
+		}
+	}
+}
