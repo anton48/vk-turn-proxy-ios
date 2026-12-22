@@ -190,7 +190,7 @@ func TestBehindARequestsEndNothingMoreIsDialled(t *testing.T) {
 // one of its own — never longer than the request's.
 // A silent address costs time, and a host has as many addresses as its name
 // had: together they have a share of the request, and behind it the name is
-// asked while the request still lives — however many addresses were left.
+// asked while the request still lives — every address having had its part.
 func TestSilentAddressesLeaveTheNameItsShareOfTheRequest(t *testing.T) {
 	known := map[string][]string{"calls.test": {"192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"}}
 	for _, c := range []struct {
@@ -199,10 +199,12 @@ func TestSilentAddressesLeaveTheNameItsShareOfTheRequest(t *testing.T) {
 		silent  map[string]bool
 		dialled []string
 	}{
-		{"the first address is silent", nil,
-			map[string]bool{"192.0.2.1:443": true}, []string{"192.0.2.1:443"}},
-		{"the first refuses, the second is silent", map[string]error{"192.0.2.1:443": errors.New("refused")},
-			map[string]bool{"192.0.2.2:443": true}, []string{"192.0.2.1:443", "192.0.2.2:443"}},
+		{"every address is silent", nil,
+			map[string]bool{"192.0.2.1:443": true, "192.0.2.2:443": true, "192.0.2.3:443": true, "192.0.2.4:443": true},
+			[]string{"192.0.2.1:443", "192.0.2.2:443", "192.0.2.3:443", "192.0.2.4:443"}},
+		{"the first refuses, the rest are silent", map[string]error{"192.0.2.1:443": errors.New("refused")},
+			map[string]bool{"192.0.2.2:443": true, "192.0.2.3:443": true, "192.0.2.4:443": true},
+			[]string{"192.0.2.1:443", "192.0.2.2:443", "192.0.2.3:443", "192.0.2.4:443"}},
 	} {
 		script := &dialScript{fail: c.fail, silent: c.silent}
 		d := script.dialer(known)
@@ -224,11 +226,24 @@ func TestSilentAddressesLeaveTheNameItsShareOfTheRequest(t *testing.T) {
 			t.Errorf("%s: connected to %s, want the name", c.what, got)
 		}
 		if !reflect.DeepEqual(script.byAddress, c.dialled) {
-			t.Errorf("%s: addresses dialled %v, want %v — behind the share's end no further address is tried", c.what, script.byAddress, c.dialled)
+			t.Errorf("%s: addresses dialled %v, want %v — each once, inside the share", c.what, script.byAddress, c.dialled)
 		}
 		if !reflect.DeepEqual(script.byName, []string{"calls.test:443"}) {
 			t.Errorf("%s: by name %v, want the name once", c.what, script.byName)
 		}
+	}
+	// An address that comes back LATE — behind the share's end — leaves the
+	// rest nothing: they are not dialled, the name is.
+	late := &dialScript{fail: map[string]error{"192.0.2.1:443": errors.New("i/o timeout")}}
+	late.onAddress = func(string) { time.Sleep(60 * time.Millisecond) }
+	d := late.dialer(known)
+	d.addresses = 40 * time.Millisecond
+	conn, err := d.DialContext(context.Background(), "tcp", "calls.test:443")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := conn.(scriptedConn).to; got != "calls.test:443" || !reflect.DeepEqual(late.byAddress, []string{"192.0.2.1:443"}) {
+		t.Errorf("behind an address that overran the share: connected to %s with %v dialled, want the name and the first address alone", got, late.byAddress)
 	}
 	for _, c := range []struct{ timeout, share time.Duration }{
 		{20 * time.Second, 10 * time.Second}, // the session clients' own: two silent addresses, and ten seconds for the name
@@ -311,9 +326,175 @@ func silentSweepCase(t *testing.T, name string, ceiling, budget time.Duration, s
 	if budget > 0 && took > budget/2 {
 		t.Errorf("%s: the name was asked %v into a request of %v — later than half-way", name, took, budget)
 	}
-	tried := int((want + sessionDialPerAddress - 1) / sessionDialPerAddress)
-	if len(script.byAddress) != tried {
-		t.Errorf("%s: %d addresses dialled, want %d", name, len(script.byAddress), tried)
+	if len(script.byAddress) != silent {
+		t.Errorf("%s: %d addresses dialled, want every one of the %d — the share is divided among them", name, len(script.byAddress), silent)
+	}
+}
+
+// The addresses' share is DIVIDED among the addresses still to be tried, so a
+// silent one cannot take it all: an address that answers is reached wherever
+// it stands in the list, and the name is not asked. (A request of ten seconds
+// with a silent first address and a live second one went to the name after
+// five — and where the name cannot be resolved, which is what the map is for,
+// that was the request.) An address that refuses costs nothing and its time
+// goes to the rest. Swept as the other: the ceiling, the request's time, the
+// number of addresses, where the live one stands, a refusing one in front.
+func TestAnAddressThatAnswersIsReachedBehindSilentOnes(t *testing.T) {
+	const client = 20 * time.Second
+	budgets := []time.Duration{0, 400 * time.Millisecond, time.Second, 4 * time.Second, 10 * time.Second,
+		15 * time.Second, 20 * time.Second, 30 * time.Second, 5 * time.Minute}
+	for _, ceiling := range []time.Duration{sessionDialAddressesShare(client), 0} {
+		for _, budget := range budgets {
+			for total := 1; total <= 5; total++ {
+				for live := 0; live < total; live++ {
+					for _, refusing := range []bool{false, true} {
+						if refusing && live == 0 {
+							continue // the refusing address stands first, the live one behind it
+						}
+						name := fmt.Sprintf("ceiling %v, request %v, %d addresses, the live one at %d, refusing first %v", ceiling, budget, total, live+1, refusing)
+						t.Run(name, func(t *testing.T) {
+							synctest.Test(t, func(t *testing.T) {
+								liveBehindSilentCase(t, name, ceiling, budget, total, live, refusing)
+							})
+						})
+					}
+				}
+			}
+		}
+	}
+}
+
+func liveBehindSilentCase(t *testing.T, name string, ceiling, budget time.Duration, total, live int, refusing bool) {
+	var ips []string
+	quiet, fail := map[string]bool{}, map[string]error{}
+	for i := 0; i < total; i++ {
+		ips = append(ips, fmt.Sprintf("192.0.2.%d", i+1))
+		at := fmt.Sprintf("192.0.2.%d:443", i+1)
+		switch {
+		case i == 0 && refusing:
+			fail[at] = errors.New("connection refused")
+		case i != live:
+			quiet[at] = true
+		}
+	}
+	script := &dialScript{silent: quiet, fail: fail, silentFor: sessionDialPerAddress}
+	d := script.dialer(map[string][]string{"calls.test": ips})
+	d.addresses = ceiling
+	ctx, cancel := context.Background(), context.CancelFunc(func() {})
+	if budget > 0 {
+		ctx, cancel = context.WithTimeout(ctx, budget)
+	}
+	defer cancel()
+	start := time.Now()
+	conn, err := d.DialContext(ctx, "tcp", "calls.test:443")
+	took := time.Since(start)
+	if err != nil {
+		t.Fatalf("%s: the dial failed (%v) after %v", name, err, took)
+	}
+	if got, want := conn.(scriptedConn).to, fmt.Sprintf("192.0.2.%d:443", live+1); got != want {
+		t.Fatalf("%s: connected to %s after %v, want the address that answers, %s (by name: %v)", name, got, took, want, script.byName)
+	}
+	if len(script.byName) != 0 {
+		t.Errorf("%s: the name was asked (%v) though an address answered", name, script.byName)
+	}
+	// What each silent address in front of the live one cost: its equal part
+	// of the share among the addresses that take time (a refusing one takes
+	// none), and never more than an address's own five seconds.
+	share := ceiling
+	if budget > 0 && (share == 0 || budget/2 < share) {
+		share = budget / 2
+	}
+	timed, before := total, live
+	if refusing {
+		timed, before = total-1, live-1
+	}
+	each := sessionDialPerAddress
+	if share > 0 && share/time.Duration(timed) < each {
+		each = share / time.Duration(timed)
+	}
+	want := time.Duration(before) * each
+	if diff := took - want; diff < -time.Microsecond || diff > time.Microsecond {
+		t.Errorf("%s: the live address answered %v into the request, want %v (%d silent in front, %v each)", name, took, want, before, each)
+	}
+	if len(script.byAddress) != live+1 {
+		t.Errorf("%s: %d addresses dialled, want %d", name, len(script.byAddress), live+1)
+	}
+}
+
+// And through the client cookie mode asks with, over real sockets: two
+// addresses resolved by the app, the first silent, the second the server's;
+// no resolver. A request with its own, shorter, time arrives all the same.
+func TestARequestReachesTheSecondAddressWhenTheFirstIsSilentAndNoNameResolves(t *testing.T) {
+	var mu sync.Mutex
+	var hosts []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		hosts = append(hosts, r.Host)
+		mu.Unlock()
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+	_, port, _ := net.SplitHostPort(strings.TrimPrefix(srv.URL, "http://"))
+
+	SetVKHostIPs(map[string][]string{"mint.test": {"192.0.2.1", "127.0.0.1"}})
+	t.Cleanup(func() { SetVKHostIPs(nil) })
+
+	client := newFreshSessionClient()
+	d, ok := client.GetDialer().(*sessionDialer)
+	if !ok {
+		t.Fatalf("the client dials with %T, want the session dialer", client.GetDialer())
+	}
+	var silentDials, nameDials int
+	real := d.byAddress
+	d.byAddress = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if addr == net.JoinHostPort("192.0.2.1", port) { // the silent one: never a packet, only its time
+			mu.Lock()
+			silentDials++
+			mu.Unlock()
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+		return real(ctx, network, addr)
+	}
+	d.byName = func(context.Context, string, string) (net.Conn, error) {
+		mu.Lock()
+		nameDials++
+		mu.Unlock()
+		return nil, errors.New("no resolver answers in this test")
+	}
+
+	// The request's own time, as the cookie mode's ask-again has its own:
+	// two seconds here, so its addresses have one and each of the two a half.
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := fhttp.NewRequestWithContext(ctx, "GET", "http://"+net.JoinHostPort("mint.test", port)+"/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	resp, err := client.Do(req)
+	took := time.Since(start)
+	mu.Lock()
+	silent, named := silentDials, nameDials
+	mu.Unlock()
+	if err != nil {
+		t.Fatalf("the request failed after %v (%v) — the silent address was dialled %d time(s), the name %d: the second address was never reached", took, err, silent, named)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != 200 || string(body) != "ok" {
+		t.Fatalf("status %d, body %q", resp.StatusCode, body)
+	}
+	if silent != 1 || named != 0 {
+		t.Errorf("the silent address was dialled %d time(s) and the name %d, want 1 and 0", silent, named)
+	}
+	if took < 400*time.Millisecond || took > 1500*time.Millisecond {
+		t.Errorf("the request took %v, want about the half second the silent address was given", took)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if !reflect.DeepEqual(hosts, []string{"mint.test:" + port}) {
+		t.Fatalf("the server saw the hosts %v, want the name once", hosts)
 	}
 }
 

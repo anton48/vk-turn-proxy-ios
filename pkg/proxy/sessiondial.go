@@ -33,6 +33,15 @@ package proxy
 // long tunnel, and the name is what worked there before this file: its half
 // is kept for it.
 //
+// 🚨 And the share is DIVIDED among the addresses still to be tried, each
+// time anew: a silent address takes its part and no more, so the one behind
+// it is reached — with the share handed out first come, first served, a
+// ten-second request spent its five seconds on a silent first address and
+// never dialled a second that would have answered, and where no resolver
+// answers (what the map is for) that was the request. An address that refuses
+// costs nothing, and its part goes to the rest; no address has more than
+// sessionDialPerAddress, whatever its part.
+//
 // 🚨 "The request's time" is read off the request that DIALS (its context's
 // deadline — the library puts the client's timeout there too), at the dial:
 // a request may have less than its client (the cookie mode's ask-again has
@@ -54,9 +63,8 @@ import (
 	"golang.org/x/net/proxy"
 )
 
-// sessionDialPerAddress bounds one pre-resolved address: short enough that a
-// dead address leaves the next one, and the name behind them, time inside the
-// request's own twenty seconds.
+// sessionDialPerAddress is the most one pre-resolved address may take, however
+// large its part of the share (DialContext): the dialer's own timeout.
 const sessionDialPerAddress = 5 * time.Second
 
 // sessionDialer is what the session clients dial with. known answers with the
@@ -148,26 +156,31 @@ func (s *sessionDialer) DialContext(ctx context.Context, network, addr string) (
 	if over {
 		return nil, context.DeadlineExceeded // the request's time is up: nothing is dialled for it
 	}
-	shared, spent := ctx, time.Time{} // the addresses' own stretch of the request, and its end
+	spent := time.Time{} // where the addresses' stretch of the request ends
 	if share > 0 {
 		spent = time.Now().Add(share)
-		var done context.CancelFunc
-		shared, done = context.WithDeadline(ctx, spent)
-		defer done()
 	}
 	var last error
 	tried := 0
-	for _, ip := range ips {
-		conn, derr := s.byAddress(shared, network, net.JoinHostPort(ip, port))
+	for i, ip := range ips {
+		each, done := ctx, context.CancelFunc(func() {})
+		if share > 0 {
+			left := time.Until(spent)
+			if left <= 0 {
+				break // the addresses' share is spent: what is left of the request is the name's
+			}
+			// This address's part: what is left of the share, divided among
+			// the addresses still to be tried, this one included.
+			each, done = context.WithTimeout(ctx, left/time.Duration(len(ips)-i))
+		}
+		conn, derr := s.byAddress(each, network, net.JoinHostPort(ip, port))
+		done()
 		if derr == nil {
 			return conn, nil
 		}
 		last, tried = derr, tried+1
 		if ctx.Err() != nil {
 			return nil, derr // the request itself is over: nothing is tried behind it
-		}
-		if share > 0 && !time.Now().Before(spent) {
-			break // the addresses' share is spent: what is left of the request is the name's
 		}
 	}
 	log.Printf("session dial: none of the %d addresses tried (of %d resolved before the tunnel) answered for %s (the last: %v) — its name goes to the resolver", tried, len(ips), host, last)
