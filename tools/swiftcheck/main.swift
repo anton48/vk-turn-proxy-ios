@@ -5610,12 +5610,14 @@ do {
               "🚨 a lookup that is still out at the bound is left out — the names that answered are returned (got \(partial.keys.sorted()))")
         check(bounded >= 0.35 && bounded < 2, "🚨 …at the bound, not when the slow lookup comes back (took \(bounded) s; the bound 0.4, the slow lookup 3)")
         let t2 = Date()
-        let serial = BoundedLookups.gather(["a.example", "b.example", "c.example", "d.example"], within: 5) { _ in
-            Thread.sleep(forTimeInterval: 0.3)
+        // Four lookups of half a second: about 0.5 s side by side, 2 s one
+        // after another — the line between them a second from either.
+        let serial = BoundedLookups.gather(["a.example", "b.example", "c.example", "d.example"], within: 10) { _ in
+            Thread.sleep(forTimeInterval: 0.5)
             return ["192.0.2.3"]
         }
         let together = Date().timeIntervalSince(t2)
-        check(serial.count == 4 && together < 1.0, "the lookups run at once, not one after another (four of 0.3 s took \(together) s)")
+        check(serial.count == 4 && together < 1.5, "the lookups run at once, not one after another (four of 0.5 s took \(together) s)")
     }
     let settingsView = source("VKTurnProxy/VKTurnProxy/ContentView.swift")
     let editView = source("VKTurnProxy/VKTurnProxy/ServerEditView.swift")

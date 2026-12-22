@@ -193,6 +193,10 @@ func TestBehindARequestsEndNothingMoreIsDialled(t *testing.T) {
 // asked while the request still lives — every address having had its part.
 func TestSilentAddressesLeaveTheNameItsShareOfTheRequest(t *testing.T) {
 	known := map[string][]string{"calls.test": {"192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4"}}
+	// On a clock the test owns: each address's part of the share is a few
+	// milliseconds here, and on the machine's clock a loaded run did not get
+	// through four of them in time (one processor and one busy goroutine: red
+	// every time).
 	for _, c := range []struct {
 		what    string
 		fail    map[string]error
@@ -206,47 +210,59 @@ func TestSilentAddressesLeaveTheNameItsShareOfTheRequest(t *testing.T) {
 			map[string]bool{"192.0.2.2:443": true, "192.0.2.3:443": true, "192.0.2.4:443": true},
 			[]string{"192.0.2.1:443", "192.0.2.2:443", "192.0.2.3:443", "192.0.2.4:443"}},
 	} {
-		script := &dialScript{fail: c.fail, silent: c.silent}
-		d := script.dialer(known)
-		d.addresses = 40 * time.Millisecond
-		// The request's own end bounds the test: with no share the silent
-		// address would hold the dial until it.
-		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		conn, err := d.DialContext(ctx, "tcp", "calls.test:443")
-		alive := ctx.Err() == nil
-		cancel()
-		if err != nil {
-			t.Errorf("%s: the dial failed (%v) — the name was not reached inside the request", c.what, err)
-			continue
-		}
-		if !alive {
-			t.Errorf("%s: the request had ended by the time the dial returned", c.what)
-		}
-		if got := conn.(scriptedConn).to; got != "calls.test:443" {
-			t.Errorf("%s: connected to %s, want the name", c.what, got)
-		}
-		if !reflect.DeepEqual(script.byAddress, c.dialled) {
-			t.Errorf("%s: addresses dialled %v, want %v — each once, inside the share", c.what, script.byAddress, c.dialled)
-		}
-		if !reflect.DeepEqual(script.byName, []string{"calls.test:443"}) {
-			t.Errorf("%s: by name %v, want the name once", c.what, script.byName)
-		}
+		t.Run(c.what, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				const share = 40 * time.Millisecond
+				script := &dialScript{fail: c.fail, silent: c.silent}
+				d := script.dialer(known)
+				d.addresses = share
+				// The request's own end bounds the test: with no share the
+				// silent address would hold the dial until it.
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				defer cancel()
+				start := time.Now()
+				conn, err := d.DialContext(ctx, "tcp", "calls.test:443")
+				took := time.Since(start)
+				if err != nil {
+					t.Fatalf("the dial failed (%v) — the name was not reached inside the request", err)
+				}
+				if ctx.Err() != nil {
+					t.Errorf("the request had ended by the time the dial returned")
+				}
+				if got := conn.(scriptedConn).to; got != "calls.test:443" {
+					t.Errorf("connected to %s, want the name", got)
+				}
+				if !reflect.DeepEqual(script.byAddress, c.dialled) {
+					t.Errorf("addresses dialled %v, want %v — each once, inside the share", script.byAddress, c.dialled)
+				}
+				if !reflect.DeepEqual(script.byName, []string{"calls.test:443"}) {
+					t.Errorf("by name %v, want the name once", script.byName)
+				}
+				if diff := took - share; diff < -time.Microsecond || diff > time.Microsecond {
+					t.Errorf("the name was asked %v into the request, want at the share's end, %v", took, share)
+				}
+			})
+		})
 	}
 	// An address that comes back LATE — behind the share's end — leaves the
 	// rest nothing: they are not dialled, the name is.
-	late := &dialScript{fail: map[string]error{"192.0.2.1:443": errors.New("i/o timeout")}}
-	late.onAddress = func(string) { time.Sleep(60 * time.Millisecond) }
-	d := late.dialer(known)
-	d.addresses = 40 * time.Millisecond
-	conn, err := d.DialContext(context.Background(), "tcp", "calls.test:443")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if got := conn.(scriptedConn).to; got != "calls.test:443" || !reflect.DeepEqual(late.byAddress, []string{"192.0.2.1:443"}) {
-		t.Errorf("behind an address that overran the share: connected to %s with %v dialled, want the name and the first address alone", got, late.byAddress)
-	}
+	t.Run("an address that comes back late", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			late := &dialScript{fail: map[string]error{"192.0.2.1:443": errors.New("i/o timeout")}}
+			late.onAddress = func(string) { time.Sleep(60 * time.Millisecond) }
+			d := late.dialer(known)
+			d.addresses = 40 * time.Millisecond
+			conn, err := d.DialContext(context.Background(), "tcp", "calls.test:443")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := conn.(scriptedConn).to; got != "calls.test:443" || !reflect.DeepEqual(late.byAddress, []string{"192.0.2.1:443"}) {
+				t.Errorf("behind an address that overran the share: connected to %s with %v dialled, want the name and the first address alone", got, late.byAddress)
+			}
+		})
+	})
 	for _, c := range []struct{ timeout, share time.Duration }{
-		{20 * time.Second, 10 * time.Second}, // the session clients' own: two silent addresses, and ten seconds for the name
+		{20 * time.Second, 10 * time.Second}, // the session clients' own: ten seconds for the addresses, ten for the name
 		{3 * time.Second, 1500 * time.Millisecond},
 		{0, 2 * sessionDialPerAddress},
 	} {
