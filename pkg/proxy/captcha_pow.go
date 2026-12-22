@@ -599,6 +599,10 @@ func newVKSessionClient(jar fhttp.CookieJar) (tls_client.HttpClient, error) {
 		tls_client.WithClientProfile(clientProfile),
 		tls_client.WithCookieJar(jar),
 		tls_client.WithDialer(vkDiagDialer()), // DIAGNOSTIC (build 167): log requested dial addr+family
+		// The dialer itself: a host the app resolved before the tunnel is dialled
+		// by those addresses (sessiondial.go). It takes the place of the direct
+		// dialer the library builds from the line above, and carries the same hook.
+		tls_client.WithProxyDialerFactory(sessionDialerFactory),
 	}
 	if vkSessionClientExtraOptions != nil {
 		options = append(options, vkSessionClientExtraOptions()...)
@@ -724,6 +728,8 @@ func newFreshSessionClient() tls_client.HttpClient {
 		tls_client.WithClientProfile(clientProfile),
 		tls_client.WithCookieJar(tls_client.NewCookieJar()),
 		tls_client.WithDialer(vkDiagDialer()), // DIAGNOSTIC (build 167): log requested dial addr+family
+		// The dialer itself: pre-resolved hosts by their addresses (sessiondial.go).
+		tls_client.WithProxyDialerFactory(sessionDialerFactory),
 	)
 	if cerr != nil {
 		log.Printf("pow: ERROR creating fresh session client: %v — falling back to singleton", cerr)

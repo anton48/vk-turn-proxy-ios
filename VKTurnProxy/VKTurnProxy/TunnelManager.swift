@@ -1041,7 +1041,8 @@ class TunnelManager: ObservableObject {
     ///
     /// `seededTURN` is optional here: pass a cached cred when one is at hand (it
     /// seeds credPool slot 0 and saves a VK round-trip) or nil to let the
-    /// extension fetch. `vkHostIPs` is only a DNS latency optimisation.
+    /// extension fetch. `vkHostIPs` is what the extension's requests for
+    /// credentials are dialled by (a host it lacks goes to the resolver by name).
     func applyConfigurationAndStart(
         config: TunnelConfig,
         vkHostIPs: [String: [String]] = [:],
@@ -3221,8 +3222,13 @@ class TunnelManager: ObservableObject {
     /// network path to one specific IP is temporarily unreachable.
     /// `extra`: the TURN override list's DNS names (turnOverrideHosts) — resolved
     /// here, on the physical path, so Go dials them by IP from the first attempt.
+    ///
+    /// The list is what the extension's requests for credentials are dialled
+    /// by for the tunnel's whole life (pkg/proxy/sessiondial.go): a host that
+    /// is missing here is left to the extension's resolver at every later
+    /// mint. The call API is asked by every mint path, so it is always in.
     nonisolated private func resolveVKHosts(extra: [String]) -> [String: [String]] {
-        var hosts = ["login.vk.ru", "api.vk.ru", "id.vk.ru"]
+        var hosts = ["login.vk.ru", "api.vk.ru", "id.vk.ru", CallListRules.callAPIHost]
         for h in extra where !hosts.contains(h) { hosts.append(h) }
         var resolved: [String: [String]] = [:]
 

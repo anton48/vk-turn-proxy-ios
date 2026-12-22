@@ -5535,6 +5535,8 @@ do {
     check(goWS.contains("workspaceCallsHost = \"\(CallListRules.workspaceCallsHost)\"")
           && goWS.contains("workspaceAPIBase = \"https://\(CallListRules.workspaceAPIHost)/"),
           "🚨 the WorkSpace calls host and API host are the ones Go's front names (creds_workspace.go)")
+    check(goWS.contains("workspaceOKAPIServer = \"https://\(CallListRules.callAPIHost)\"\n"),
+          "🚨 the call API host the app resolves before a connect is the one Go's fronts ask (creds_workspace.go's workspaceOKAPIServer)")
 
     // — where it is plugged in —
     let tm = source("VKTurnProxy/VKTurnProxy/TunnelManager.swift")
@@ -5546,6 +5548,8 @@ do {
     check(tm.contains("let workspaceHosts = !config.useCookieAuth && CallListRules.isWorkspaceLink(config.vkLink)\n                ? [CallListRules.workspaceAPIHost] : []")
           && tm.contains("self.resolveVKHosts(extra: overrideHosts + workspaceHosts)"),
           "the WorkSpace API host is resolved before the connect when the guest join will run — the first line WorkSpace's, the cookie switch off")
+    check(tm.contains("var hosts = [\"login.vk.ru\", \"api.vk.ru\", \"id.vk.ru\", CallListRules.callAPIHost]\n"),
+          "the call API host is resolved before EVERY connect, beside VK's own three — every mint path ends at it, in every mode (issue #133)")
     let settingsView = source("VKTurnProxy/VKTurnProxy/ContentView.swift")
     let editView = source("VKTurnProxy/VKTurnProxy/ServerEditView.swift")
     let cap = "TunnelConfig.cookieConnCap(callLinks: CallListRules.cookieModeLines(vkLinkLines).count)"

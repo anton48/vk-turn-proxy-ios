@@ -61,6 +61,14 @@ import (
 // pre-resolves VK hosts and passes the IPs through providerConfig; the
 // extension dials by IP for these specific hosts while keeping the
 // original hostname in TLS SNI / Host headers.
+//
+// 🚨 WHO READS IT. For months only dialBrowserTLS below did — the captcha's
+// PoW client — while every request for credentials went through the session
+// clients, which handed the name to the system resolver. They read it too now
+// (sessiondial.go). "Not structurally required" above is a measurement of
+// iOS: where the iOS build runs under macOS the extension's resolver does not
+// answer once the tunnel is up (issue #133), and there the map is what a
+// second credential depends on.
 var (
 	vkHostIPsMu sync.RWMutex
 	vkHostIPs   = make(map[string][]string) // host (no port) → list of IPs (all A-records)

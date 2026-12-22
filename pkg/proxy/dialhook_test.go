@@ -290,7 +290,10 @@ func TestNoHookIsANoOp(t *testing.T) {
 //     ListenPacket call is preceded, in its function, by beforeDial or
 //     beforeDialUDP — except pathSnapshotOSDefault, whose UDP "connect" sends
 //     nothing (it asks the kernel which source address a route would use);
-//   - every tls_client.WithDialer is given vkDiagDialer().
+//   - every tls_client.WithDialer is given vkDiagDialer();
+//   - every tls_client.WithProxyDialerFactory is given sessionDialerFactory —
+//     the factory's dialer takes the place of the one WithDialer names, and
+//     sessiondial.go builds it from vkDiagDialer() alone.
 func TestNoSocketInThePackageBypassesTheDialHook(t *testing.T) {
 	exempt := map[string]bool{"pathSnapshotOSDefault": true}
 	socketCalls := map[string]bool{"Dial": true, "DialUDP": true, "DialTCP": true, "DialTimeout": true, "ListenUDP": true, "ListenPacket": true}
@@ -300,7 +303,7 @@ func TestNoSocketInThePackageBypassesTheDialHook(t *testing.T) {
 	}
 	fset := token.NewFileSet()
 	var problems []string
-	sites := 0
+	sites, factories := 0, 0
 	for _, f := range files {
 		if strings.HasSuffix(f, "_test.go") {
 			continue
@@ -388,6 +391,17 @@ func TestNoSocketInThePackageBypassesTheDialHook(t *testing.T) {
 								problems = append(problems, fset.Position(x.Pos()).String()+": tls_client.WithDialer not given vkDiagDialer()")
 							}
 						}
+						if id, ok := sel.X.(*ast.Ident); ok && id.Name == "tls_client" && sel.Sel.Name == "WithProxyDialerFactory" {
+							sites++
+							factories++
+							arg, isID := (*ast.Ident)(nil), false
+							if len(x.Args) == 1 {
+								arg, isID = x.Args[0].(*ast.Ident)
+							}
+							if !isID || arg.Name != "sessionDialerFactory" {
+								problems = append(problems, fset.Position(x.Pos()).String()+": tls_client.WithProxyDialerFactory not given sessionDialerFactory")
+							}
+						}
 					}
 				}
 				return true
@@ -396,6 +410,9 @@ func TestNoSocketInThePackageBypassesTheDialHook(t *testing.T) {
 	}
 	if sites < 8 {
 		t.Fatalf("the scan found only %d dial sites — it no longer reads what it was written for", sites)
+	}
+	if factories != 2 {
+		t.Fatalf("the scan found %d tls_client.WithProxyDialerFactory calls, want 2 — one a session client constructor (newVKSessionClient, newFreshSessionClient)", factories)
 	}
 	if len(problems) > 0 {
 		t.Fatalf("sockets that bypass the dial hook:\n  %s", strings.Join(problems, "\n  "))

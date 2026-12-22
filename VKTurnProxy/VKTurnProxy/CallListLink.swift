@@ -133,6 +133,13 @@ enum CallListRules {
     static let workspaceCallsHost = "calls.myteam.mail.ru"
     static let workspaceAPIHost = "u.myteam.vmailru.net"
 
+    /// The call API every way of getting TURN credentials ends with — VK's own
+    /// and WorkSpace's (Go: creds_workspace.go's workspaceOKAPIServer; swiftcheck
+    /// compares the two). Resolved before every connect: the extension asks it
+    /// again at each later mint, and must not depend on a resolver for that
+    /// once the tunnel is up (pkg/proxy/sessiondial.go).
+    static let callAPIHost = "calls.okcdn.ru"
+
     /// The call's token if `line` is a call link of either kind, nil if it is
     /// anything else.
     static func callToken(_ line: String) -> String? { callLink(line)?.token }
