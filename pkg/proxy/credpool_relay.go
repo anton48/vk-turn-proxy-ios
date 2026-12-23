@@ -357,6 +357,9 @@ func (cp *credPool) unlimitedFirstLocked(alive []string) (string, bool) {
 //     there first — it is dialled last, behind every untried relay, as the
 //     hand-out orders the slots (pickAcquireSlotLocked's two rounds).
 //
+// And where the address so found has no seat for the connection while a
+// heard relay is among the candidates, an address that has one is handed.
+//
 // Alone, a relay is dialled again (nothing else to dial).
 //
 // A review of 0cc31e0, both halves: under `O:0,$vkurls` with O silent to a
@@ -391,7 +394,42 @@ func (cp *credPool) cursorPickLocked(slot int, alive []string, connIdx int) stri
 			}
 		}
 	}
-	return cp.cursorAtLocked(round, connIdx)
+	pick := cp.cursorAtLocked(round, connIdx)
+	if cp.seatableOnLocked(slot, pick) {
+		return pick
+	}
+	// The cursor's address has no seat for this connection. With a relay
+	// heard beside its streak among the candidates the credential reads as
+	// READY by that relay's voice — so it hands an address that HAS a seat,
+	// the cursor over those, the heard relay among them: the whole walk
+	// could come back to the very address just found without one, and the
+	// connection parked beside a heard relay with seats free (a review of
+	// 14625b4: A silent to it and heard, B answering 486 — three asks, three
+	// parks). With no seat anywhere, or no relay heard, the pick stays what
+	// it was: the hand-out's own waits and the mint take it from there.
+	anyHeard := false
+	for _, a := range round {
+		anyHeard = anyHeard || heard(a)
+	}
+	if anyHeard {
+		// 🚫 Not the relay this connection's own latest attempt has just found
+		// silent: handed again and again it is all the connection ever gets —
+		// A, A, A… with no mint, where a fresh credential seats it at once
+		// (measured: six asks, six timeouts, nothing minted; the code before
+		// minted once and was up). It is asked once more behind another
+		// address's refusal, not behind its own silence.
+		missed, hasMiss := cp.relayMissLocked(connIdx)
+		seats := make([]string, 0, len(round))
+		for _, a := range round {
+			if cp.seatableOnLocked(slot, a) && !(hasMiss && a == missed) {
+				seats = append(seats, a)
+			}
+		}
+		if len(seats) > 0 {
+			return cp.cursorAtLocked(seats, connIdx)
+		}
+	}
+	return pick
 }
 
 // cursorAtLocked: the address of round at connIdx's cursor.

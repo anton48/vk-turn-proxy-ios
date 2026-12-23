@@ -904,9 +904,12 @@ func TestARunOutRetrysBookingIsTakenBackOnce(t *testing.T) {
 // session; every relay's seats free, full, or (the others) benched behind a
 // 486; the connection's cursor at 0, 1 or 2. 216 worlds. What the pick hands
 // is the cursor's address of the whole walk — as it was before the heard
-// relay stood aside — except where the first relay is heard beside its streak
-// AND the cursor's address of the others has a seat: then that one. And where
-// the address so found has a seat, the hand-out hands it.
+// relay stood aside — except where the first relay is heard beside its
+// streak: then the cursor's address of the OTHERS where that has a seat, else
+// the walk's own where that has one, else an address that has a seat. Where
+// the address so found has a seat, the hand-out hands it; and, said from
+// outside the rule, with the first relay heard and a seat anywhere the
+// connection is seated.
 func TestThePickInsideOneCredentialOverSmallWorlds(t *testing.T) {
 	const (
 		untried = iota
@@ -972,21 +975,38 @@ func TestThePickInsideOneCredentialOverSmallWorlds(t *testing.T) {
 								t.Fatalf("%s: the fixture — %s seatable=%v", name, relay, got)
 							}
 						}
-						want := relays[cursor%len(relays)]
+						walk := relays[cursor%len(relays)] // the cursor's address of the whole walk: the pick as it always was
+						var seats []string
+						for _, relay := range relays {
+							if seat[relay] == free {
+								seats = append(seats, relay)
+							}
+						}
+						want := walk
 						if stateA == streakHeard {
-							if in := others[cursor%len(others)]; seat[in] == free {
-								want = in
+							switch in := others[cursor%len(others)]; {
+							case seat[in] == free:
+								want = in // the heard relay stands aside for an address with a seat
+							case seat[walk] == free:
+								// nothing stands aside: the walk's own address
+							case len(seats) > 0:
+								want = seats[cursor%len(seats)] // no seat on the walk's address: one that has a seat
 							}
 						}
 						got := cp.peekAddrLocked(0, 30)
 						cp.mu.Unlock()
+						addr, _, _, err := cp.get(30, false)
 						bad := ""
-						if got != want {
+						switch {
+						case got != want:
 							bad = fmt.Sprintf("the pick is %s, want %s", got, want)
-						} else if seat[want] == free {
-							if addr, _, _, err := cp.get(30, false); err != nil || addr != want {
-								bad = fmt.Sprintf("%s has a seat, and the hand-out gave %q (%v)", want, addr, err)
-							}
+						case seat[want] == free && (err != nil || addr != want):
+							bad = fmt.Sprintf("%s has a seat, and the hand-out gave %q (%v)", want, addr, err)
+						// Stated from OUTSIDE the rule: a relay heard beside its streak
+						// makes the credential ready, so with a seat anywhere on it the
+						// connection is seated — on an address that has one.
+						case stateA == streakHeard && len(seats) > 0 && (err != nil || seat[addr] != free):
+							bad = fmt.Sprintf("A is heard and %d address(es) have a seat, and the hand-out gave %q (%v)", len(seats), addr, err)
 						}
 						if bad != "" {
 							if wrong++; wrong <= 6 {
@@ -1003,5 +1023,147 @@ func TestThePickInsideOneCredentialOverSmallWorlds(t *testing.T) {
 	}
 	if wrong > 0 {
 		t.Errorf("%d of %d worlds wrong", wrong, worlds)
+	}
+}
+
+// A review of 14625b4: the walk over the whole round could hand the very
+// address that had just been found to have no seat. One connection times out
+// on A — heard on its session — is handed B and meets a 486 there; its cursor
+// stands on B, B is benched, and A has seats: it is handed A, not parked. So
+// under the user's own relay without a quota ahead of VK's; and with three
+// relays, the first two full and the third free, the third.
+func TestAConnectionIsNotParkedBesideASeatWhereARelayIsHeard(t *testing.T) {
+	for _, c := range []struct {
+		what    string
+		servers string
+	}{
+		{"two relays of VK's", ""},
+		{"the own relay without a quota, ahead of VK's", relayA + ":0," + TURNServersVK},
+	} {
+		t.Run(c.what, func(t *testing.T) {
+			var cp *credPool
+			var clock *time.Time
+			var heard map[int]time.Time
+			if c.servers == "" {
+				cp, clock, heard = asleepPool(t, false, relayA, relayB)
+			} else {
+				cp, clock, heard = asleepPool(t, false, relayB)
+				servers, err := ParseTURNServers(c.servers)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cp.setOverride(turnOverride{servers: servers})
+			}
+			establish(t, cp, clock, 0, relayA)
+			*clock = clock.Add(30 * time.Second)
+			if addr, _, _ := failOn(t, cp, clock, 1, 8*time.Second, false); addr != relayA {
+				t.Fatalf("conn 1 was handed %s, want A", addr)
+			}
+			heard[0] = *clock
+			*clock = clock.Add(time.Second)
+			addr, creds, slot := mustGet(t, cp, 1)
+			if addr != relayB {
+				t.Fatalf("behind A's silence conn 1 was handed %s, want B", addr)
+			}
+			cp.release(slot, creds, "486")
+			cp.markSaturated(slot, creds, relayB)
+			for ask := 0; ask < 3; ask++ {
+				*clock = clock.Add(time.Second)
+				heard[0] = *clock
+				addr, creds, slot, err := cp.get(1, false)
+				if err != nil || addr != relayA {
+					t.Fatalf("ask %d behind B's 486: handed %q (%v), want A — it is heard and has seats", ask, addr, err)
+				}
+				cp.release(slot, creds, "asked again")
+			}
+		})
+	}
+	t.Run("three relays: the first two full, the third free", func(t *testing.T) {
+		cp, clock, heard := asleepPool(t, false, relayA, relayB, relayC)
+		establish(t, cp, clock, 0, relayA)
+		*clock = clock.Add(30 * time.Second)
+		if addr, _, _ := failOn(t, cp, clock, 1, 8*time.Second, false); addr != relayA {
+			t.Fatalf("conn 1 was handed %s, want A", addr)
+		}
+		heard[0] = *clock
+		cp.mu.Lock()
+		for n := 0; n < connsPerSlot; n++ {
+			cp.seatLocked(0, relayB)
+		}
+		for cp.roomOnLocked(0, relayA) {
+			cp.seatLocked(0, relayA)
+		}
+		cp.mu.Unlock()
+		*clock = clock.Add(time.Second)
+		if addr, _, _, err := cp.get(20, false); err != nil || addr != relayC {
+			t.Fatalf("A and B full, C free: handed %q (%v), want C", addr, err)
+		}
+	})
+}
+
+// …and where the heard relay takes no NEW connections at all: behind the
+// other relay's 486 the connection is handed it once more — and behind THAT
+// timeout not again. With a slot to mint into, a fresh credential seats it;
+// handed its silent relay over and over it would never have asked for one.
+// With nothing to mint into it waits, as it did before the voice counted.
+func TestAHeardRelayThatTakesNoNewConnectionsIsNotHandedOverAndOver(t *testing.T) {
+	for _, c := range []struct {
+		what  string
+		slots int
+		want  string
+		mints int32
+	}{
+		{"a slot to mint into", 3, "A B", 1},
+		{"no slot to mint into", 1, "A park park", 0},
+	} {
+		t.Run(c.what, func(t *testing.T) {
+			cp, mints, clock := relayPoolN(t, "", c.slots, relayA, relayB)
+			heard := map[int]time.Time{}
+			cp.heardAt = func(conn int) int64 {
+				if at, ok := heard[conn]; ok {
+					return at.UnixNano()
+				}
+				return 0
+			}
+			cp.seedSlot(0, relayA, &TURNCreds{Username: futureUser("old sessions only"), Password: "pw", Address: relayA, Addresses: []string{relayA, relayB}})
+			establish(t, cp, clock, 0, relayA)
+			*clock = clock.Add(30 * time.Second)
+			if addr, _, _ := failOn(t, cp, clock, 1, 8*time.Second, false); addr != relayA {
+				t.Fatalf("conn 1 was handed %s, want A", addr)
+			}
+			heard[0] = *clock
+			*clock = clock.Add(time.Second)
+			addr, creds, slot := mustGet(t, cp, 1)
+			if addr != relayB {
+				t.Fatalf("behind A's silence conn 1 was handed %s, want B", addr)
+			}
+			cp.release(slot, creds, "486")
+			cp.markSaturated(slot, creds, relayB)
+			var handed []string
+			before := mints.Load()
+			for ask := 0; ask < 3; ask++ {
+				*clock = clock.Add(time.Second)
+				heard[0] = *clock
+				addr, creds, slot, err := cp.get(1, false)
+				if err != nil {
+					handed = append(handed, "park")
+					continue
+				}
+				handed = append(handed, map[string]string{relayA: "A", relayB: "B"}[addr])
+				gen := cp.handStampOf(1)
+				start := *clock
+				*clock = clock.Add(8 * time.Second)
+				heard[0] = *clock
+				if addr == relayB { // a fresh credential's seat on B
+					cp.noteAllocatedAt(slot, creds, addr, start, gen)
+					break
+				}
+				cp.release(slot, creds, "timed out")
+				cp.noteRelayFailureSeen(1, slot, creds, addr, start, true, gen, false)
+			}
+			if got := strings.Join(handed, " "); got != c.want || mints.Load()-before != c.mints {
+				t.Fatalf("handed %s with %d minted, want %s with %d", got, mints.Load()-before, c.want, c.mints)
+			}
+		})
 	}
 }
