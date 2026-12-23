@@ -198,7 +198,7 @@ func (cp *credPool) pickAddrLocked(slot, connIdx int) (string, bool) {
 		if addr, ok := cp.unlimitedFirstLocked(alive); ok {
 			return addr, true
 		}
-		return cp.cursorPickLocked(alive, connIdx), true
+		return cp.cursorPickLocked(slot, alive, connIdx), true
 	}
 	addr, ok, _ := cp.health.probe(cands)
 	if ok {
@@ -351,10 +351,11 @@ func (cp *credPool) unlimitedFirstLocked(alive []string) (string, bool) {
 //     it is what makes the credential ready (hasCandidate), and it has its
 //     turn like any other;
 //   - a relay heard beside its streak, while a candidate with NO streak is
-//     left: nothing will ever mark it, so the cursor of every connection that
-//     comes would pay its timeout there first — it is dialled last, behind
-//     every untried relay, as the hand-out orders the slots
-//     (pickAcquireSlotLocked's two rounds).
+//     left AND what the cursor hands in its place is an address the slot
+//     can seat this connection on (seatableOnLocked): nothing will ever mark
+//     it, so the cursor of every connection that comes would pay its timeout
+//     there first — it is dialled last, behind every untried relay, as the
+//     hand-out orders the slots (pickAcquireSlotLocked's two rounds).
 //
 // Alone, a relay is dialled again (nothing else to dial).
 //
@@ -364,7 +365,7 @@ func (cp *credPool) unlimitedFirstLocked(alive []string) (string, bool) {
 // ever (O, B, B, B… where two ordinary relays go A, B, A); and a relay that
 // serves its old sessions and takes no new ones was handed to each NEXT
 // connection, its cursor at zero, with an untried relay beside it.
-func (cp *credPool) cursorPickLocked(alive []string, connIdx int) string {
+func (cp *credPool) cursorPickLocked(slot int, alive []string, connIdx int) string {
 	heard := func(a string) bool { return cp.health.heardBeside(a, cp.health.rec[a]) }
 	round := alive
 	if len(alive) > 1 && cp.override.unlimited(alive[0]) && !heard(alive[0]) {
@@ -377,10 +378,24 @@ func (cp *credPool) cursorPickLocked(alive []string, connIdx int) string {
 				ahead = append(ahead, a)
 			}
 		}
-		if len(ahead) > 0 { // (always: an untried relay has no streak to be heard beside — and an empty round would be a division by zero in the hand-out)
-			round = ahead
+		// 🚫 Only for an address the slot can SEAT this connection on now.
+		// «Untried» says nothing of that: with the untried relay's quota
+		// full, or benched behind a 486, the heard relay — its seats free —
+		// stood aside for an address the hand-out then refused, and the
+		// connection parked beside a seat (a review of 5d895e7). Where what
+		// would be handed in the heard relay's place has no seat, nothing
+		// stands aside: the walk is over the whole round, as it was.
+		if len(ahead) > 0 { // (always: an untried relay has no streak to be heard beside — and an empty walk would be a division by zero in the hand-out)
+			if addr := cp.cursorAtLocked(ahead, connIdx); cp.seatableOnLocked(slot, addr) {
+				return addr
+			}
 		}
 	}
+	return cp.cursorAtLocked(round, connIdx)
+}
+
+// cursorAtLocked: the address of round at connIdx's cursor.
+func (cp *credPool) cursorAtLocked(round []string, connIdx int) string {
 	i := cp.cursor[connIdx] % len(round)
 	if i < 0 {
 		i = -i
@@ -467,6 +482,17 @@ func (cp *credPool) noteRelayFailureSeen(connIdx, slot int, creds *TURNCreds, ad
 		return
 	}
 	cp.mu.Lock()
+	if start.Before(cp.health.pathChangedAt) {
+		// The OLD network's failure, reported behind the path change: it says
+		// nothing of this one — not to the health (failed leaves it out), and
+		// not to the connection either: its cursor and its miss were cleared
+		// at the change, and moved here they sent the new network's first
+		// dial to the second relay (a review of 5d895e7; the cursor's half is
+		// older than that commit).
+		cp.mu.Unlock()
+		log.Printf("credpool: conn %d: the relay's silence belongs to the network before the path change — not counted", connIdx)
+		return
+	}
 	if silent && asleep {
 		freed := cp.health.releaseClaim(addr, start)
 		cp.mu.Unlock()
@@ -1015,6 +1041,7 @@ func (cp *credPool) pathChangedHealthLocked() {
 	}
 	cp.health.pathChanged()
 	cp.cursor = map[int]int{}
+	cp.relayMiss = map[int]relayMiss{} // read by the pick now (cursorAtLocked): what a connection found silent on the old network is no miss on this one
 	cp.peerHandshakes = map[int]peerHandshake{}
 	cp.peerFailures = map[string]handshakeObservation{}
 	cp.peerProbe = relayHandshakeProbe{}

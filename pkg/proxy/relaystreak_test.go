@@ -772,3 +772,236 @@ func TestARunOutRetrysBookingIsTakenBackOnlyByItsOwnerAndOnlyInTime(t *testing.T
 		}
 	})
 }
+
+// A review of 5d895e7, three findings on the pick's new order.
+
+// 1. A relay heard beside its streak stands aside for an untried one only
+// where the slot can SEAT a connection on what is handed in its place. With
+// the other relay's quota full, or benched behind a 486, the heard relay —
+// its seats free — is the address, as it was before the order changed; a
+// park, with a seat at hand, is not.
+func TestAHeardRelayStandsAsideOnlyForAnAddressWithASeat(t *testing.T) {
+	for _, c := range []struct {
+		what   string
+		relays []string
+		want   string
+	}{
+		{"the other relay free", []string{relayA, relayB}, "B"},
+		{"the other relay's quota full", []string{relayA, relayB}, "A"},
+		{"the other relay benched behind a 486", []string{relayA, relayB}, "A"},
+		{"three relays: the second full, the third free", []string{relayA, relayB, relayC}, "A"},
+	} {
+		t.Run(c.what, func(t *testing.T) {
+			cp, clock, heard := asleepPool(t, false, c.relays...)
+			establish(t, cp, clock, 0, relayA)
+			*clock = clock.Add(30 * time.Second)
+			if addr, _, _ := failOn(t, cp, clock, 1, 8*time.Second, false); addr != relayA {
+				t.Fatalf("conn 1 was handed %s, want A", addr)
+			}
+			heard[0] = *clock
+			*clock = clock.Add(time.Second)
+			switch {
+			case strings.Contains(c.what, "full"):
+				for conn := 2; conn < 2+connsPerSlot; conn++ { // ten seats on B, held
+					if addr, _, _ := mustGet(t, cp, conn); addr != relayB {
+						t.Fatalf("conn %d was handed %s, want B", conn, addr)
+					}
+				}
+			case strings.Contains(c.what, "486"):
+				addr, creds, slot := mustGet(t, cp, 2)
+				if addr != relayB {
+					t.Fatalf("conn 2 was handed %s, want B", addr)
+				}
+				cp.release(slot, creds, "486")
+				cp.markSaturated(slot, creds, relayB)
+			}
+			if !streakOpen(cp, relayA) {
+				t.Fatal("the fixture: A's streak is not open")
+			}
+			got := "park"
+			if addr, _, _, err := cp.get(20, false); err == nil {
+				got = map[string]string{relayA: "A", relayB: "B", relayC: "C"}[addr]
+			}
+			if got != c.want {
+				t.Fatalf("the next connection: %s, want %s", got, c.want)
+			}
+		})
+	}
+}
+
+// 2. What a connection found silent on the OLD network says nothing of where
+// it dials on the new one: a path change clears the miss with the cursor, and
+// a failure of an attempt begun before the change — reported behind it —
+// moves neither.
+func TestARelayFoundSilentOnTheOldNetworkIsNoMissOnTheNew(t *testing.T) {
+	for _, late := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the failure reported behind the change=%v", late), func(t *testing.T) {
+			cp, clock, _ := asleepPool(t, false, relayA, relayB)
+			*clock = clock.Add(time.Second)
+			addr, creds, slot := mustGet(t, cp, 1)
+			if addr != relayA {
+				t.Fatalf("conn 1 was handed %s, want A", addr)
+			}
+			gen := cp.handStampOf(1)
+			cp.release(slot, creds, "timed out")
+			start := *clock
+			*clock = clock.Add(8 * time.Second)
+			if !late {
+				cp.noteRelayFailureSeen(1, slot, creds, relayA, start, true, gen, false)
+			}
+			cp.MarkInUseSlotsForPathChange()
+			*clock = clock.Add(time.Second)
+			if late {
+				cp.noteRelayFailureSeen(1, slot, creds, relayA, start, true, gen, false)
+			}
+			cp.mu.Lock()
+			cp.pauseAcquireUntil = time.Time{} // the change's own pause is over
+			cursor := cp.cursor[1]
+			cp.mu.Unlock()
+			_, missed := cp.relayLeftUnanswered(1)
+			if cursor != 0 || missed {
+				t.Errorf("behind the path change: cursor %d, a miss on record %v — want 0 and none", cursor, missed)
+			}
+			if addr, _, _ := mustGet(t, cp, 1); addr != relayA {
+				t.Fatalf("on the new network conn 1 was handed %s, want the credential's first", addr)
+			}
+		})
+	}
+}
+
+// 3. A booking is taken back once: its owner's word, said twice, does not
+// take a re-try off the count that was never booked.
+func TestARunOutRetrysBookingIsTakenBackOnce(t *testing.T) {
+	cp, clock, _ := asleepPool(t, true, relayA)
+	cp.mu.Lock()
+	cp.health.markLocked(cp.health.record(relayA), *clock)
+	cp.mu.Unlock()
+	*clock = clock.Add(relayProbeBackoffMin + time.Second)
+	_, creds, slot := mustGet(t, cp, 0)
+	gen := cp.handStampOf(0)
+	cp.release(slot, creds, "attempt over")
+	start := *clock
+	*clock = clock.Add(70 * time.Second)
+	var seen []int
+	count := func() {
+		cp.mu.Lock()
+		cp.countAvailableLocked()
+		seen = append(seen, cp.health.rec[relayA].retries)
+		cp.mu.Unlock()
+	}
+	count() // the claim has run out: booked
+	cp.noteRelayFailureSeen(0, slot, creds, relayA, start, true, gen, true)
+	count()
+	cp.noteRelayFailureSeen(0, slot, creds, relayA, start, true, gen, true)
+	count()
+	if fmt.Sprint(seen) != "[1 0 0]" {
+		t.Fatalf("re-tries booked, taken back, taken back again: %v, want [1 0 0]", seen)
+	}
+}
+
+// The pick inside one credential over small worlds — two relays or three; the
+// first untried, with a streak nobody hears, or with a streak heard on its
+// session; every relay's seats free, full, or (the others) benched behind a
+// 486; the connection's cursor at 0, 1 or 2. 216 worlds. What the pick hands
+// is the cursor's address of the whole walk — as it was before the heard
+// relay stood aside — except where the first relay is heard beside its streak
+// AND the cursor's address of the others has a seat: then that one. And where
+// the address so found has a seat, the hand-out hands it.
+func TestThePickInsideOneCredentialOverSmallWorlds(t *testing.T) {
+	const (
+		untried = iota
+		streak
+		streakHeard
+	)
+	const (
+		free = iota
+		full
+		benched
+	)
+	worlds, wrong := 0, 0
+	for _, relays := range [][]string{{relayA, relayB}, {relayA, relayB, relayC}} {
+		others := relays[1:]
+		combos := 1
+		for range others {
+			combos *= 3
+		}
+		for stateA := untried; stateA <= streakHeard; stateA++ {
+			for seatA := free; seatA <= full; seatA++ {
+				for combo := 0; combo < combos; combo++ {
+					for cursor := 0; cursor < 3; cursor++ {
+						worlds++
+						seat := map[string]int{relayA: seatA}
+						for i, c := 0, combo; i < len(others); i, c = i+1, c/3 {
+							seat[others[i]] = c % 3
+						}
+						name := fmt.Sprintf("%d relays: A state %d, seats %v, cursor %d", len(relays), stateA, seat, cursor)
+						cp, clock, heard := asleepPool(t, false, relays...)
+						*clock = clock.Add(10 * time.Minute)
+						T := *clock
+						cp.mu.Lock()
+						creds := cp.pool[0].creds
+						cp.mu.Unlock()
+						for relay, st := range seat {
+							switch st {
+							case full:
+								cp.mu.Lock()
+								for n := 0; n < connsPerSlot; n++ {
+									cp.seatLocked(0, relay)
+								}
+								cp.mu.Unlock()
+							case benched:
+								cp.markSaturated(0, creds, relay)
+							}
+						}
+						cp.mu.Lock()
+						if stateA != untried {
+							cp.health.failed(relayA, T.Add(-20*time.Second), true)
+						}
+						if stateA == streakHeard {
+							if cp.handStamp == nil {
+								cp.handStamp = map[int]uint64{}
+							}
+							cp.handStamp[20] = 1020
+							cp.peerHandshakes[20] = peerHandshake{generation: 1020, relay: relayA,
+								window: handshakeObservation{started: T.Add(-5 * time.Minute), ended: T.Add(-5*time.Minute + time.Second)}}
+							heard[20] = T
+						}
+						cp.cursor[30] = cursor
+						for relay, st := range seat { // the fixture is what it says
+							if got := cp.seatableOnLocked(0, relay); got != (st == free) {
+								t.Fatalf("%s: the fixture — %s seatable=%v", name, relay, got)
+							}
+						}
+						want := relays[cursor%len(relays)]
+						if stateA == streakHeard {
+							if in := others[cursor%len(others)]; seat[in] == free {
+								want = in
+							}
+						}
+						got := cp.peekAddrLocked(0, 30)
+						cp.mu.Unlock()
+						bad := ""
+						if got != want {
+							bad = fmt.Sprintf("the pick is %s, want %s", got, want)
+						} else if seat[want] == free {
+							if addr, _, _, err := cp.get(30, false); err != nil || addr != want {
+								bad = fmt.Sprintf("%s has a seat, and the hand-out gave %q (%v)", want, addr, err)
+							}
+						}
+						if bad != "" {
+							if wrong++; wrong <= 6 {
+								t.Errorf("%s: %s", name, strings.NewReplacer(relayA, "A", relayB, "B", relayC, "C").Replace(bad))
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if worlds != 216 {
+		t.Fatalf("%d worlds, want 216", worlds)
+	}
+	if wrong > 0 {
+		t.Errorf("%d of %d worlds wrong", wrong, worlds)
+	}
+}

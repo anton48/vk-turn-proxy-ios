@@ -187,7 +187,7 @@ func (cp *credPool) peekAddrLocked(slot, connIdx int) string {
 		if addr, ok := cp.unlimitedFirstLocked(alive); ok {
 			return addr
 		}
-		return cp.cursorPickLocked(alive, connIdx)
+		return cp.cursorPickLocked(slot, alive, connIdx)
 	}
 	if addr, ok := cp.health.probePeek(cands); ok {
 		return addr

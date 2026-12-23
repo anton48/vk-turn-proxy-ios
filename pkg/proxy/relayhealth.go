@@ -322,7 +322,8 @@ func (h *relayHealth) releaseClaim(addr string, start time.Time) bool {
 		return false
 	}
 	r.retried, r.retries = r.ranOutRetried, r.retries-1
-	return true // (the re-try handed out next ends this booking's story: claim)
+	r.ranOutClaimAt, r.ranOutRetried = time.Time{}, time.Time{} // taken back ONCE: said twice, the owner's word took a re-try off the count that was never booked (a review of 5d895e7)
+	return true
 }
 
 // answeredAround: addr answered after the attempt begun at start set out, or
