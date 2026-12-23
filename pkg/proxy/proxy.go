@@ -532,6 +532,14 @@ type Proxy struct {
 	// rationale and the 2026-05-25 16:27:50 jetsam this addresses.
 	lastTxAt []atomic.Int64
 	lastRxAt []atomic.Int64
+	// relayHeardAt: when each connection last received ANYTHING from its relay
+	// on the SRTP leg — a probe's pong included (unix ns). lastRxAt above is
+	// kept for DATA there on purpose (a pong must not read as the user's
+	// traffic to the wake probe), so in a tunnel at rest it stands still while
+	// the relay delivers a pong at every wake: this is the stamp the pool's
+	// clock of the relay's voice needs (credPool.heardAt). The DTLS leg
+	// stamps lastRxAt beneath the pong's recognition and needs none.
+	relayHeardAt []atomic.Int64
 
 	// Per-conn current local IP as observed at TURN allocation time.
 	// Stored as host string (no port) so the pathstats logger can compare
@@ -627,6 +635,7 @@ func NewProxy(cfg Config) *Proxy {
 		connRxBytes:       make([]atomic.Int64, cfg.NumConns),
 		lastTxAt:          make([]atomic.Int64, cfg.NumConns),
 		lastRxAt:          make([]atomic.Int64, cfg.NumConns),
+		relayHeardAt:      make([]atomic.Int64, cfg.NumConns),
 		connLocalIPs:      make([]atomic.Value, cfg.NumConns),
 		connEpoch:         make([]int64, cfg.NumConns),
 		connRelay:         make([]string, cfg.NumConns),
@@ -673,14 +682,10 @@ func NewProxy(cfg Config) *Proxy {
 	// A relay the pool marks UNREACHABLE ends the sessions still on it
 	// (relaymarkend.go); the pool calls this outside its lock.
 	p.credPool.onRelayMarked = func(addr string, stamp uint64) { p.endSessionsOnRelay(addr, stamp) }
-	// What each connection last HEARD — the relay's voice on the sessions it
-	// already carries, which ends an unanswered streak on it (credpool_relay.go).
-	p.credPool.heardAt = func(conn int) int64 {
-		if conn < 0 || conn >= len(p.lastRxAt) {
-			return 0
-		}
-		return p.lastRxAt[conn].Load()
-	}
+	// What each connection last HEARD from its relay — data on either leg, a
+	// pong on the SRTP leg too: the relay's voice on the sessions it already
+	// carries (relayhealth.go, heardBeside).
+	p.credPool.heardAt = p.lastHeardFromRelay
 	// The TURN override is applied when a credential is HANDED OUT, to every
 	// credential — the cache's included (issue #102: an override that did not
 	// reach a cached credential kept the client on a dead relay).
@@ -2919,6 +2924,16 @@ func (p *Proxy) fetchFreshCreds(allowCaptchaBlock bool, slot int) (string, *TURN
 	}
 	creds.Address = creds.Addresses[0]
 	return creds.Addresses[0], creds, nil
+}
+
+// lastHeardFromRelay: when connection conn last received anything from its
+// relay (unix ns; 0: never) — the later of its data stamp and its SRTP leg's
+// stamp of everything, a pong included.
+func (p *Proxy) lastHeardFromRelay(conn int) int64 {
+	if conn < 0 || conn >= len(p.lastRxAt) || conn >= len(p.relayHeardAt) {
+		return 0
+	}
+	return max(p.lastRxAt[conn].Load(), p.relayHeardAt[conn].Load())
 }
 
 // relayUnanswered is the relay leg's way out on an Allocate that got NO
@@ -6249,7 +6264,13 @@ func (p *Proxy) runSRTPSession(sessCtx context.Context, linkID string, readyCh c
 				log.Printf("proxy: [conn %d] SRTP read error: %v", connIdx, err)
 				return
 			}
-			p.lastRecvTime.Store(time.Now().Unix())
+			heard := time.Now()
+			p.lastRecvTime.Store(heard.Unix())
+			// Whatever the relay delivered — a pong too, which never reaches
+			// lastRxAt below: the relay's voice on this session.
+			if connIdx >= 0 && connIdx < len(p.relayHeardAt) {
+				p.relayHeardAt[connIdx].Store(heard.UnixNano())
+			}
 
 			// Probe pong recognition: drop ping-echo packets so WG never
 			// sees the 0xff... magic bytes (it would treat them as

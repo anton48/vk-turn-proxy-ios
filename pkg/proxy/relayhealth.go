@@ -116,6 +116,7 @@ type relayRecord struct {
 	markSeq         uint64    // the pool's hand-out counter at the mark (credpool_relay.go): a hand-out stamped at or below it was made before the mark
 	lastFailureAt   time.Time // the latest failure of the running streak — when its attempt gave up
 	silent          bool      // every failure of the streak was SILENCE (a timeout: nobody answered during the attempt's window), none an errno from the path
+	lastStart       time.Time // when the streak's latest unanswered attempt BEGAN — what the relay's voice on its sessions is laid against (heardBeside)
 }
 
 type relayHealth struct {
@@ -132,6 +133,10 @@ type relayHealth struct {
 	// allocation would have marked the relay on the new path).
 	pathChangedAt time.Time
 	now           func() time.Time
+	// heardOn: when a session the relay at addr ALREADY carries last heard
+	// from it (zero: never, or nobody knows) — the pool's, asked under its
+	// lock (credpool_relay.go, heardOnRelayLocked). nil: no such clock.
+	heardOn func(addr string) time.Time
 }
 
 type peerRelayMark struct {
@@ -201,6 +206,7 @@ func (h *relayHealth) failed(addr string, start time.Time, silent bool) bool {
 	}
 	r.unanswered++
 	r.lastFailureAt = now
+	r.lastStart = start
 	// The evidence: the latest answer of ANOTHER address or of VK's API —
 	// never addr's own (see the header). For SILENCE the answer must have
 	// come while this attempt was waiting — at or after its start (the user's
@@ -212,12 +218,55 @@ func (h *relayHealth) failed(addr string, start time.Time, silent bool) bool {
 		if r.silent {
 			since = start
 		}
-		if !ev.Before(since) {
+		if !ev.Before(since) && !h.heardBeside(addr, r) {
 			h.markLocked(r, now)
 			return true
 		}
 	}
 	return false
+}
+
+// heardBeside: addr has an OPEN streak — unanswered, not marked — and a
+// session the relay already carries has heard from it since the streak's
+// latest attempt began (less relayAnswerGrace). The relay is passing traffic
+// while a NEW attempt on it met silence. Two things follow, and no third:
+//
+//   - it is not MARKED, whatever evidence arrives (failed, answered): a mark
+//     says «unreachable» and ends the sessions on the relay — these are the
+//     sessions that hear it;
+//   - it is still a CANDIDATE (hasCandidate), so a credential naming it alone
+//     is handed out — last, behind every untried relay (the hand-out's two
+//     rounds). The user's night of 2026-12-23: a slot of one relay went
+//     without a candidate for 2 h 12 min behind one silent attempt, nine
+//     connections running on that relay — nothing dials and nothing is minted
+//     in a quiet tunnel, so nothing ended the streak.
+//
+// 🚫 The streak itself STAYS: old sessions that live say nothing of whether
+// the relay takes NEW ones (a relay that drops new connections and serves the
+// standing ones), and the streak is what steers the next hand-out to another
+// relay first. It ends as it always did — the relay's own accepted Allocate,
+// an answer that does not overlap it, a path change.
+func (h *relayHealth) heardBeside(addr string, r *relayRecord) bool {
+	if h.heardOn == nil || r == nil || r.dead { // (every caller comes with a streak open, or with a mark)
+		return false
+	}
+	at := h.heardOn(addr)
+	return !at.IsZero() && !at.Before(r.lastStart.Add(-relayAnswerGrace))
+}
+
+// releaseClaim gives back, UNCOUNTED, the re-try that an attempt begun at
+// start held on a marked addr: the attempt was not listening (the process
+// slept through it — noteRelayFailureSeen), so it is no failed re-try. The
+// mark and its count of re-tries stand; the re-try is due as it was. Left
+// alone, the claim ran out by itself and was booked as a failure, the next
+// re-try a backoff later (settleRunOutClaim).
+func (h *relayHealth) releaseClaim(addr string, start time.Time) bool {
+	r := h.rec[addr]
+	if r == nil || !r.dead || r.claimedUntil.IsZero() || start.Before(r.claimedAt) {
+		return false
+	}
+	r.claimedUntil, r.claimedAt = time.Time{}, time.Time{}
+	return true
 }
 
 // answeredAround: addr answered after the attempt begun at start set out, or
@@ -286,42 +335,16 @@ func (h *relayHealth) answered(addr string, start time.Time) {
 			// later, overlapping answer from marking a new streak. The
 			// verdict is void: the network's state during those attempts is
 			// unknown; the address is untried again on this path.
-			r.unanswered, r.unansweredSince, r.lastFailureAt, r.silent = 0, time.Time{}, time.Time{}, false
+			r.unanswered, r.unansweredSince, r.lastFailureAt, r.silent, r.lastStart = 0, time.Time{}, time.Time{}, false, time.Time{}
 			continue
+		}
+		if h.heardBeside(a, r) {
+			continue // heard on its own sessions: no mark — and the streak stays (heardBeside)
 		}
 		if prev.IsZero() || !r.unansweredSince.Before(prev) {
 			h.markLocked(r, now)
 		}
 	}
-}
-
-// openStreak: addr has a streak of unanswered attempts OPEN — begun, not
-// marked, not ended — and when its latest attempt gave up.
-func (h *relayHealth) openStreak(addr string) (gaveUp time.Time, open bool) {
-	r := h.rec[addr]
-	if r == nil || r.dead || r.unanswered == 0 {
-		return time.Time{}, false
-	}
-	return r.lastFailureAt, true
-}
-
-// voidStreak ends addr's open streak with no verdict — the address is untried
-// again — and says whether there was one. It is how the relay's OWN voice ends
-// it: heard, behind the streak's last failure, on a session the relay already
-// carries (credpool_relay.go, settleHeardStreaksLocked). 🚨 An open streak had
-// two ends only, both inside answered(): an accepted Allocate somewhere, or
-// VK's API answering. A quiet tunnel has neither — nothing dials, nothing is
-// minted — and a credential naming that relay alone then had no candidate for
-// as long as the quiet lasted (the user's night of 2026-12-23: one connection
-// out for 2 h 12 min, its nine neighbours running on that very relay). A MARK
-// is not touched here: it has its own re-tries.
-func (h *relayHealth) voidStreak(addr string) bool {
-	if _, open := h.openStreak(addr); !open {
-		return false
-	}
-	r := h.rec[addr]
-	r.unanswered, r.unansweredSince, r.lastFailureAt, r.silent = 0, time.Time{}, time.Time{}, false
-	return true
 }
 
 // pathChanged forgets everything: the verdicts were about the old network.
@@ -503,6 +526,11 @@ func (h *relayHealth) settleRunOutClaim(r *relayRecord) {
 func (h *relayHealth) hasCandidate(cands []string) bool {
 	if len(h.untried(cands)) > 0 {
 		return true
+	}
+	for _, a := range cands {
+		if h.heardBeside(a, h.rec[a]) {
+			return true // silent to a new attempt, heard on its sessions: dialled last, never left out
+		}
 	}
 	now := h.now()
 	due := false

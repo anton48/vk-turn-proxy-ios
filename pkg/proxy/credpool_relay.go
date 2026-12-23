@@ -407,35 +407,30 @@ func (cp *credPool) noteRelayFailure(connIdx, slot int, creds *TURNCreds, addr s
 // stretch of the attempt (handshakeclock.go's clock over the dial and the
 // Allocate; false where nobody watched).
 //
-// 🚨 Two silences are NOT the relay's, and neither opens a streak, moves the
-// cursor or leaves a relayMiss — the connection's next attempt takes the same
-// relay again:
-//
-//   - silence while WE were not listening. The user's night of 2026-12-23: a
-//     connection was handed its relay 0.18 s behind the phone's sleep(), the
-//     process did not run for 27.7 s, and at the thaw the dial was reported
-//     timed out «after 28 s». Nothing had been asked of the relay. (The peer
-//     handshake's verdict has left such a window out since November —
-//     notePeerHandshakeResult; the Allocate's had not.)
-//   - silence beside the relay's own voice: a session the relay already
-//     carries heard from it during the attempt, or inside relayAnswerGrace
-//     before it began (heardOnLocked) — the header's rule for a relay that
-//     «answers its neighbours», with what the neighbours HEAR counted and not
-//     only their Allocates.
+// 🚨 Silence while WE were not listening is not the relay's: it opens no
+// streak, moves no cursor, leaves no relayMiss, and where the attempt was a
+// marked relay's re-try the re-try is given back uncounted (releaseClaim) —
+// the connection's next attempt takes the same relay again. The user's night
+// of 2026-12-23: a connection was handed its relay 0.18 s behind the phone's
+// sleep(), the process did not run for 27.7 s, and at the thaw the dial was
+// reported timed out «after 28 s». Nothing had been asked of the relay. (The
+// peer handshake's verdict has left such a window out since November —
+// notePeerHandshakeResult; the Allocate's had not.)
 //
 // Only a SILENT failure is weighed so: the path's own answer (an errno) is a
-// fact about this attempt whoever slept, and keeps its rule.
+// fact about this attempt whoever slept, and keeps its rule. What the relay's
+// sessions HEAR is the health's own question (relayhealth.go, heardBeside).
 func (cp *credPool) noteRelayFailureSeen(connIdx, slot int, creds *TURNCreds, addr string, start time.Time, silent bool, generation uint64, asleep bool) {
 	if cp == nil || addr == "" {
 		return
 	}
 	cp.mu.Lock()
-	if silent && (asleep || cp.heardOnLocked(addr, start.Add(-relayAnswerGrace))) {
+	if silent && asleep {
+		freed := cp.health.releaseClaim(addr, start)
 		cp.mu.Unlock()
-		if asleep {
-			log.Printf("relay %s: conn %d's attempt got no answer, but the process did not run for part of it — no verdict on the relay, it is tried again", addr, connIdx)
-		} else {
-			log.Printf("relay %s: conn %d's attempt got no answer while a session on that relay was hearing from it — no verdict on the relay, it is tried again", addr, connIdx)
+		log.Printf("relay %s: conn %d's attempt got no answer, but the process did not run for part of it — no verdict on the relay, it is tried again", addr, connIdx)
+		if freed {
+			cp.broadcastSlotAvailable() // the re-try is due again: whoever waits for it may take it
 		}
 		return
 	}
@@ -504,46 +499,30 @@ func (cp *credPool) newlyDeadLocked(before map[string]bool) []string {
 	return out
 }
 
-// heardOnLocked: a session the pool knows to be ESTABLISHED on relay — its
-// peer handshake succeeded there and the connection is still on that hand-out
-// — has received something at or after since. The relay is passing traffic:
-// its voice, though no Allocate. False where the proxy gives no clock of what
-// the connections hear (heardAt nil: the csqtt bridge). Caller holds cp.mu.
-func (cp *credPool) heardOnLocked(relay string, since time.Time) bool {
+// heardOnRelayLocked is the relay health's clock of a relay's own voice
+// (relayHealth.heardOn): the latest moment a session the pool knows to be
+// ESTABLISHED on relay received anything — its peer handshake succeeded there,
+// the connection is still on that hand-out, and the packet came BEHIND that
+// handshake (the stamp is the connection's, and a connection's earlier session
+// may have heard on another relay a moment before). Zero: no such session, it
+// has heard nothing, or the proxy gives no clock (heardAt nil: the csqtt
+// bridge). Caller holds cp.mu.
+func (cp *credPool) heardOnRelayLocked(relay string) time.Time {
+	var latest time.Time
 	if cp.heardAt == nil {
-		return false
+		return latest
 	}
 	for conn, hs := range cp.peerHandshakes {
 		if hs.relay != relay || cp.handStamp[conn] != hs.generation {
 			continue
 		}
-		if at := cp.heardAt(conn); at != 0 && !time.Unix(0, at).Before(since) {
-			return true
+		if ns := cp.heardAt(conn); ns != 0 {
+			if at := time.Unix(0, ns); !at.Before(hs.window.ended) && at.After(latest) {
+				latest = at
+			}
 		}
 	}
-	return false
-}
-
-// settleHeardStreaksLocked ends every open streak on a relay that has been
-// HEARD since the streak's last failure, on a session it already carries
-// (relayhealth.go, voidStreak). Asked at the top of every hand-out — the one
-// place a connection with no seat comes back to, whatever woke it — so a
-// credential whose only relay went unanswered once is a candidate again at the
-// next ask behind the neighbours' first packet, not at VK's next answer.
-// Caller holds cp.mu.
-func (cp *credPool) settleHeardStreaksLocked() {
-	if cp.heardAt == nil {
-		return
-	}
-	for conn, hs := range cp.peerHandshakes {
-		gaveUp, open := cp.health.openStreak(hs.relay)
-		if !open || cp.handStamp[conn] != hs.generation {
-			continue
-		}
-		if at := cp.heardAt(conn); at != 0 && time.Unix(0, at).After(gaveUp) && cp.health.voidStreak(hs.relay) {
-			log.Printf("relay %s: heard on conn %d since its last unanswered attempt — the streak is over, the relay is a candidate again", hs.relay, conn)
-		}
-	}
+	return latest
 }
 
 // fireRelayMarked tells the hook of every newly marked relay, with the
