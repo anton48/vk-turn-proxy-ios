@@ -45,6 +45,38 @@ func watchHandshakeClock(started time.Time, ticks, finished <-chan time.Time) bo
 	}
 }
 
+// attemptWatch is the same clock over a RELAY attempt — the dial and the
+// Allocate: was the process suspended inside it? An attempt that did not run
+// was not listening, and its timeout says nothing of the relay
+// (credpool_relay.go, noteRelayFailureSeen). The watcher lives only as long as
+// the attempt: end stops it, and may be called again.
+type attemptWatch struct {
+	finished chan time.Time
+	result   chan bool
+	once     sync.Once
+	asleep   bool
+}
+
+func watchAttempt(started time.Time) *attemptWatch {
+	w := &attemptWatch{finished: make(chan time.Time, 1), result: make(chan bool, 1)}
+	go func() {
+		tick := time.NewTicker(defaultWakeProbePoll)
+		defer tick.Stop()
+		w.result <- watchHandshakeClock(started, tick.C, w.finished)
+	}()
+	return w
+}
+
+// end stops the watch at now and says whether a suspension fell inside the
+// attempt; every later call answers the same.
+func (w *attemptWatch) end(now time.Time) bool {
+	w.once.Do(func() {
+		w.finished <- now
+		w.asleep = <-w.result
+	})
+	return w.asleep
+}
+
 // Pion's default first retransmission interval is one second. Ignore
 // multiple datagrams from the initial flight when looking for a later send.
 const peerHandshakeFirstRetry = time.Second

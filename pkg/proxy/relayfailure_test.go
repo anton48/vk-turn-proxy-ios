@@ -246,7 +246,7 @@ func TestETIMEDOUTIsSilenceThroughTheRelayLeg(t *testing.T) {
 	cp.release(slot, creds, "")
 	*clock = T.Add(38 * time.Second)
 	var err error = &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ETIMEDOUT}}
-	if got := p.relayUnanswered(0, slot, 0, creds, relayA, T.Add(30*time.Second), err); got != err {
+	if got := p.relayUnanswered(0, slot, 0, creds, relayA, T.Add(30*time.Second), false, err); got != err {
 		t.Fatal("the error did not come back as it was")
 	}
 	if cp.health.isDead(relayA) {

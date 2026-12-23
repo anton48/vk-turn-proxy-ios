@@ -399,10 +399,46 @@ func (cp *credPool) noteRelayUnanswered(connIdx, slot int, creds *TURNCreds, add
 // session's failure behind that allocation was then read as this relay's
 // silence (stampHandOutLocked tells the same story of the same table).
 func (cp *credPool) noteRelayFailure(connIdx, slot int, creds *TURNCreds, addr string, start time.Time, silent bool, generation uint64) {
+	cp.noteRelayFailureSeen(connIdx, slot, creds, addr, start, silent, generation, false)
+}
+
+// noteRelayFailureSeen is noteRelayFailure with what the session that made
+// the attempt saw of its own listening: asleep — the process did not run for a
+// stretch of the attempt (handshakeclock.go's clock over the dial and the
+// Allocate; false where nobody watched).
+//
+// 🚨 Two silences are NOT the relay's, and neither opens a streak, moves the
+// cursor or leaves a relayMiss — the connection's next attempt takes the same
+// relay again:
+//
+//   - silence while WE were not listening. The user's night of 2026-12-23: a
+//     connection was handed its relay 0.18 s behind the phone's sleep(), the
+//     process did not run for 27.7 s, and at the thaw the dial was reported
+//     timed out «after 28 s». Nothing had been asked of the relay. (The peer
+//     handshake's verdict has left such a window out since November —
+//     notePeerHandshakeResult; the Allocate's had not.)
+//   - silence beside the relay's own voice: a session the relay already
+//     carries heard from it during the attempt, or inside relayAnswerGrace
+//     before it began (heardOnLocked) — the header's rule for a relay that
+//     «answers its neighbours», with what the neighbours HEAR counted and not
+//     only their Allocates.
+//
+// Only a SILENT failure is weighed so: the path's own answer (an errno) is a
+// fact about this attempt whoever slept, and keeps its rule.
+func (cp *credPool) noteRelayFailureSeen(connIdx, slot int, creds *TURNCreds, addr string, start time.Time, silent bool, generation uint64, asleep bool) {
 	if cp == nil || addr == "" {
 		return
 	}
 	cp.mu.Lock()
+	if silent && (asleep || cp.heardOnLocked(addr, start.Add(-relayAnswerGrace))) {
+		cp.mu.Unlock()
+		if asleep {
+			log.Printf("relay %s: conn %d's attempt got no answer, but the process did not run for part of it — no verdict on the relay, it is tried again", addr, connIdx)
+		} else {
+			log.Printf("relay %s: conn %d's attempt got no answer while a session on that relay was hearing from it — no verdict on the relay, it is tried again", addr, connIdx)
+		}
+		return
+	}
 	if generation == 0 || generation == cp.handStamp[connIdx] {
 		cp.cursor[connIdx]++
 	}
@@ -466,6 +502,48 @@ func (cp *credPool) newlyDeadLocked(before map[string]bool) []string {
 		}
 	}
 	return out
+}
+
+// heardOnLocked: a session the pool knows to be ESTABLISHED on relay — its
+// peer handshake succeeded there and the connection is still on that hand-out
+// — has received something at or after since. The relay is passing traffic:
+// its voice, though no Allocate. False where the proxy gives no clock of what
+// the connections hear (heardAt nil: the csqtt bridge). Caller holds cp.mu.
+func (cp *credPool) heardOnLocked(relay string, since time.Time) bool {
+	if cp.heardAt == nil {
+		return false
+	}
+	for conn, hs := range cp.peerHandshakes {
+		if hs.relay != relay || cp.handStamp[conn] != hs.generation {
+			continue
+		}
+		if at := cp.heardAt(conn); at != 0 && !time.Unix(0, at).Before(since) {
+			return true
+		}
+	}
+	return false
+}
+
+// settleHeardStreaksLocked ends every open streak on a relay that has been
+// HEARD since the streak's last failure, on a session it already carries
+// (relayhealth.go, voidStreak). Asked at the top of every hand-out — the one
+// place a connection with no seat comes back to, whatever woke it — so a
+// credential whose only relay went unanswered once is a candidate again at the
+// next ask behind the neighbours' first packet, not at VK's next answer.
+// Caller holds cp.mu.
+func (cp *credPool) settleHeardStreaksLocked() {
+	if cp.heardAt == nil {
+		return
+	}
+	for conn, hs := range cp.peerHandshakes {
+		gaveUp, open := cp.health.openStreak(hs.relay)
+		if !open || cp.handStamp[conn] != hs.generation {
+			continue
+		}
+		if at := cp.heardAt(conn); at != 0 && time.Unix(0, at).After(gaveUp) && cp.health.voidStreak(hs.relay) {
+			log.Printf("relay %s: heard on conn %d since its last unanswered attempt — the streak is over, the relay is a candidate again", hs.relay, conn)
+		}
+	}
 }
 
 // fireRelayMarked tells the hook of every newly marked relay, with the

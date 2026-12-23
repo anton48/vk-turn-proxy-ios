@@ -295,6 +295,35 @@ func (h *relayHealth) answered(addr string, start time.Time) {
 	}
 }
 
+// openStreak: addr has a streak of unanswered attempts OPEN — begun, not
+// marked, not ended — and when its latest attempt gave up.
+func (h *relayHealth) openStreak(addr string) (gaveUp time.Time, open bool) {
+	r := h.rec[addr]
+	if r == nil || r.dead || r.unanswered == 0 {
+		return time.Time{}, false
+	}
+	return r.lastFailureAt, true
+}
+
+// voidStreak ends addr's open streak with no verdict — the address is untried
+// again — and says whether there was one. It is how the relay's OWN voice ends
+// it: heard, behind the streak's last failure, on a session the relay already
+// carries (credpool_relay.go, settleHeardStreaksLocked). 🚨 An open streak had
+// two ends only, both inside answered(): an accepted Allocate somewhere, or
+// VK's API answering. A quiet tunnel has neither — nothing dials, nothing is
+// minted — and a credential naming that relay alone then had no candidate for
+// as long as the quiet lasted (the user's night of 2026-12-23: one connection
+// out for 2 h 12 min, its nine neighbours running on that very relay). A MARK
+// is not touched here: it has its own re-tries.
+func (h *relayHealth) voidStreak(addr string) bool {
+	if _, open := h.openStreak(addr); !open {
+		return false
+	}
+	r := h.rec[addr]
+	r.unanswered, r.unansweredSince, r.lastFailureAt, r.silent = 0, time.Time{}, time.Time{}, false
+	return true
+}
+
 // pathChanged forgets everything: the verdicts were about the old network.
 func (h *relayHealth) pathChanged() {
 	h.rec = map[string]*relayRecord{}

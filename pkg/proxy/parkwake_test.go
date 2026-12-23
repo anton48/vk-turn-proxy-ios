@@ -2884,7 +2884,7 @@ func TestARelaysSilenceBelongsToTheHandOutItWasDialledOn(t *testing.T) {
 		// …and its own — told the way the relay leg tells it, the session's
 		// generation in hand:
 		timeout := &net.OpError{Op: "dial", Net: "tcp", Err: &os.SyscallError{Syscall: "connect", Err: syscall.ETIMEDOUT}}
-		if got := p.relayUnanswered(0, slot, gen, creds, addr, time.Now(), timeout); got != error(timeout) {
+		if got := p.relayUnanswered(0, slot, gen, creds, addr, time.Now(), false, timeout); got != error(timeout) {
 			t.Fatal("the error did not come back as it was")
 		}
 		if at, unanswered := cp.relayLeftUnanswered(0); !unanswered || at != addr {

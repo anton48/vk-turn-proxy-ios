@@ -1216,6 +1216,7 @@ type credCacheEntry struct {
 // block fast-path get() calls on other conns' fresh slots.
 type credPool struct {
 	onRelayMarked func(addr string, stamp uint64) // told, outside the lock, of every relay newly marked UNREACHABLE with the proxy's hand-out stamp at the mark — the proxy ends the sessions handed that relay before it (relaymarkend.go)
+	heardAt       func(conn int) int64            // when connection conn last RECEIVED anything (unix ns, 0: never) — the proxy's; nil: not known (the relay's voice on its sessions: heardOnLocked)
 	handSeq       uint64                          // the hand-out counter, moved UNDER THE LOCK at every address handed out (get → stampHandOutLocked); a mark reads it there and the notice carries it (relaymarkend.go)
 	handStamp     map[int]uint64                  // the stamp of each connection's latest hand-out, by connIdx (recordHandOut reads it)
 	relayMiss     map[int]relayMiss               // by connIdx: the relay that left a hand-out of this connection unanswered, and which hand-out (relayLeftUnanswered)
@@ -2799,6 +2800,7 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr strin
 		seatAddr, seatCreds, seatSlot, seatHand, parked = cp.askBehindPark(connIdx, seatAddr, seatCreds, seatSlot, seatHand, parked)
 	}()
 	cp.mu.Lock()
+	cp.settleHeardStreaksLocked() // a relay heard on its sessions since it last went unanswered is a candidate again (credpool_relay.go)
 
 	// Path-change pause: while pauseAcquireUntil is in the future, refuse
 	// new acquires so conn-retry-loops don't grab fresh slots in the gap
