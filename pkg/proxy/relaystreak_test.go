@@ -1,0 +1,774 @@
+// SPDX-License-Identifier: GPL-3.0-only
+
+package proxy
+
+import (
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
+
+// A review of 0cc31e0 (2026-12-23), four findings on «a relay heard on its
+// sessions is not marked and is a last-resort candidate, its streak stays»:
+//
+//  1. the voice made a candidate of a relay with NO streak open — one that
+//     had just accepted an Allocate and then refused the peer: ready by the
+//     voice, peer-marked for the pick, the connection parked;
+//  2. a streak the voice had spared from an answer kept its old beginning, so
+//     a later failure — the relay gone for good — was laid against the old
+//     series: marked or not by which of two overlapping events came first,
+//     and with a first failure that was the path's own answer never judged
+//     again at all;
+//  3. the candidate the voice gave was the relay without a quota, which the
+//     pick left out while another candidate was left — the other one, silent,
+//     was dialled for ever; and a relay that only its old sessions hear was
+//     handed to each next connection with an untried one beside it;
+//  4. a re-try slept through for longer than its claim was given back or
+//     booked as failed by who ran first behind the thaw.
+
+// 1. Ready means there is an address to hand: a relay that accepted an
+// Allocate and then refused a permission for the peer is peer-marked, and what
+// its standing session hears changes nothing about that.
+func TestTheVoiceMakesNoCandidateOfARelayWithNoStreak(t *testing.T) {
+	outcome := func(rx bool) string {
+		cp, mints, clock := peerHandshakePoolMints(t, true, relayA)
+		heard := map[int]time.Time{}
+		cp.heardAt = func(conn int) int64 {
+			if at, ok := heard[conn]; ok {
+				return at.UnixNano()
+			}
+			return 0
+		}
+		slotA, _ := establish(t, cp, clock, 0, relayA)
+		*clock = clock.Add(30 * time.Second)
+		addr, creds, slot := mustGet(t, cp, 1)
+		if addr != relayA {
+			t.Fatalf("conn 1 was handed %s, want A", addr)
+		}
+		gen := cp.handStampOf(1)
+		start := *clock
+		*clock = clock.Add(300 * time.Millisecond)
+		cp.noteAllocatedAt(slot, creds, relayA, start, gen) // the Allocate is accepted…
+		cp.notePeerRefused(1, relayA, start)                // …and the permission for the peer refused
+		cp.release(slot, creds, "permission refused")
+		*clock = clock.Add(time.Second)
+		if rx {
+			heard[0] = *clock
+		}
+		*clock = clock.Add(time.Second)
+		before := mints.Load()
+		_, _, _, err := cp.get(2, false)
+		return fmt.Sprintf("peerFailed=%v ready=%v handed=%v minted=%d",
+			cp.health.isPeerFailed(relayA), slotReady(cp, slotA), err == nil, mints.Load()-before)
+	}
+	quiet, hearing := outcome(false), outcome(true)
+	if !strings.Contains(quiet, "peerFailed=true ready=false") {
+		t.Fatalf("with nothing heard: %s", quiet)
+	}
+	if hearing != quiet {
+		t.Fatalf("the standing session's traffic changed the outcome:\n  nothing heard: %s\n  heard:         %s", quiet, hearing)
+	}
+}
+
+// streakWorld: a cookie slot of ONE relay, a session up on it (conn 0), and
+// the moves a history is made of.
+type streakWorld struct {
+	t     *testing.T
+	cp    *credPool
+	clock *time.Time
+	heard map[int]time.Time
+	T     time.Time
+	slotA int
+}
+
+func newStreakWorld(t *testing.T) *streakWorld {
+	cp, clock, heard := asleepPool(t, true, relayA)
+	w := &streakWorld{t: t, cp: cp, clock: clock, heard: heard}
+	w.slotA, _ = establish(t, cp, clock, 0, relayA)
+	*clock = clock.Add(30 * time.Second)
+	w.T = *clock
+	return w
+}
+
+func (w *streakWorld) at(d time.Duration) { *w.clock = w.T.Add(d) }
+
+// attempt: conn 1 is handed A at `from` and its attempt fails at `to` —
+// silently, or with the path's own answer. False: the pool handed nothing.
+func (w *streakWorld) attempt(from, to time.Duration, silent bool) bool {
+	w.t.Helper()
+	w.at(from)
+	addr, creds, slot, err := w.cp.get(1, false)
+	if err != nil {
+		return false
+	}
+	if addr != relayA {
+		w.t.Fatalf("conn 1 was handed %s, want A", addr)
+	}
+	gen := w.cp.handStampOf(1)
+	w.cp.release(slot, creds, "attempt over")
+	w.at(to)
+	w.cp.noteRelayFailureSeen(1, slot, creds, relayA, w.T.Add(from), silent, gen, false)
+	return true
+}
+
+// vk: VK's API answers at `at` a request begun at `began`.
+func (w *streakWorld) vk(began, at time.Duration) {
+	w.at(at)
+	w.cp.mu.Lock()
+	w.cp.noteVKAnsweredLocked(w.T.Add(began))
+	w.cp.mu.Unlock()
+}
+
+func (w *streakWorld) state() string {
+	return fmt.Sprintf("dead=%v ready=%v open=%v", w.cp.health.isDead(relayA), slotReady(w.cp, w.slotA), streakOpen(w.cp, relayA))
+}
+
+// 2. The reviewer's sequence: an attempt that times out beside the relay's
+// voice is spared by VK's answer; a minute and a half later the relay is gone
+// for good — the next attempt times out, nobody hears it — and VK answers a
+// request that was in flight beside that second timeout. The relay is marked,
+// whichever of the two comes first.
+func TestAStreakTheVoiceSparedIsNoPartOfTheNextVerdict(t *testing.T) {
+	for _, vkFirst := range []bool{true, false} {
+		t.Run(fmt.Sprintf("VK's answer before the second timeout=%v", vkFirst), func(t *testing.T) {
+			w := newStreakWorld(t)
+			w.heard[0] = w.T.Add(4 * time.Second)
+			if !w.attempt(0, 5*time.Second, true) {
+				t.Fatal("the first attempt was not handed")
+			}
+			w.vk(4*time.Second, 6*time.Second)
+			if got := w.state(); got != "dead=false ready=true open=true" {
+				t.Fatalf("behind the spared streak: %s", got)
+			}
+			// T+96: the relay has gone; the standing session hears nothing more.
+			if vkFirst {
+				w.at(96 * time.Second)
+				addr, creds, slot := mustGet(t, w.cp, 1)
+				gen := w.cp.handStampOf(1)
+				w.cp.release(slot, creds, "attempt over")
+				w.vk(98*time.Second, 100*time.Second)
+				w.at(101 * time.Second)
+				w.cp.noteRelayFailureSeen(1, slot, creds, addr, w.T.Add(96*time.Second), true, gen, false)
+			} else {
+				if !w.attempt(96*time.Second, 101*time.Second, true) {
+					t.Fatal("the second attempt was not handed")
+				}
+				w.vk(100*time.Second, 102*time.Second)
+			}
+			if !w.cp.health.isDead(relayA) {
+				t.Fatalf("a relay silent to an attempt with VK answering beside it, nobody hearing it, is not marked: %s", w.state())
+			}
+		})
+	}
+}
+
+// 2, the worse variant: the spared streak began with the PATH's own answer.
+// The relay then goes for good, the next attempt times out — and an answer of
+// VK's an hour later, overlapping nothing, must not leave the relay neither
+// marked nor ready: an answer never leaves an unheard streak pending.
+func TestAnAnswerNeverLeavesAnUnheardStreakPending(t *testing.T) {
+	w := newStreakWorld(t)
+	w.heard[0] = w.T.Add(4 * time.Second)
+	if !w.attempt(0, 5*time.Second, false) { // an errno: the path spoke
+		t.Fatal("the first attempt was not handed")
+	}
+	w.vk(4*time.Second, 6*time.Second)
+	if !w.attempt(96*time.Second, 101*time.Second, true) {
+		t.Fatal("the second attempt was not handed")
+	}
+	w.vk(3699*time.Second, 3700*time.Second)
+	w.at(3701 * time.Second)
+	if got := w.state(); got != "dead=false ready=true open=false" {
+		t.Fatalf("an hour later, behind VK's answer: %s — want the verdict void and the relay untried", got)
+	}
+}
+
+// 3. The user's own relay without a quota ahead of VK's (O:0,$vkurls), one
+// credential: O carries its old sessions and they hear it, a new connection
+// times out on it and then on VK's relay too. O is what makes the credential
+// ready — so O is dialled again, as two ordinary relays are (A, B, A).
+func TestTheRelayThatMakesACredentialReadyIsDialled(t *testing.T) {
+	for _, c := range []struct {
+		what    string
+		servers string
+		first   string
+	}{
+		{"two relays of VK's", "", relayA},
+		{"the own relay without a quota, ahead of VK's", relayA + ":0," + TURNServersVK, relayA},
+	} {
+		t.Run(c.what, func(t *testing.T) {
+			var cp *credPool
+			var clock *time.Time
+			var heard map[int]time.Time
+			if c.servers == "" {
+				cp, clock, heard = asleepPool(t, false, relayA, relayB)
+			} else {
+				cp, clock, heard = asleepPool(t, false, relayB)
+				servers, err := ParseTURNServers(c.servers)
+				if err != nil {
+					t.Fatal(err)
+				}
+				cp.setOverride(turnOverride{servers: servers})
+			}
+			establish(t, cp, clock, 0, c.first)
+			var dialled []string
+			for attempt := 0; attempt < 8; attempt++ {
+				*clock = clock.Add(time.Second)
+				heard[0] = *clock // the standing session on the first relay hears all the while
+				addr, creds, slot, err := cp.get(1, false)
+				if err != nil {
+					dialled = append(dialled, "none")
+					break
+				}
+				dialled = append(dialled, map[string]string{relayA: "A", relayB: "B"}[addr])
+				gen := cp.handStampOf(1)
+				start := *clock
+				*clock = clock.Add(8 * time.Second)
+				heard[0] = *clock
+				if attempt < 2 { // the first relay, then the second: silence to a new connection
+					cp.release(slot, creds, "timed out")
+					cp.noteRelayFailureSeen(1, slot, creds, addr, start, true, gen, false)
+					continue
+				}
+				if addr == c.first { // from the third attempt on the first relay takes new connections again
+					cp.noteAllocatedAt(slot, creds, addr, start, gen)
+					break
+				}
+				cp.release(slot, creds, "timed out")
+				cp.noteRelayFailureSeen(1, slot, creds, addr, start, true, gen, false)
+			}
+			if got := strings.Join(dialled, " "); got != "A B A" {
+				t.Fatalf("dialled %s, want A B A", got)
+			}
+		})
+	}
+}
+
+// 3, beside it: a relay that is heard on its sessions and silent to a new
+// connection — which nothing will ever mark — is not what the NEXT connection
+// is handed while another relay of the credential is untried. With nobody
+// hearing it the rule of issue #98 stands as it was: the cursor is the
+// connection's own, and the next connection tries the relay for itself (the
+// attempts side by side are what the evidence is laid against).
+func TestTheNextConnectionIsNotHandedARelayOnlyItsOldSessionsHear(t *testing.T) {
+	for _, hears := range []bool{true, false} {
+		t.Run(fmt.Sprintf("heard on its session=%v", hears), func(t *testing.T) {
+			cp, clock, heard := asleepPool(t, false, relayA, relayB)
+			establish(t, cp, clock, 0, relayA)
+			*clock = clock.Add(30 * time.Second)
+			if addr, _, _ := failOn(t, cp, clock, 1, 8*time.Second, false); addr != relayA {
+				t.Fatalf("conn 1 was handed %s, want A", addr)
+			}
+			if hears {
+				heard[0] = *clock
+			}
+			*clock = clock.Add(time.Second)
+			want := map[bool]string{true: relayB, false: relayA}[hears]
+			addr, creds, slot := mustGet(t, cp, 2)
+			if addr != want {
+				t.Fatalf("conn 2, its cursor at zero, was handed %s, want %s", addr, want)
+			}
+			if !hears {
+				return
+			}
+			// B is silent to conn 2 as well: its next address is the heard A —
+			// not B once more, where the cursor's place fell when A came back
+			// into the round.
+			gen := cp.handStampOf(2)
+			cp.release(slot, creds, "timed out")
+			start := *clock
+			*clock = clock.Add(8 * time.Second)
+			heard[0] = *clock
+			cp.noteRelayFailureSeen(2, slot, creds, relayB, start, true, gen, false)
+			if addr, _, _ := mustGet(t, cp, 2); addr != relayA {
+				t.Fatalf("behind B's silence conn 2 was handed %s, want the heard A", addr)
+			}
+		})
+	}
+}
+
+// 4. A marked relay's re-try slept through for LONGER than its claim: at the
+// thaw the claim has run out, and whoever looks at the relay first — its
+// owner reporting, or a count for the screen — must not decide whether the
+// re-try is given back. Swept over the sleep's length, past every clock of
+// the re-try (the claim's 45 s, the first backoffs).
+func TestARetrySleptThroughIsGivenBackWhoeverLooksFirst(t *testing.T) {
+	wrong := 0
+	for sleep := 5 * time.Second; sleep <= 300*time.Second; sleep += 5 * time.Second {
+		var outcomes []string
+		for _, first := range []string{"its owner", "a count for the screen", "another connection's look"} {
+			cp, clock, _ := asleepPool(t, true, relayA)
+			cp.mu.Lock()
+			cp.health.markLocked(cp.health.record(relayA), *clock)
+			cp.mu.Unlock()
+			*clock = clock.Add(relayProbeBackoffMin + time.Second) // the first re-try is due
+			addr, creds, slot := mustGet(t, cp, 0)
+			if addr != relayA {
+				t.Fatalf("the re-try went to %s", addr)
+			}
+			gen := cp.handStampOf(0)
+			cp.release(slot, creds, "attempt over")
+			start := *clock
+			*clock = clock.Add(sleep)
+			switch first {
+			case "a count for the screen":
+				cp.mu.Lock()
+				cp.countAvailableLocked()
+				cp.mu.Unlock()
+			case "another connection's look":
+				cp.lookForWaiter(1)
+			}
+			cp.noteRelayFailureSeen(0, slot, creds, relayA, start, true, gen, true)
+			cp.mu.Lock()
+			r := cp.health.rec[relayA]
+			out := fmt.Sprintf("retries=%d claimed=%v", r.retries, !r.claimedUntil.IsZero())
+			cp.mu.Unlock()
+			next, _, _, err := cp.get(0, false)
+			out += fmt.Sprintf(" next-at-once=%v", err == nil && next == relayA)
+			outcomes = append(outcomes, out)
+		}
+		for i, out := range outcomes {
+			if out != "retries=0 claimed=false next-at-once=true" {
+				if wrong++; wrong <= 3 {
+					t.Errorf("slept %v, first to look — %s: %s", sleep, []string{"its owner", "a count for the screen", "another connection's look"}[i], out)
+				}
+			}
+		}
+	}
+	if wrong > 0 {
+		t.Errorf("%d of 180 (a sleep's length × who looks first) wrong", wrong)
+	}
+}
+
+// The streak's rule over TWO-PHASE histories, at the health itself (one relay,
+// VK's API the only other voice): a first failure — silent or the path's own
+// answer, beside the relay's voice or not —, an answer of VK's that overlaps
+// it, comes later, or none; then, a minute and a half on, nothing, or a second
+// attempt that times out with the relay unheard, or with it heard again; and
+// VK answering a second before that timeout, a second behind it, an hour
+// later, or not at all (and, with no second attempt, the relay's session over
+// by then — its voice gone). 192 histories.
+//
+// For the histories in which the relay is NEVER heard the outcome is the
+// rule as it was before the voice counted — a model of a dozen lines. For the
+// rest, what the rule says in so many words:
+//
+//   - an answer never leaves an unheard streak pending: behind an answer the
+//     relay is marked, or untried, or heard — never open and no candidate;
+//   - a silence nobody heard, with VK answering a request in flight beside
+//     it, is a mark — whichever of the two is reported first;
+//   - a relay heard beside every failure is never marked.
+func TestTheStreakOverTwoPhaseHistories(t *testing.T) {
+	const (
+		none = iota
+		overlaps
+		later
+	)
+	const (
+		noSecond = iota
+		unheard
+		heardAgain
+		voiceGone // no second attempt: the session that heard the relay is over — its connection handed out anew
+	)
+	const (
+		noAnswer = iota
+		before
+		behind
+		hourLater
+	)
+	sec := func(n int) time.Duration { return time.Duration(n) * time.Second }
+	histories, wrong := 0, 0
+	for _, silent1 := range []bool{true, false} {
+		for _, hear1 := range []bool{false, true} {
+			for ans1 := none; ans1 <= later; ans1++ {
+				for second := noSecond; second <= voiceGone; second++ {
+					for ans2 := noAnswer; ans2 <= hourLater; ans2++ {
+						histories++
+						name := fmt.Sprintf("silent1=%v hear1=%v ans1=%d second=%d ans2=%d", silent1, hear1, ans1, second, ans2)
+						h := newRelayHealth()
+						T := time.Now()
+						now := T
+						h.now = func() time.Time { return now }
+						var heardAt time.Time
+						h.heardOn = func(string) time.Time { return heardAt }
+						m := struct { // the rule before the voice: for the histories with nothing heard
+							open, silent, dead  bool
+							since, lastFail, vk time.Time
+						}{}
+						everHeard, answerBehindLastFailure := hear1 || second == heardAgain, false
+						fail := func(start, end int, silent bool) {
+							now = T.Add(sec(end))
+							h.failed(relayA, T.Add(sec(start)), silent)
+							answerBehindLastFailure = false
+							if m.dead {
+								return
+							}
+							if !m.open {
+								m.open, m.since, m.silent = true, T.Add(sec(start)), silent
+							} else {
+								m.silent = m.silent && silent
+							}
+							m.lastFail = now
+							if !m.vk.IsZero() {
+								from := T.Add(sec(start) - relayEvidenceWindow)
+								if m.silent {
+									from = T.Add(sec(start))
+								}
+								if !m.vk.Before(from) {
+									m.dead, m.open = true, false
+								}
+							}
+						}
+						vk := func(began, at int) {
+							now = T.Add(sec(at))
+							h.answered("", T.Add(sec(began)))
+							answerBehindLastFailure = true
+							prev := m.vk
+							m.vk = now
+							if !m.open {
+								return
+							}
+							m.open = false
+							if m.silent && T.Add(sec(began)).After(m.lastFail) {
+								return // no overlap: void
+							}
+							if prev.IsZero() || !m.since.Before(prev) {
+								m.dead = true
+							}
+						}
+						if hear1 {
+							heardAt = T.Add(sec(4))
+						}
+						fail(0, 5, silent1)
+						switch ans1 {
+						case overlaps:
+							vk(4, 6)
+						case later:
+							vk(7, 8)
+						}
+						attempt2 := second == unheard || second == heardAgain
+						switch second {
+						case heardAgain:
+							heardAt = T.Add(sec(99))
+						case voiceGone:
+							heardAt = time.Time{}
+						}
+						if ans2 == before {
+							vk(98, 100)
+						}
+						if attempt2 {
+							fail(96, 101, true)
+						}
+						switch ans2 {
+						case behind:
+							vk(100, 102)
+						case hourLater:
+							vk(3699, 3700)
+						}
+						now = now.Add(time.Second)
+						r := h.rec[relayA]
+						dead := r != nil && r.dead
+						open := r != nil && !r.dead && r.unanswered > 0
+						ready := h.hasCandidate([]string{relayA})
+						heardNow := h.heardBeside(relayA, r)
+						bad := ""
+						switch {
+						case !everHeard && (dead != m.dead || open != m.open):
+							bad = fmt.Sprintf("nothing ever heard: dead=%v open=%v, the rule before the voice says dead=%v open=%v", dead, open, m.dead, m.open)
+						case answerBehindLastFailure && open && !ready:
+							bad = "behind an answer the streak is open and the relay no candidate"
+						case open && ready != heardNow:
+							bad = fmt.Sprintf("an open streak: candidate=%v, heard=%v", ready, heardNow)
+						case hear1 && second == unheard && (ans2 == before || ans2 == behind) && !dead:
+							bad = "the relay gone, a timeout nobody heard beside VK's answer — and no mark"
+						case hear1 && second != unheard && dead:
+							bad = "marked, though heard beside every failure"
+						}
+						if bad != "" {
+							if wrong++; wrong <= 6 {
+								t.Errorf("%s: %s", name, bad)
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if histories != 192 {
+		t.Fatalf("%d histories, want 192", histories)
+	}
+	if wrong > 0 {
+		t.Errorf("%d of %d histories wrong", wrong, histories)
+	}
+}
+
+// What the pool calls READY it can hand, and the relay that makes a
+// credential ready is dialled — over every pair of states two relays can be
+// in, in each layout that names two: two relays of one credential, the
+// user's own relay without a quota ahead of VK's, a fixed list, two cookie
+// slots. A state: untried · an open streak nobody hears · an open streak
+// heard on the relay's session · marked, its re-try not due · marked and due
+// · peer-marked · peer-marked behind an accepted Allocate, and heard ·
+// peer-marked over a streak, and heard. 256 worlds; in each a new connection asks, and what it is handed times out,
+// four times over.
+//
+//   - a ready slot hands an address — no park behind «ready»;
+//   - nothing peer-marked and nothing marked-and-not-due is handed;
+//   - with an untried relay beside it, a relay heard beside its streak is
+//     not handed;
+//   - with none untried and a relay heard beside its streak, that relay is
+//     dialled within two asks.
+func TestWhatIsReadyIsHandedOverSmallWorlds(t *testing.T) {
+	const (
+		untried = iota
+		streak
+		streakHeard
+		markedLater
+		markedDue
+		peerMarked
+		peerMarkedHeard
+		peerMarkedStreakHeard
+		states
+	)
+	layouts := []string{"one credential", "own relay without a quota, then VK's", "a fixed list", "two cookie slots"}
+	worlds, wrong := 0, 0
+	for _, layout := range layouts {
+		for sa := 0; sa < states; sa++ {
+			for sb := 0; sb < states; sb++ {
+				worlds++
+				name := fmt.Sprintf("%s: A=%d B=%d", layout, sa, sb)
+				var cp *credPool
+				var clock *time.Time
+				var heard map[int]time.Time
+				switch layout {
+				case "one credential":
+					cp, clock, heard = asleepPool(t, false, relayA, relayB)
+				case "own relay without a quota, then VK's":
+					cp, clock, heard = asleepPool(t, false, relayB)
+					servers, err := ParseTURNServers(relayA + ":0," + TURNServersVK)
+					if err != nil {
+						t.Fatal(err)
+					}
+					cp.setOverride(turnOverride{servers: servers})
+				case "a fixed list":
+					cp, clock, heard = asleepPool(t, false, relayC)
+					cp.setOverride(turnOverride{servers: []string{relayA, relayB}})
+				case "two cookie slots":
+					cp, clock, heard = asleepPool(t, true, relayA, relayB)
+				}
+				*clock = clock.Add(10 * time.Minute)
+				T := *clock
+				listener := map[string]int{relayA: 20, relayB: 21} // the connection whose session hears the relay
+				cp.mu.Lock()
+				if cp.handStamp == nil {
+					cp.handStamp = map[int]uint64{}
+				}
+				if cp.peerHandshakes == nil {
+					cp.peerHandshakes = map[int]peerHandshake{}
+				}
+				for relay, st := range map[string]int{relayA: sa, relayB: sb} {
+					hears := func() {
+						conn := listener[relay]
+						cp.handStamp[conn] = uint64(1000 + conn)
+						cp.peerHandshakes[conn] = peerHandshake{generation: uint64(1000 + conn), relay: relay,
+							window: handshakeObservation{started: T.Add(-5 * time.Minute), ended: T.Add(-5*time.Minute + time.Second)}}
+						heard[conn] = T
+					}
+					switch st {
+					case streak:
+						cp.health.failed(relay, T.Add(-20*time.Second), true)
+					case streakHeard:
+						cp.health.failed(relay, T.Add(-20*time.Second), true)
+						hears()
+					case markedLater:
+						cp.health.markLocked(cp.health.record(relay), T)
+					case markedDue:
+						cp.health.markLocked(cp.health.record(relay), T.Add(-relayProbeBackoffMin-time.Second))
+					case peerMarked:
+						cp.health.markPeerFailed(relay)
+					case peerMarkedHeard:
+						*cp.health.record(relay) = relayRecord{answeredAt: T.Add(-10 * time.Second)}
+						cp.health.markPeerFailed(relay)
+						hears()
+					case peerMarkedStreakHeard:
+						cp.health.failed(relay, T.Add(-20*time.Second), true)
+						cp.health.markPeerFailed(relay)
+						hears()
+					}
+				}
+				stateOf := func(relay string) int {
+					r := cp.health.rec[relay]
+					switch {
+					case cp.health.isPeerFailed(relay):
+						return peerMarked
+					case r != nil && r.dead && r.dueAt().After(cp.health.now()):
+						return markedLater
+					case r != nil && r.dead:
+						return markedDue
+					case r != nil && r.unanswered > 0 && cp.health.heardBeside(relay, r):
+						return streakHeard
+					case r != nil && r.unanswered > 0:
+						return streak
+					}
+					return untried
+				}
+				anyReady := false
+				for slot := 0; slot < cp.size && slot < len(cp.pool); slot++ {
+					anyReady = anyReady || cp.usableLocked(slot)
+				}
+				cp.mu.Unlock()
+
+				bad := ""
+				heardAsks, heardDialled := 0, false
+				for ask := 0; ask < 4 && bad == ""; ask++ {
+					cp.mu.Lock()
+					before := map[string]int{relayA: stateOf(relayA), relayB: stateOf(relayB)}
+					cp.mu.Unlock()
+					oneUntried := before[relayA] == untried || before[relayB] == untried
+					oneHeard := before[relayA] == streakHeard || before[relayB] == streakHeard
+					addr, creds, slot, err := cp.get(1, false)
+					switch {
+					case err != nil && ask == 0 && anyReady:
+						bad = "a slot read as ready, and the connection was handed nothing"
+					case err != nil:
+						// nothing to hand: said so above the ask, or the states have run out
+					case before[addr] == peerMarked || before[addr] == markedLater:
+						bad = fmt.Sprintf("ask %d was handed a relay in state %d", ask, before[addr])
+					case oneUntried && before[addr] == streakHeard:
+						bad = fmt.Sprintf("an untried relay beside it, and ask %d was handed the one heard beside its streak", ask)
+					}
+					if err != nil {
+						break
+					}
+					if !oneUntried && oneHeard && heardAsks < 2 {
+						heardAsks++
+						heardDialled = heardDialled || before[addr] == streakHeard
+					}
+					gen := cp.handStampOf(1)
+					start := *clock
+					*clock = clock.Add(8 * time.Second)
+					for _, conn := range listener {
+						if _, ok := heard[conn]; ok {
+							heard[conn] = *clock // the standing sessions hear all the while
+						}
+					}
+					cp.release(slot, creds, "timed out")
+					cp.noteRelayFailureSeen(1, slot, creds, addr, start, true, gen, false)
+				}
+				if bad == "" && heardAsks == 2 && !heardDialled {
+					bad = "no untried relay, one heard beside its streak — and it was not dialled in two asks"
+				}
+				if bad != "" {
+					if wrong++; wrong <= 8 {
+						t.Errorf("%s: %s", name, bad)
+					}
+				}
+			}
+		}
+	}
+	if worlds != 256 {
+		t.Fatalf("%d worlds, want 256", worlds)
+	}
+	if wrong > 0 {
+		t.Errorf("%d of %d worlds wrong", wrong, worlds)
+	}
+}
+
+// The commonest state there is — a relay that has ANSWERED and carries a
+// session that hears it — is no «relay heard beside its streak»: it has no
+// streak. It stays the first address of the next connection, an untried relay
+// beside it or not.
+func TestAHealthyRelayHeardOnItsSessionsStaysTheFirstAddress(t *testing.T) {
+	cp, clock, heard := asleepPool(t, false, relayA, relayB)
+	slot, creds := establish(t, cp, clock, 0, relayA)
+	cp.noteAllocatedAt(slot, creds, relayA, clock.Add(-3*time.Second), cp.handStampOf(0))
+	*clock = clock.Add(30 * time.Second)
+	heard[0] = *clock
+	*clock = clock.Add(time.Second)
+	if addr, _, _ := mustGet(t, cp, 1); addr != relayA {
+		t.Fatalf("the next connection was handed %s, want A", addr)
+	}
+}
+
+// Whose sleep takes a booking back: only the attempt the run-out re-try was
+// handed to. An OLDER attempt on the marked relay, reporting that it slept,
+// leaves the booking; and once another re-try has been handed out the booking
+// is final — the first re-try's owner, reporting late, moves nothing.
+func TestARunOutRetrysBookingIsTakenBackOnlyByItsOwnerAndOnlyInTime(t *testing.T) {
+	type world struct {
+		cp       *credPool
+		clock    *time.Time
+		oldStart time.Time
+		oldGen   uint64
+		oldSlot  int
+		oldCreds *TURNCreds
+		start    time.Time
+		gen      uint64
+		slot     int
+		creds    *TURNCreds
+	}
+	// An attempt begun before the mark; then the mark; then the first re-try,
+	// handed to conn 1 and slept through for 70 s — its claim run out and
+	// booked by a count for the screen.
+	build := func(t *testing.T) *world {
+		cp, clock, _ := asleepPool(t, true, relayA)
+		w := &world{cp: cp, clock: clock}
+		_, w.oldCreds, w.oldSlot = mustGet(t, cp, 0)
+		w.oldGen = cp.handStampOf(0)
+		cp.release(w.oldSlot, w.oldCreds, "attempt over")
+		w.oldStart = *clock
+		cp.mu.Lock()
+		cp.health.markLocked(cp.health.record(relayA), clock.Add(time.Second))
+		cp.mu.Unlock()
+		*clock = clock.Add(relayProbeBackoffMin + 2*time.Second)
+		var addr string
+		addr, w.creds, w.slot = mustGet(t, cp, 1)
+		if addr != relayA {
+			t.Fatalf("the re-try went to %s", addr)
+		}
+		w.gen = cp.handStampOf(1)
+		cp.release(w.slot, w.creds, "attempt over")
+		w.start = *clock
+		*clock = clock.Add(70 * time.Second)
+		cp.mu.Lock()
+		cp.countAvailableLocked()
+		cp.mu.Unlock()
+		return w
+	}
+	retries := func(w *world) int {
+		w.cp.mu.Lock()
+		defer w.cp.mu.Unlock()
+		return w.cp.health.rec[relayA].retries
+	}
+	t.Run("an older attempt's sleep", func(t *testing.T) {
+		w := build(t)
+		if got := retries(w); got != 1 {
+			t.Fatalf("the run-out re-try is booked as %d, want 1", got)
+		}
+		w.cp.noteRelayFailureSeen(0, w.oldSlot, w.oldCreds, relayA, w.oldStart, true, w.oldGen, true)
+		if got := retries(w); got != 1 {
+			t.Fatalf("an older attempt's sleep took the booking back: %d re-tries", got)
+		}
+	})
+	t.Run("another re-try handed out since", func(t *testing.T) {
+		w := build(t)
+		*w.clock = w.clock.Add(probeBackoff(1)) // the second re-try is due
+		addr, creds, slot := mustGet(t, w.cp, 2)
+		if addr != relayA {
+			t.Fatalf("the second re-try went to %s", addr)
+		}
+		gen := w.cp.handStampOf(2)
+		w.cp.release(slot, creds, "attempt over")
+		start := *w.clock
+		*w.clock = w.clock.Add(8 * time.Second)
+		w.cp.noteRelayFailureSeen(2, slot, creds, relayA, start, true, gen, false) // awake: a failed re-try
+		if got := retries(w); got != 2 {
+			t.Fatalf("two failed re-tries are booked as %d", got)
+		}
+		w.cp.noteRelayFailureSeen(1, w.slot, w.creds, relayA, w.start, true, w.gen, true) // the first one's owner, late
+		if got := retries(w); got != 2 {
+			t.Fatalf("the first re-try's late word moved the count to %d", got)
+		}
+	})
+}

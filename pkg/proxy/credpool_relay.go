@@ -340,19 +340,61 @@ func (cp *credPool) unlimitedFirstLocked(alive []string) (string, bool) {
 	return alive[0], true
 }
 
-// cursorPickLocked: the unmarked candidate at connIdx's cursor — the silent
-// relay without a quota left out while another candidate is left (it is not
-// cycled back to by the cursor: it comes back when it answers or the path
-// changes); alone, it is dialled again (nothing else to dial).
+// cursorPickLocked: the unmarked candidate at connIdx's cursor. The cursor is
+// the CONNECTION's: a relay that went unanswered to another connection, with
+// no evidence either way, is still this one's to try (issue #98 — the attempts
+// side by side are what the evidence is laid against). Two things stand aside:
+//
+//   - the silent relay without a quota, while another candidate is left (it
+//     is not cycled back to by the cursor: it comes back when it answers or
+//     the path changes) — unless its own sessions HEAR it (heardBeside): then
+//     it is what makes the credential ready (hasCandidate), and it has its
+//     turn like any other;
+//   - a relay heard beside its streak, while a candidate with NO streak is
+//     left: nothing will ever mark it, so the cursor of every connection that
+//     comes would pay its timeout there first — it is dialled last, behind
+//     every untried relay, as the hand-out orders the slots
+//     (pickAcquireSlotLocked's two rounds).
+//
+// Alone, a relay is dialled again (nothing else to dial).
+//
+// A review of 0cc31e0, both halves: under `O:0,$vkurls` with O silent to a
+// new connection and heard on its old ones, and VK's relay silent too, the
+// credential read as ready by O's voice and the pick dialled VK's relay for
+// ever (O, B, B, B… where two ordinary relays go A, B, A); and a relay that
+// serves its old sessions and takes no new ones was handed to each NEXT
+// connection, its cursor at zero, with an untried relay beside it.
 func (cp *credPool) cursorPickLocked(alive []string, connIdx int) string {
-	if len(alive) > 1 && cp.override.unlimited(alive[0]) {
-		alive = alive[1:]
+	heard := func(a string) bool { return cp.health.heardBeside(a, cp.health.rec[a]) }
+	round := alive
+	if len(alive) > 1 && cp.override.unlimited(alive[0]) && !heard(alive[0]) {
+		round = alive[1:]
 	}
-	i := cp.cursor[connIdx] % len(alive)
+	if len(cp.health.untried(round)) > 0 {
+		ahead := make([]string, 0, len(round))
+		for _, a := range round {
+			if !heard(a) {
+				ahead = append(ahead, a)
+			}
+		}
+		if len(ahead) > 0 { // (always: an untried relay has no streak to be heard beside — and an empty round would be a division by zero in the hand-out)
+			round = ahead
+		}
+	}
+	i := cp.cursor[connIdx] % len(round)
 	if i < 0 {
 		i = -i
 	}
-	return alive[i]
+	// The relay this connection's OWN latest attempt has just found silent is
+	// not its next address while the round holds another: where the round
+	// changes under the cursor (a heard relay stood aside for an untried one,
+	// then came back in) the cursor's place may fall on that very relay — B,
+	// then B again with a heard A beside it. A steady walk never meets this:
+	// its consecutive addresses differ.
+	if missed, ok := cp.relayMissLocked(connIdx); ok && missed == round[i] {
+		i = (i + 1) % len(round)
+	}
+	return round[i]
 }
 
 // relayParkLocked: a hand-out found no address to dial on slot's credential
@@ -471,6 +513,11 @@ type relayMiss struct {
 func (cp *credPool) relayLeftUnanswered(connIdx int) (addr string, ok bool) {
 	cp.mu.Lock()
 	defer cp.mu.Unlock()
+	return cp.relayMissLocked(connIdx)
+}
+
+// relayMissLocked: relayLeftUnanswered under the caller's hold of cp.mu.
+func (cp *credPool) relayMissLocked(connIdx int) (addr string, ok bool) {
 	m, has := cp.relayMiss[connIdx]
 	return m.addr, has && m.hand == cp.handStamp[connIdx]
 }
