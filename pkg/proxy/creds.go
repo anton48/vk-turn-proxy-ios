@@ -1220,6 +1220,7 @@ type credPool struct {
 	handSeq       uint64                          // the hand-out counter, moved UNDER THE LOCK at every address handed out (get → stampHandOutLocked); a mark reads it there and the notice carries it (relaymarkend.go)
 	handStamp     map[int]uint64                  // the stamp of each connection's latest hand-out, by connIdx (recordHandOut reads it)
 	relayMiss     map[int]relayMiss               // by connIdx: the relay that left a hand-out of this connection unanswered, and which hand-out (relayLeftUnanswered)
+	silentRuns    map[int]*silentRun              // by connIdx: the relays that left its CONSECUTIVE hand-outs on one credential unanswered (credpool_relay.go, silentRun)
 	mu       sync.Mutex
 	pool     []credPoolEntry // indexed by slot index; grown lazily up to size
 	nextGen  uint64          // last claim stamp handed out — see credPoolEntry.gen
@@ -2560,6 +2561,9 @@ func (cp *credPool) pickAcquireSlotLocked(connIdx, ownSlot int, logSkips bool) (
 		}
 		if !cp.roomOnLocked(i, addr) {
 			return "", false
+		}
+		if cp.silentRunBarsLocked(connIdx, i, addr) {
+			return "", false // every seat this credential has for the connection is on a relay it has just found silent itself: another slot, or a mint (silentRun)
 		}
 		return addr, true
 	}
@@ -4370,7 +4374,7 @@ func (cp *credPool) availableForLocked(slot, connIdx int) bool {
 	if addr == "" || !cp.freshOnLocked(slot, addr) {
 		return false
 	}
-	return !time.Now().Before(cp.markLocked(slot, addr))
+	return !time.Now().Before(cp.markLocked(slot, addr)) && !cp.silentRunBarsLocked(connIdx, slot, addr)
 }
 
 // countAvailableForLocked assumes cp.mu is held: the slots that could seat

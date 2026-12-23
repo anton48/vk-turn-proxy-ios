@@ -357,8 +357,9 @@ func (cp *credPool) unlimitedFirstLocked(alive []string) (string, bool) {
 //     there first — it is dialled last, behind every untried relay, as the
 //     hand-out orders the slots (pickAcquireSlotLocked's two rounds).
 //
-// And where the address so found has no seat for the connection while a
-// heard relay is among the candidates, an address that has one is handed.
+// And with a heard relay among the candidates the pick ends in
+// besideHeardLocked: an address that has a seat and that this connection has
+// not just found silent itself.
 //
 // Alone, a relay is dialled again (nothing else to dial).
 //
@@ -374,6 +375,7 @@ func (cp *credPool) cursorPickLocked(slot int, alive []string, connIdx int) stri
 	if len(alive) > 1 && cp.override.unlimited(alive[0]) && !heard(alive[0]) {
 		round = alive[1:]
 	}
+	found := ""
 	if len(cp.health.untried(round)) > 0 {
 		ahead := make([]string, 0, len(round))
 		for _, a := range round {
@@ -390,46 +392,125 @@ func (cp *credPool) cursorPickLocked(slot int, alive []string, connIdx int) stri
 		// stands aside: the walk is over the whole round, as it was.
 		if len(ahead) > 0 { // (always: an untried relay has no streak to be heard beside — and an empty walk would be a division by zero in the hand-out)
 			if addr := cp.cursorAtLocked(ahead, connIdx); cp.seatableOnLocked(slot, addr) {
-				return addr
+				found = addr
 			}
 		}
 	}
-	pick := cp.cursorAtLocked(round, connIdx)
-	if cp.seatableOnLocked(slot, pick) {
-		return pick
+	if found == "" {
+		found = cp.cursorAtLocked(round, connIdx)
 	}
-	// The cursor's address has no seat for this connection. With a relay
-	// heard beside its streak among the candidates the credential reads as
-	// READY by that relay's voice — so it hands an address that HAS a seat,
-	// the cursor over those, the heard relay among them: the whole walk
-	// could come back to the very address just found without one, and the
-	// connection parked beside a heard relay with seats free (a review of
-	// 14625b4: A silent to it and heard, B answering 486 — three asks, three
-	// parks). With no seat anywhere, or no relay heard, the pick stays what
-	// it was: the hand-out's own waits and the mint take it from there.
-	anyHeard := false
 	for _, a := range round {
-		anyHeard = anyHeard || heard(a)
-	}
-	if anyHeard {
-		// 🚫 Not the relay this connection's own latest attempt has just found
-		// silent: handed again and again it is all the connection ever gets —
-		// A, A, A… with no mint, where a fresh credential seats it at once
-		// (measured: six asks, six timeouts, nothing minted; the code before
-		// minted once and was up). It is asked once more behind another
-		// address's refusal, not behind its own silence.
-		missed, hasMiss := cp.relayMissLocked(connIdx)
-		seats := make([]string, 0, len(round))
-		for _, a := range round {
-			if cp.seatableOnLocked(slot, a) && !(hasMiss && a == missed) {
-				seats = append(seats, a)
-			}
-		}
-		if len(seats) > 0 {
-			return cp.cursorAtLocked(seats, connIdx)
+		if heard(a) {
+			return cp.besideHeardLocked(slot, round, connIdx, found)
 		}
 	}
-	return pick
+	return found
+}
+
+// besideHeardLocked ends the pick where a relay heard beside its streak is
+// among the candidates — where the credential reads as READY by that relay's
+// voice, with nothing to mark the silent ones and so nothing to end the walk
+// over them. found is what the walk came to.
+//
+// The connection is handed an address that has a SEAT for it and that it has
+// not itself found silent in its run of consecutive hand-outs on this
+// credential (silentRun): found, where it is such a one; else the cursor over
+// those that are. With none, found stays — and where it is a relay of the
+// connection's own run the hand-out refuses the slot for this connection
+// (silentRunBarsLocked): another slot, a mint, a wait.
+//
+// Three reviews in this function's history: the whole walk came back to the
+// very address just found without a seat — a park beside a heard relay with
+// seats free (14625b4); handed the heard relay again and again, a connection
+// beside one that takes no NEW connections never got a mint (the first cut of
+// this step); and with ONE address remembered it went round two silent ones —
+// A, C, A, C… for the ten minutes of the other relay's bench, nothing asked
+// of VK, in 10 of 15 small worlds (374dafa).
+func (cp *credPool) besideHeardLocked(slot int, round []string, connIdx int, found string) string {
+	run := cp.silentRunOnLocked(connIdx, slot)
+	if cp.seatableOnLocked(slot, found) && !run[found] {
+		return found
+	}
+	seats := make([]string, 0, len(round))
+	for _, a := range round {
+		if cp.seatableOnLocked(slot, a) && !run[a] {
+			seats = append(seats, a)
+		}
+	}
+	if len(seats) > 0 {
+		return cp.cursorAtLocked(seats, connIdx)
+	}
+	return found
+}
+
+// silentRun: the relays that left ONE connection's consecutive hand-outs on
+// one credential unanswered — what the connection itself has found of that
+// credential's relays since something last answered it. It stands while the
+// hand-out of its latest miss is still the connection's latest: a hand-out
+// that ended any other way — an Allocate accepted, a 486, an attempt slept
+// through — is no part of it, and the next hand-out ends it
+// (stampHandOutLocked); so does another credential (the key), a path change,
+// and an ask of the connection's that ends with no seat
+// (wakeUnseatedAtNextEnd). 🚫 relayMiss is not it: that is the LATEST miss alone, what the
+// bootstrap's wait reads and what keeps a connection off the relay it has
+// just left when it moves to another slot.
+type silentRun struct {
+	key   leaseKey
+	addrs map[string]bool
+	hand  uint64
+}
+
+// noteSilentRunLocked: addr left connIdx's hand-out `hand`, on slot's
+// credential, unanswered.
+func (cp *credPool) noteSilentRunLocked(connIdx, slot int, creds *TURNCreds, addr string, hand uint64) {
+	if creds == nil {
+		return
+	}
+	k := leaseKeyOf(slot, creds)
+	r := cp.silentRuns[connIdx]
+	if r == nil || r.key != k {
+		r = &silentRun{key: k, addrs: map[string]bool{}}
+		if cp.silentRuns == nil {
+			cp.silentRuns = map[int]*silentRun{}
+		}
+		cp.silentRuns[connIdx] = r
+	}
+	r.addrs[addr], r.hand = true, hand
+}
+
+// silentRunOnLocked: the relays of connIdx's run on the credential slot holds
+// now — nil when it has none there, or its latest hand-out was no miss.
+func (cp *credPool) silentRunOnLocked(connIdx, slot int) map[string]bool {
+	r := cp.silentRuns[connIdx]
+	if r == nil || r.hand != cp.handStamp[connIdx] || slot < 0 || slot >= len(cp.pool) || cp.pool[slot].creds == nil || r.key != leaseKeyOf(slot, cp.pool[slot].creds) {
+		return nil
+	}
+	return r.addrs
+}
+
+// silentRunBarsLocked: addr — what slot's credential hands connIdx — is a
+// relay of the connection's own run, the credential stands ready by a heard
+// relay's voice, and a fresh credential is a way out. Then this credential
+// has nothing for THIS connection: what the pick could offer it, it has just
+// found silent itself. Other connections are handed it as before.
+//
+// 🚫 Not in cookie mode and not under a fixed list: there a mint brings no
+// other seat (the account's quota is one; the list is what it is), and the
+// relay the connection found silent is all there is to dial — the night of
+// 2026-12-23 was a slot of ONE relay, handed again.
+func (cp *credPool) silentRunBarsLocked(connIdx, slot int, addr string) bool {
+	if cp.mode == credCacheModeCookie || len(cp.override.servers) > 0 && !cp.override.hasVK() {
+		return false
+	}
+	if !cp.silentRunOnLocked(connIdx, slot)[addr] {
+		return false
+	}
+	for _, a := range cp.health.alive(cp.candidatesLocked(slot)) {
+		if cp.health.heardBeside(a, cp.health.rec[a]) {
+			return true
+		}
+	}
+	return false
 }
 
 // cursorAtLocked: the address of round at connIdx's cursor.
@@ -545,6 +626,7 @@ func (cp *credPool) noteRelayFailureSeen(connIdx, slot int, creds *TURNCreds, ad
 	}
 	if generation != 0 && generation == cp.handStamp[connIdx] {
 		cp.relayMiss[connIdx] = relayMiss{addr: addr, hand: generation}
+		cp.noteSilentRunLocked(connIdx, slot, creds, addr, generation)
 	}
 	before := cp.deadAddrsLocked()
 	marked := cp.health.failed(addr, start, silent)
@@ -711,6 +793,9 @@ func (cp *credPool) handOutLocked(connIdx, slot int, addr string) uint64 {
 // Resume or a ForceReconnect, which start new sessions without waiting for
 // the old ones).
 func (cp *credPool) stampHandOutLocked(connIdx int) uint64 {
+	if r := cp.silentRuns[connIdx]; r != nil && r.hand != cp.handStamp[connIdx] {
+		delete(cp.silentRuns, connIdx) // the hand-out before this one was no miss of the run's: the run is over (silentRun)
+	}
 	cp.handSeq++
 	if cp.handStamp == nil {
 		cp.handStamp = map[int]uint64{}
@@ -918,6 +1003,12 @@ func (cp *credPool) wakeUnseatedAtNextEnd(connIdx int, asked time.Time, err erro
 	}
 	cp.mu.Lock()
 	cp.armNextEndsLocked(connIdx, asked)
+	// A credential is refused to a connection for its run of silent relays
+	// ONCE (silentRunBarsLocked): the refusal was the time for another slot
+	// or a mint. Neither came — the run starts anew, and the next ask may be
+	// handed those relays again: they are all there is, and a run that only
+	// the connection's own next hand-out could end would keep it out for good.
+	delete(cp.silentRuns, connIdx)
 	cp.mu.Unlock()
 }
 
@@ -1080,6 +1171,7 @@ func (cp *credPool) pathChangedHealthLocked() {
 	cp.health.pathChanged()
 	cp.cursor = map[int]int{}
 	cp.relayMiss = map[int]relayMiss{} // read by the pick now (cursorAtLocked): what a connection found silent on the old network is no miss on this one
+	cp.silentRuns = map[int]*silentRun{}
 	cp.peerHandshakes = map[int]peerHandshake{}
 	cp.peerFailures = map[string]handshakeObservation{}
 	cp.peerProbe = relayHandshakeProbe{}
