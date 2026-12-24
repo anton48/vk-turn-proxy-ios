@@ -1220,7 +1220,7 @@ type credPool struct {
 	handSeq       uint64                          // the hand-out counter, moved UNDER THE LOCK at every address handed out (get → stampHandOutLocked); a mark reads it there and the notice carries it (relaymarkend.go)
 	handStamp     map[int]uint64                  // the stamp of each connection's latest hand-out, by connIdx (recordHandOut reads it)
 	relayMiss     map[int]relayMiss               // by connIdx: the relay that left a hand-out of this connection unanswered, and which hand-out (relayLeftUnanswered)
-	silentRuns    map[int]*silentRun              // by connIdx: the relays that left its CONSECUTIVE hand-outs on one credential unanswered (credpool_relay.go, silentRun)
+	silentRuns    map[int]*silentRun              // by connIdx: the relays that left its CONSECUTIVE hand-outs unanswered, whatever the credential (credpool_relay.go, silentRun)
 	mu       sync.Mutex
 	pool     []credPoolEntry // indexed by slot index; grown lazily up to size
 	nextGen  uint64          // last claim stamp handed out — see credPoolEntry.gen
@@ -2494,6 +2494,7 @@ func (cp *credPool) pickForHandOutLocked(connIdx, ownSlot int, logSkips bool) (s
 		var judged string
 		slot, judged, kind = cp.pickAcquireSlotLocked(connIdx, ownSlot, logSkips && attempt == 0)
 		if slot < 0 {
+			cp.noteNoSlotForRunLocked(connIdx) // where the connection's run of silent relays stands, this was its one refusal (credpool_relay.go)
 			return -1, "", "", false
 		}
 		addr, ok = cp.pickAddrLocked(slot, connIdx)
@@ -2797,6 +2798,8 @@ func isPoolRefusal(err error) bool {
 // was running when it was asked, and is announced a millisecond later.
 func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr string, seatCreds *TURNCreds, seatSlot int, seatHand uint64, parked error) {
 	asked := time.Now()
+	var runSeen uint64 // the connection's run of silent relays as this ask found it (read under the lock, below)
+	defer func() { cp.endSilentRunUnseated(connIdx, runSeen, parked) }()
 	defer func() { cp.wakeUnseatedAtNextEnd(connIdx, asked, parked) }()
 	// Runs FIRST of the two: a hand-out that ended in a park may be handed a
 	// seat a path change benched, as an ask of the relay (pathask.go) — and
@@ -2805,6 +2808,7 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr strin
 		seatAddr, seatCreds, seatSlot, seatHand, parked = cp.askBehindPark(connIdx, seatAddr, seatCreds, seatSlot, seatHand, parked)
 	}()
 	cp.mu.Lock()
+	runSeen = cp.silentRunHandLocked(connIdx)
 
 	// Path-change pause: while pauseAcquireUntil is in the future, refuse
 	// new acquires so conn-retry-loops don't grab fresh slots in the gap

@@ -489,16 +489,23 @@ func TestOutsideCookieModeTheAskIsTheCredentials(t *testing.T) {
 }
 
 // The ask is handOut's last word and runs before the wake for an unseated
-// hand-out is armed: pinned by the order of the two defers.
+// hand-out is armed: pinned by the order of the defers. Both ends of an
+// unseated hand-out — the wake, and the end of the connection's run of silent
+// relays (credpool_relay.go, endSilentRunUnseated) — are registered ahead of
+// the ask's, so they run behind it and see what it made of the park.
 func TestTheAskRunsBeforeTheUnseatedWakeIsArmed(t *testing.T) {
 	body := goFuncBody(t, "creds.go", "func (cp *credPool) handOut(")
+	run := strings.Index(body, "defer func() { cp.endSilentRunUnseated(connIdx, runSeen, parked) }()")
 	wake := strings.Index(body, "defer func() { cp.wakeUnseatedAtNextEnd(connIdx, asked, parked) }()")
 	ask := strings.Index(body, "cp.askBehindPark(connIdx, seatAddr, seatCreds, seatSlot, seatHand, parked)")
 	if wake < 0 || ask < 0 || ask < wake {
 		t.Fatalf("handOut: the wake's defer at %d, the ask's at %d — the ask's must be registered behind the wake's (it then runs first)", wake, ask)
 	}
-	if n := strings.Count(body, "defer "); n != 2 {
-		t.Fatalf("handOut has %d defers, want the two", n)
+	if run < 0 || ask < run {
+		t.Fatalf("handOut: the run's end at %d, the ask's defer at %d — the ask's must be registered behind it", run, ask)
+	}
+	if n := strings.Count(body, "defer "); n != 3 {
+		t.Fatalf("handOut has %d defers, want the three", n)
 	}
 }
 
