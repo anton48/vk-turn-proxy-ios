@@ -53,7 +53,7 @@ func TestTheVoiceMakesNoCandidateOfARelayWithNoStreak(t *testing.T) {
 		*clock = clock.Add(300 * time.Millisecond)
 		cp.noteAllocatedAt(slot, creds, relayA, start, gen) // the Allocate is accepted…
 		cp.notePeerRefused(1, relayA, start)                // …and the permission for the peer refused
-		cp.release(slot, creds, "permission refused")
+		cp.release(slot, creds, addr)
 		*clock = clock.Add(time.Second)
 		if rx {
 			heard[0] = *clock
@@ -108,7 +108,7 @@ func (w *streakWorld) attempt(from, to time.Duration, silent bool) bool {
 		w.t.Fatalf("conn 1 was handed %s, want A", addr)
 	}
 	gen := w.cp.handStampOf(1)
-	w.cp.release(slot, creds, "attempt over")
+	w.cp.release(slot, creds, addr)
 	w.at(to)
 	w.cp.noteRelayFailureSeen(1, slot, creds, relayA, w.T.Add(from), silent, gen, false)
 	return true
@@ -148,7 +148,7 @@ func TestAStreakTheVoiceSparedIsNoPartOfTheNextVerdict(t *testing.T) {
 				w.at(96 * time.Second)
 				addr, creds, slot := mustGet(t, w.cp, 1)
 				gen := w.cp.handStampOf(1)
-				w.cp.release(slot, creds, "attempt over")
+				w.cp.release(slot, creds, addr)
 				w.vk(98*time.Second, 100*time.Second)
 				w.at(101 * time.Second)
 				w.cp.noteRelayFailureSeen(1, slot, creds, addr, w.T.Add(96*time.Second), true, gen, false)
@@ -232,7 +232,7 @@ func TestTheRelayThatMakesACredentialReadyIsDialled(t *testing.T) {
 				*clock = clock.Add(8 * time.Second)
 				heard[0] = *clock
 				if attempt <= 2 { // the first relay, then the second: silence to a new connection
-					cp.release(slot, creds, "timed out")
+					cp.release(slot, creds, addr)
 					cp.noteRelayFailureSeen(1, slot, creds, addr, start, true, gen, false)
 					continue
 				}
@@ -240,7 +240,7 @@ func TestTheRelayThatMakesACredentialReadyIsDialled(t *testing.T) {
 					cp.noteAllocatedAt(slot, creds, addr, start, gen)
 					break
 				}
-				cp.release(slot, creds, "timed out")
+				cp.release(slot, creds, addr)
 				cp.noteRelayFailureSeen(1, slot, creds, addr, start, true, gen, false)
 			}
 			if got := strings.Join(dialled, " "); got != "A B wait A" {
@@ -281,7 +281,7 @@ func TestTheNextConnectionIsNotHandedARelayOnlyItsOldSessionsHear(t *testing.T) 
 			// not B once more, where the cursor's place fell when A came back
 			// into the round.
 			gen := cp.handStampOf(2)
-			cp.release(slot, creds, "timed out")
+			cp.release(slot, creds, addr)
 			start := *clock
 			*clock = clock.Add(8 * time.Second)
 			heard[0] = *clock
@@ -313,7 +313,7 @@ func TestARetrySleptThroughIsGivenBackWhoeverLooksFirst(t *testing.T) {
 				t.Fatalf("the re-try went to %s", addr)
 			}
 			gen := cp.handStampOf(0)
-			cp.release(slot, creds, "attempt over")
+			cp.release(slot, creds, addr)
 			start := *clock
 			*clock = clock.Add(sleep)
 			switch first {
@@ -658,7 +658,7 @@ func TestWhatIsReadyIsHandedOverSmallWorlds(t *testing.T) {
 							heard[conn] = *clock // the standing sessions hear all the while
 						}
 					}
-					cp.release(slot, creds, "timed out")
+					cp.release(slot, creds, addr)
 					cp.noteRelayFailureSeen(1, slot, creds, addr, start, true, gen, false)
 				}
 				if bad == "" && heardAsks == 2 && !heardDialled {
@@ -733,7 +733,7 @@ func TestARunOutRetrysBookingIsTakenBackOnlyByItsOwnerAndOnlyInTime(t *testing.T
 			t.Fatalf("the re-try went to %s", addr)
 		}
 		w.gen = cp.handStampOf(1)
-		cp.release(w.slot, w.creds, "attempt over")
+		cp.release(w.slot, w.creds, addr)
 		w.start = *clock
 		*clock = clock.Add(70 * time.Second)
 		cp.mu.Lock()
@@ -764,7 +764,7 @@ func TestARunOutRetrysBookingIsTakenBackOnlyByItsOwnerAndOnlyInTime(t *testing.T
 			t.Fatalf("the second re-try went to %s", addr)
 		}
 		gen := w.cp.handStampOf(2)
-		w.cp.release(slot, creds, "attempt over")
+		w.cp.release(slot, creds, addr)
 		start := *w.clock
 		*w.clock = w.clock.Add(8 * time.Second)
 		w.cp.noteRelayFailureSeen(2, slot, creds, relayA, start, true, gen, false) // awake: a failed re-try
@@ -817,7 +817,7 @@ func TestAHeardRelayStandsAsideOnlyForAnAddressWithASeat(t *testing.T) {
 				if addr != relayB {
 					t.Fatalf("conn 2 was handed %s, want B", addr)
 				}
-				cp.release(slot, creds, "486")
+				cp.release(slot, creds, addr)
 				cp.markSaturated(slot, creds, relayB)
 			}
 			if !streakOpen(cp, relayA) {
@@ -848,7 +848,7 @@ func TestARelayFoundSilentOnTheOldNetworkIsNoMissOnTheNew(t *testing.T) {
 				t.Fatalf("conn 1 was handed %s, want A", addr)
 			}
 			gen := cp.handStampOf(1)
-			cp.release(slot, creds, "timed out")
+			cp.release(slot, creds, addr)
 			start := *clock
 			*clock = clock.Add(8 * time.Second)
 			if !late {
@@ -1070,7 +1070,7 @@ func TestAConnectionIsNotParkedBesideASeatWhereARelayIsHeard(t *testing.T) {
 			if addr != relayB {
 				t.Fatalf("behind A's silence conn 1 was handed %s, want B", addr)
 			}
-			cp.release(slot, creds, "486")
+			cp.release(slot, creds, addr)
 			cp.markSaturated(slot, creds, relayB)
 			for ask := 0; ask < 3; ask++ {
 				*clock = clock.Add(time.Second)
@@ -1079,7 +1079,7 @@ func TestAConnectionIsNotParkedBesideASeatWhereARelayIsHeard(t *testing.T) {
 				if err != nil || addr != relayA {
 					t.Fatalf("ask %d behind B's 486: handed %q (%v), want A — it is heard and has seats", ask, addr, err)
 				}
-				cp.release(slot, creds, "asked again")
+				cp.release(slot, creds, addr)
 			}
 		})
 	}
@@ -1143,7 +1143,7 @@ func TestAHeardRelayThatTakesNoNewConnectionsIsNotHandedOverAndOver(t *testing.T
 			if addr != relayB {
 				t.Fatalf("behind A's silence conn 1 was handed %s, want B", addr)
 			}
-			cp.release(slot, creds, "486")
+			cp.release(slot, creds, addr)
 			cp.markSaturated(slot, creds, relayB)
 			var handed []string
 			before := mints.Load()
@@ -1164,7 +1164,7 @@ func TestAHeardRelayThatTakesNoNewConnectionsIsNotHandedOverAndOver(t *testing.T
 					cp.noteAllocatedAt(slot, creds, addr, start, gen)
 					break
 				}
-				cp.release(slot, creds, "timed out")
+				cp.release(slot, creds, addr)
 				cp.noteRelayFailureSeen(1, slot, creds, addr, start, true, gen, false)
 			}
 			if got := strings.Join(handed, " "); got != c.want || mints.Load()-before != c.mints {
@@ -1229,12 +1229,12 @@ func TestBesideAHeardRelayAConnectionDoesNotGoRoundTheSilentOnes(t *testing.T) {
 					cp.noteAllocatedAt(slot, creds, addr, start, gen)
 					up = true
 				case addr == b:
-					cp.release(slot, creds, "486")
+					cp.release(slot, creds, addr)
 					cp.markSaturated(slot, creds, addr)
 				default:
 					*clock = clock.Add(5 * time.Second)
 					heard[0] = *clock
-					cp.release(slot, creds, "timed out")
+					cp.release(slot, creds, addr)
 					cp.noteRelayFailureSeen(1, slot, creds, addr, start, true, gen, false)
 				}
 			}
@@ -1279,7 +1279,7 @@ func TestARunOfSilentRelaysKeepsOutOnlyTheConnectionThatFoundThem(t *testing.T) 
 		if err != nil {
 			return "refused"
 		}
-		cp.release(slot, creds, "looked")
+		cp.release(slot, creds, addr)
 		return map[string]string{relayA: "A", relayB: "B"}[addr]
 	}
 	t.Run("the connection itself, once; another connection not at all", func(t *testing.T) {
@@ -1311,7 +1311,7 @@ func TestARunOfSilentRelaysKeepsOutOnlyTheConnectionThatFoundThem(t *testing.T) 
 		failOn(t, cp, clock, 1, 5*time.Second, false) // A: silent
 		heard[0] = *clock
 		addr, creds, slot := mustGet(t, cp, 1) // then an address that ANSWERS, with a 486
-		cp.release(slot, creds, "486")
+		cp.release(slot, creds, addr)
 		cp.markSaturated(slot, creds, addr)
 		third := map[string]string{relayB: relayC, relayC: relayB}[addr]
 		if got, _, _ := failOn(t, cp, clock, 1, 5*time.Second, false); got != third { // the third: silent
@@ -1389,7 +1389,7 @@ func TestARunRefusesOnceAndAFreshCredentialThatDoesNotHelpIsNotMintedForAgain(t 
 		start := *clock
 		*clock = clock.Add(5 * time.Second)
 		heard[0] = *clock
-		cp.release(slot, creds, "timed out")
+		cp.release(slot, creds, addr)
 		cp.noteRelayFailureSeen(1, slot, creds, addr, start, true, gen, false)
 	}
 	onFresh, backOnFirst, refused := -1, 0, 0
@@ -1532,12 +1532,12 @@ func asksOf(t *testing.T, cp *credPool, clock *time.Time, heard map[int]time.Tim
 			cp.noteAllocatedAt(slot, creds, addr, start, gen)
 			return strings.Join(seq, " ")
 		case addr == answers486:
-			cp.release(slot, creds, "486")
+			cp.release(slot, creds, addr)
 			cp.markSaturated(slot, creds, addr)
 		default:
 			*clock = clock.Add(5 * time.Second)
 			heard[0] = *clock
-			cp.release(slot, creds, "timed out")
+			cp.release(slot, creds, addr)
 			cp.noteRelayFailureSeen(1, slot, creds, addr, start, true, gen, false)
 		}
 	}
@@ -1658,7 +1658,7 @@ func TestAnOlderAsksEndDoesNotEndANewerRun(t *testing.T) {
 	cp.seedSlot(0, relayA, &TURNCreds{Username: futureUser("in hand"), Password: "pw", Address: relayA, Addresses: []string{relayA, relayB}})
 	addr, creds, slot := mustGet(t, cp, 1) // the NEW attempt of the same connection
 	gen := cp.handStampOf(1)
-	cp.release(slot, creds, "timed out")
+	cp.release(slot, creds, addr)
 	cp.noteRelayFailureSeen(1, slot, creds, addr, clock, true, gen, false)
 	cp.mu.Lock()
 	for _, relay := range []string{relayA, relayB} { // nothing left for the old ask to be seated on
@@ -1676,5 +1676,349 @@ func TestAnOlderAsksEndDoesNotEndANewerRun(t *testing.T) {
 	cp.mu.Unlock()
 	if run == nil || !run.addrs[addr] {
 		t.Fatal("the older ask's end took the newer attempt's run with it")
+	}
+}
+
+// A review of 2084480 (2026-12-24), two findings on the run of silent relays:
+//
+//  1. a run that had had its one refusal still kept its relays OUT of the
+//     pick's last step: with every seat of a credential on a relay of the run,
+//     the pick came back to an address with no seat (B, benched), the slot was
+//     passed over for the bench before anybody asked whether the run was
+//     spent, and a credential was minted at every second ask — fifty in a
+//     hundred where the fresh ones name another silent relay;
+//  2. the refusal was noted by WHOEVER found no slot: an older ask of the same
+//     connection, out for a mint since before the run began, came back from
+//     its failed mint, found no slot and marked the newer attempt's run
+//     refused — the next cached credential handed to it spent the run, and the
+//     mint that would have seated the connection was never asked for.
+
+// The table of the run's worlds: what the cached credentials name × what a
+// fresh one names (the same relays again, or — as VK does in December — new
+// ones at every mint) × how many are cached × where the connection's cursor
+// stands × whether B's bench stands already or is met in the walk × WHEN the
+// mint's answer comes: beside the silence, or behind it. A carries its old
+// session and takes no new one; B answers 486 on a cached credential and
+// accepts on a fresh one; every other relay is silent.
+//
+// 🚫 The last dimension is the fixture's own, and every other test of this
+// file has it at ONE value: the pool reads a mint's start off the machine's
+// clock and a test stamps its failures with a fake one. A fake clock AHEAD of
+// the machine's (every other test) puts each mint's start before the
+// failures — an answer in flight beside the silence: the heard relay's streak
+// is spared, the unheard ones are marked. A fake clock an hour BEHIND puts it
+// after them — the ordinary order for one connection (it times out, asks, and
+// the pool mints): the answer ends every silent streak, the heard relay's
+// too, and nothing is heard beside a streak until the next miss. The review's
+// fifty mints live there.
+//
+// Said from outside the rule's steps:
+//
+//   - a fresh credential that names B brings the connection up, on ONE mint;
+//   - where the pool never leaves the connection without an address, VK is
+//     asked three times at most, all in the first dozen asks — a mint for a
+//     bench under the cursor, the run's one refusal, and once more where the
+//     first answer ended the streak the run is read beside;
+//   - the pool leaves it without an address only in the dead-mint pause's
+//     worlds (the same relays minted again, their marks made by a mint's
+//     answer beside the silence), at that pause's pace.
+func TestTheRunsWorldsCostOneMint(t *testing.T) {
+	relayOf := map[rune]string{'A': relayA, 'B': relayB, 'C': relayC, 'D': relayD}
+	names := map[string]string{relayA: "A", relayB: "B", relayC: "C", relayD: "D"}
+	list := func(s string) []string {
+		var out []string
+		for _, c := range s {
+			out = append(out, relayOf[c])
+		}
+		return out
+	}
+	type world struct {
+		old, fresh      string
+		cached, cursor  int
+		benched         bool
+		newEach, behind bool
+	}
+	type outcome struct {
+		up                            bool
+		asks, minted, lastMint, parks int
+		seq                           string
+	}
+	run := func(w world) outcome {
+		var mints atomic.Int32
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		cp := newCredPool(ctx, 12, 2*time.Minute, "", func(_ bool, slot int) (string, *TURNCreds, error) {
+			n := mints.Add(1)
+			var relays []string
+			for _, c := range w.fresh {
+				switch {
+				case w.newEach && c == 'C':
+					relays = append(relays, fmt.Sprintf("198.51.100.%d:19302", 10+2*n))
+				case w.newEach && c == 'D':
+					relays = append(relays, fmt.Sprintf("198.51.100.%d:19302", 11+2*n))
+				default:
+					relays = append(relays, relayOf[c])
+				}
+			}
+			return relays[0], &TURNCreds{Username: futureUser(fmt.Sprintf("fresh-%d-%d", slot, n)), Password: "p", Address: relays[0], Addresses: relays}, nil
+		})
+		clock := time.Now()
+		if w.behind {
+			clock = clock.Add(-time.Hour)
+		}
+		cp.health.now = func() time.Time { return clock }
+		heard := map[int]time.Time{}
+		cp.heardAt = func(conn int) int64 {
+			if at, ok := heard[conn]; ok {
+				return at.UnixNano()
+			}
+			return 0
+		}
+		var creds []*TURNCreds
+		for slot := 0; slot < w.cached; slot++ {
+			cr := &TURNCreds{Username: futureUser(fmt.Sprintf("cached-%d", slot)), Password: "pw", Address: relayA, Addresses: list(w.old)}
+			cp.seedSlot(slot, relayA, cr)
+			creds = append(creds, cr)
+		}
+		establish(t, cp, &clock, 0, relayA)
+		clock = clock.Add(30 * time.Second)
+		for slot, cr := range creds {
+			// B took this credential's ten once: its 486 is its quota — not a
+			// fresh credential's refusal, which would pause the minting.
+			cp.noteAllocatedAt(slot, cr, relayB, clock, 0)
+			if w.benched {
+				cp.markSaturated(slot, cr, relayB)
+			}
+		}
+		cp.mu.Lock()
+		cp.cursor[1] = w.cursor
+		cp.mu.Unlock()
+		var seq []string
+		o := outcome{lastMint: -1}
+		for ; o.asks < 100 && !o.up; o.asks++ {
+			clock = clock.Add(time.Second)
+			heard[0] = clock
+			had := mints.Load()
+			addr, cr, slot, err := cp.get(1, false)
+			if mints.Load() != had {
+				o.lastMint = o.asks
+			}
+			if err != nil {
+				o.parks++
+				seq = append(seq, "park")
+				clock = clock.Add(5 * time.Second)
+				continue
+			}
+			name := names[addr]
+			if name == "" {
+				name = "n" // a relay new with this mint
+			}
+			seq = append(seq, fmt.Sprintf("%s%d", name, slot))
+			gen := cp.handStampOf(1)
+			clock = clock.Add(time.Millisecond) // the attempt begins behind the hand-out
+			start := clock
+			switch {
+			case addr == relayB && !strings.Contains(cr.Username, "cached"):
+				cp.noteAllocatedAt(slot, cr, addr, start, gen)
+				o.up = true
+			case addr == relayB:
+				cp.release(slot, cr, addr)
+				cp.markSaturated(slot, cr, addr)
+			default:
+				clock = clock.Add(5 * time.Second)
+				heard[0] = clock
+				cp.release(slot, cr, addr)
+				cp.noteRelayFailureSeen(1, slot, cr, addr, start, true, gen, false)
+			}
+		}
+		o.minted = int(mints.Load())
+		if len(seq) > 14 {
+			seq = append(seq[:14], "…")
+		}
+		o.seq = strings.Join(seq, " ")
+		return o
+	}
+
+	// The review's own rows, in the order it met them: the mint behind the
+	// silence, one cached credential, B's bench standing. Fifty and twenty-five
+	// mints in a hundred asks for the second and the third before the fix.
+	for _, row := range []struct{ old, fresh string }{{"AC", "AC"}, {"AB", "C"}, {"AB", "CD"}, {"AB", "AC"}} {
+		o := run(world{old: row.old, fresh: row.fresh, cached: 1, benched: strings.Contains(row.old, "B"), behind: true})
+		if o.minted != 1 || o.parks != 0 {
+			t.Errorf("cached %s, fresh %s: %d minted in %d asks, %d parks — want one mint: %s", row.old, row.fresh, o.minted, o.asks, o.parks, o.seq)
+		}
+	}
+
+	worlds, wrong := 0, 0
+	for _, newEach := range []bool{false, true} {
+		for _, behind := range []bool{false, true} {
+			for _, old := range []string{"AB", "AC", "ABC", "ACB"} {
+				for _, fresh := range []string{"C", "CD", "AC", "ACD", "AB", "B", "DB"} {
+					for cached := 1; cached <= 2; cached++ {
+						for cursor := 0; cursor < 3; cursor++ {
+							for _, benched := range []bool{false, true} {
+								if benched && !strings.Contains(old, "B") || newEach && !strings.ContainsAny(fresh, "CD") {
+									continue
+								}
+								worlds++
+								w := world{old, fresh, cached, cursor, benched, newEach, behind}
+								o := run(w)
+								var why string
+								switch helps := strings.Contains(fresh, "B"); {
+								case o.up != helps:
+									why = "up, or not, against what a fresh credential brings"
+								case helps && (o.minted != 1 || o.asks > 2*(len(old)*cached+len(fresh))+2):
+									why = "up late, or on more than one mint"
+								case o.parks == 0 && (o.minted > 3 || o.lastMint > 12):
+									why = "VK asked again and again"
+								case o.parks > 0 && (behind || newEach || o.minted > 4):
+									why = "left without an address outside the dead-mint pause's worlds"
+								}
+								if why != "" {
+									wrong++
+									if wrong <= 12 {
+										t.Logf("%s — %+v: up=%v after %d asks, %d minted (the last at ask %d), %d parks: %s", why, w, o.up, o.asks, o.minted, o.lastMint, o.parks, o.seq)
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	if worlds != 1008 {
+		t.Fatalf("the table has %d worlds, want 1008", worlds)
+	}
+	if wrong > 0 {
+		t.Errorf("%d of %d worlds wrong", wrong, worlds)
+	}
+}
+
+// 2. Only the ask that was refused for a run, and was handed the credential it
+// then minted, spends the run — not another ask of the same connection that
+// happens to find no slot. Here an older ask, out for a mint since before the
+// run began, fails; behind it a cached credential naming C turns up and C is
+// silent too. The connection's own next ask must still be refused once: a
+// fresh credential, B on it, and the connection is up. Whenever the old mint
+// ends — before the run began, or behind it (then, spent by the cached
+// credential's hand-out, the run handed A for ever and VK was never asked).
+// And where the older ask's mint SUCCEEDS behind the run's first miss and it
+// is handed what it minted — C, silent: that credential was asked for before
+// the run began and is no answer to its refusal either.
+func TestAnOlderAsksFailedMintDoesNotSpendANewerRun(t *testing.T) {
+	names := map[string]string{relayA: "A", relayB: "B", relayC: "C"}
+	for _, when := range []string{"before the run began", "behind the run's first miss", "behind it, minting C"} {
+		t.Run(when, func(t *testing.T) {
+			started, release := make(chan struct{}), make(chan struct{})
+			var calls atomic.Int32
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			cp := newCredPool(ctx, 4, 2*time.Minute, "", func(bool, int) (string, *TURNCreds, error) {
+				n := calls.Add(1)
+				if n == 1 { // the OLD ask's mint: held, then failing — or naming C
+					close(started)
+					<-release
+					if when == "behind it, minting C" {
+						return relayC, &TURNCreds{Username: futureUser("fresh-1"), Password: "p", Address: relayC, Addresses: []string{relayC}}, nil
+					}
+					return "", nil, fmt.Errorf("the old ask's mint fails")
+				}
+				return relayA, &TURNCreds{Username: futureUser(fmt.Sprintf("fresh-%d", n)), Password: "p", Address: relayA, Addresses: []string{relayA, relayB}}, nil
+			})
+			clock := time.Now()
+			cp.health.now = func() time.Time { return clock }
+			heard := map[int]time.Time{}
+			cp.heardAt = func(conn int) int64 {
+				if at, ok := heard[conn]; ok {
+					return at.UnixNano()
+				}
+				return 0
+			}
+			type seat struct {
+				addr  string
+				creds *TURNCreds
+				slot  int
+				err   error
+			}
+			done := make(chan seat, 1)
+			go func() {
+				addr, creds, slot, err := cp.get(1, false) // the OLD ask: an empty pool, a mint under way
+				done <- seat{addr, creds, slot, err}
+			}()
+			<-started
+			cp.seedSlot(0, relayA, &TURNCreds{Username: futureUser("cached-0"), Password: "pw", Address: relayA, Addresses: []string{relayA}})
+			establish(t, cp, &clock, 0, relayA)
+			clock = clock.Add(30 * time.Second)
+			endOld := func() {
+				close(release)
+				s := <-done
+				switch {
+				case s.err != nil:
+				case when == "behind it, minting C": // handed what it minted — and that attempt runs: C is silent to it
+					if s.addr != relayC {
+						t.Fatalf("the older ask was handed %s, want the C it minted", names[s.addr])
+					}
+					gen, start := cp.handStampOf(1), clock
+					clock = clock.Add(5 * time.Second)
+					heard[0] = clock
+					cp.release(s.slot, s.creds, s.addr)
+					cp.noteRelayFailureSeen(1, s.slot, s.creds, s.addr, start, true, gen, false)
+				default: // seated after all: that attempt is long over, its seat goes back
+					cp.release(s.slot, s.creds, s.addr)
+				}
+			}
+			miss := func(want string) {
+				t.Helper()
+				clock = clock.Add(time.Second)
+				heard[0] = clock
+				addr, creds, slot := mustGet(t, cp, 1)
+				if addr != want {
+					t.Fatalf("handed %s, want %s", names[addr], names[want])
+				}
+				gen, start := cp.handStampOf(1), clock
+				clock = clock.Add(5 * time.Second)
+				heard[0] = clock
+				cp.release(slot, creds, addr)
+				cp.noteRelayFailureSeen(1, slot, creds, addr, start, true, gen, false)
+			}
+			if when == "before the run began" {
+				endOld()
+			}
+			miss(relayA) // the NEW attempt of the same connection: its run begins
+			if when != "before the run began" {
+				endOld()
+			}
+			if when != "behind it, minting C" {
+				cp.seedSlot(1, relayC, &TURNCreds{Username: futureUser("cached-1"), Password: "pw", Address: relayC, Addresses: []string{relayC}})
+				miss(relayC)
+			}
+			var seq []string
+			up := false
+			for ask := 0; ask < 12 && !up; ask++ {
+				clock = clock.Add(time.Second)
+				heard[0] = clock
+				addr, creds, slot, err := cp.get(1, false)
+				if err != nil {
+					seq = append(seq, "park")
+					clock = clock.Add(5 * time.Second)
+					continue
+				}
+				seq = append(seq, fmt.Sprintf("%s%d", names[addr], slot))
+				gen, start := cp.handStampOf(1), clock
+				if addr == relayB && strings.Contains(creds.Username, "fresh") {
+					cp.noteAllocatedAt(slot, creds, addr, start, gen)
+					up = true
+					continue
+				}
+				clock = clock.Add(5 * time.Second)
+				heard[0] = clock
+				cp.release(slot, creds, addr)
+				cp.noteRelayFailureSeen(1, slot, creds, addr, start, true, gen, false)
+			}
+			if got := calls.Load() - 1; !up || got != 1 || len(seq) != 1 {
+				t.Fatalf("behind A and C: %s, up=%v, %d minted — want B on a fresh credential at once, one mint", strings.Join(seq, " "), up, got)
+			}
+		})
 	}
 }

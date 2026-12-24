@@ -2494,7 +2494,6 @@ func (cp *credPool) pickForHandOutLocked(connIdx, ownSlot int, logSkips bool) (s
 		var judged string
 		slot, judged, kind = cp.pickAcquireSlotLocked(connIdx, ownSlot, logSkips && attempt == 0)
 		if slot < 0 {
-			cp.noteNoSlotForRunLocked(connIdx) // where the connection's run of silent relays stands, this was its one refusal (credpool_relay.go)
 			return -1, "", "", false
 		}
 		addr, ok = cp.pickAddrLocked(slot, connIdx)
@@ -3098,6 +3097,7 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr strin
 				log.Printf("credpool: conn %d: slot %d's credential was issued again with its %d previous holders still out — kept, no seat until they release", connIdx, got, held)
 				return "", nil, -1, 0, &poolParkError{msg: fmt.Sprintf("credpool: slot %d's credential was issued again with its %d previous holders still out — parking until they release", got, held), wake: wake}
 			}
+			cp.spendSilentRunLocked(connIdx, runSeen) // the credential this very ask minted: where its run of silent relays stood, that was the run's one refusal (credpool_relay.go)
 			hand := cp.handOutLocked(connIdx, got, dial)
 			filled := cp.countFreshLocked()
 			cp.mu.Unlock()
