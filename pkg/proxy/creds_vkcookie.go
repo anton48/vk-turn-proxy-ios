@@ -90,6 +90,11 @@ var cookieMintCall = getVKCredsViaCookies
 // failed is told from one that was held off. Guarded by cookieMu.
 var cookieRequests int
 
+// cookieAnswers counts the requests VK ANSWERED with a credential: whether a mint got
+// one is how a credential VK has just vouched for is told from one out of the cache
+// (TURNCreds.unasked). Guarded by cookieMu.
+var cookieAnswers int
+
 // cookieCachedCred caches one call's minted (multi-relay) cred so both of its
 // relays are served from a single mint until the cred nears expiry.
 type cookieCachedCred struct {
@@ -346,6 +351,15 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 		var off *mintHeldOffError
 		if errors.As(mintErr, &off) && cookieRequests != before && !off.late {
 			mintErr = off.err
+		}
+	}()
+	// What this mint hands back says whether VK answered FOR IT: a credential out of
+	// the cache — VK not asked, or asked in vain — is no answer of VK's, and the pool
+	// takes none from it (credPool.noteFetchAnsweredLocked).
+	answers := cookieAnswers
+	defer func() {
+		if cred != nil {
+			cred.unasked = cookieAnswers == answers
 		}
 	}()
 	if len(override) > 0 {
@@ -714,6 +728,7 @@ func cookieRefreshLocked(ctx context.Context, linkID, ch string) (*TURNCreds, er
 	if err != nil {
 		return nil, err
 	}
+	cookieAnswers++
 	cc.creds = creds
 	cookieNoteRelaysLocked(creds, linkID)
 	return creds, nil

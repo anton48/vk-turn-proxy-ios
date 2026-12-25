@@ -185,6 +185,14 @@ type TURNCreds struct {
 	Password  string
 	Address   string   // host:port — primary address (= Addresses[0])
 	Addresses []string // all VK-returned TURN endpoints, len >= 1
+	// unasked: VK's API did NOT answer in the fetch that returned this
+	// credential — it came out of the minter's cache (cookie mode serves one
+	// call's mint to the slots of both its relays, and again until it nears
+	// its expiry), whether VK was not asked at all or was asked in vain. Such
+	// a hand-out is no word of VK's, and no evidence that the network works
+	// (credPool.noteFetchAnsweredLocked). False wherever every mint is a
+	// request of its own.
+	unasked bool
 }
 
 // isTransientNetworkError reports whether err looks like a transient network
@@ -3025,7 +3033,7 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr strin
 			// park: those holders' releases announce the room.
 			held := cp.outstandingLocked(target, creds)
 			cp.placeLocked(target, credPoolEntry{addr: addr, addrs: cp.candidatesForSlot(target, creds), creds: creds, ts: time.Now(), minted: true, active: held, gen: gen})
-			cp.noteVKAnsweredLocked(fetchStart)
+			cp.noteFetchAnsweredLocked(creds, fetchStart)
 			if !cp.noteMintLocked(target) {
 				wake := cp.slotAvailableCh
 				cp.mu.Unlock()
@@ -3036,7 +3044,7 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr strin
 			// judged against THAT relay's quota and the holders still out on
 			// it (roomOnLocked).
 		} else {
-			cp.noteVKAnsweredLocked(fetchStart)
+			cp.noteFetchAnsweredLocked(creds, fetchStart)
 			if !cp.health.hasCandidate(cp.candidatesForSlot(-1, creds)) {
 				if got, why = cp.placeIntoEmptySlotLocked(addr, creds, 0); got >= 0 && !cp.noteMintLocked(got) {
 					wake := cp.slotAvailableCh
@@ -4035,7 +4043,7 @@ func (cp *credPool) tryFill(slot int, allowCaptchaBlock bool, abortIfAvailableGT
 		// counted under THEIR key and their releases never reach this entry —
 		// and the previous holders when the same credential is issued again.
 		cp.placeLocked(slot, credPoolEntry{addr: addr, addrs: cp.candidatesForSlot(slot, creds), creds: creds, ts: time.Now(), minted: true, active: cp.outstandingLocked(slot, creds), gen: gen})
-		cp.noteVKAnsweredLocked(fetchStart)
+		cp.noteFetchAnsweredLocked(creds, fetchStart)
 		_ = cp.noteMintLocked(slot)
 		filled := cp.countFreshLocked()
 		cp.mu.Unlock()

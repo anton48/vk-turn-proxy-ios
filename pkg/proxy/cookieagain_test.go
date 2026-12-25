@@ -413,6 +413,11 @@ func TestWhenTheMinterAsksVKAgain(t *testing.T) {
 			if got.Address != c.want || asked != c.asked {
 				t.Fatalf("on %s, VK asked for %q; want %s, %q", label(got.Address), asked, label(c.want), c.asked)
 			}
+			// …and says whether VK answered FOR THIS mint: a credential out of the cache — VK
+			// not asked, or asked in vain — is marked so, and the pool takes no evidence from it.
+			if answered := asked != "" && c.fails == nil; got.unasked == answered {
+				t.Errorf("VK asked for %q, failed %v — the credential says unasked=%v", asked, c.fails != nil, got.unasked)
+			}
 			if fresh := strings.Contains(got.Username, "new-"); fresh != (c.want == relayE || c.want == relayF || c.ago < 0) {
 				t.Errorf("its credential is the new mint's: %v", fresh)
 			}

@@ -928,6 +928,22 @@ func (cp *credPool) deadCountLocked() int {
 	return n
 }
 
+// noteFetchAnsweredLocked: a fetch begun at start brought creds. That is VK's
+// API answering — the network works (noteVKAnsweredLocked) — only if VK
+// answered IN that fetch. 🚫 Not for a credential the minter handed out of its
+// cache (TURNCreds.unasked): no packet left for it, and a verdict on a relay
+// needs somebody to have answered. The phone, 2026-12-24: awake with no
+// signal, every re-dial silent, three credentials handed from the cache — and
+// sixty relay marks in fifteen seconds, every relay of every slot
+// «unreachable» with nothing reachable at all. The ONE place the pool's three
+// fetches report through.
+func (cp *credPool) noteFetchAnsweredLocked(creds *TURNCreds, start time.Time) {
+	if creds != nil && creds.unasked {
+		return
+	}
+	cp.noteVKAnsweredLocked(start)
+}
+
 // noteVKAnsweredLocked: VK's API minted a credential (the fetch begun at
 // start) — the network works.
 func (cp *credPool) noteVKAnsweredLocked(start time.Time) {
@@ -956,6 +972,13 @@ func (cp *credPool) noteMintLocked(slot int) bool {
 	if cp.health.hasCandidate(cands) || recoverySlot >= 0 {
 		cp.deadMintPause = 0
 		return true
+	}
+	if c := cp.pool[slot].creds; c != nil && c.unasked {
+		// Out of the minter's cache: VK named nothing just now, so this is not
+		// «VK keeps handing out the dead pair» — no pause begins or grows for
+		// it. (The pause it began stood for up to sixteen minutes behind an
+		// outage that had ended, with VK never asked in all that time.)
+		return false
 	}
 	if cp.deadMintPause == 0 {
 		cp.deadMintPause = deadMintPause
@@ -1423,6 +1446,20 @@ func (cp *credPool) quarantinedRelays() []string {
 	}
 	for relay := range cp.quotaUntil { // over UDP a refusal benches no relay, and moves no clock while other sessions run there
 		add(relay)
+	}
+	// …and a relay that left this path's attempts UNANSWERED, with no verdict
+	// yet and nobody hearing it: its streak ends only with an answer from
+	// somewhere, and the slot that names it alone is minted for meanwhile. A
+	// mint that hands the same relay out of the cache is no answer; told to
+	// avoid it, the minter hands another relay it knows — and once it knows
+	// none, ASKS VK: that answer is the evidence the streak waits for. Without
+	// this, behind an outage that ended with no path change the pool was
+	// handed its silent relays out of the cache for ever, nothing ever
+	// answered, and nobody came back (measured: not in forty minutes).
+	for relay, r := range cp.health.rec {
+		if r.unanswered > 0 && !r.dead && !cp.health.heardBeside(relay, r) {
+			out = append(out, relay) // (one under its clock as well is named twice: the minter reads a set)
+		}
 	}
 	sort.Strings(out)
 	return out
