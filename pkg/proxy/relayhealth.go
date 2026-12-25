@@ -239,11 +239,7 @@ func (h *relayHealth) failed(addr string, start time.Time, silent bool) bool {
 	// the network during it); for the path's own answer the window reaches
 	// relayEvidenceWindow back, as before.
 	if ev := h.evidenceExcept(addr); !ev.IsZero() {
-		since := start.Add(-relayEvidenceWindow)
-		if r.silent {
-			since = start
-		}
-		if !ev.Before(since) && !heard {
+		if !ev.Before(r.evidenceSince()) && !heard {
 			h.markLocked(r, now)
 			return true
 		}
@@ -423,8 +419,8 @@ func (h *relayHealth) answeredAt(addr string, start, end time.Time) {
 			r.endStreak()
 			continue
 		}
-		if !end.IsZero() && at.Before(r.lastStart) {
-			continue // told late, the answer had come before the streak's latest attempt set out: it says nothing of the network during it (failed asks the same of the evidence it finds). An answer told as it comes is behind every attempt that has begun.
+		if !end.IsZero() && at.Before(r.evidenceSince()) {
+			continue // told late, the answer had come before the streak's window opened: it says nothing of the network then — the ONE line failed draws for the evidence it finds (evidenceSince). An answer told as it comes is behind every attempt that has begun.
 		}
 		if h.heardBeside(a, r) {
 			continue // heard on its own sessions: no mark — and the streak stays (heardBeside)
@@ -437,6 +433,23 @@ func (h *relayHealth) answeredAt(addr string, start, end time.Time) {
 			h.markLocked(r, now)
 		}
 	}
+}
+
+// evidenceSince: from when an answer of somebody else's is evidence against
+// the streak's latest attempt. SILENCE: from the moment that attempt set out
+// (an answer from before it says nothing of the network during it — the
+// user's run of 2026-11-08); the path's own answer (an errno): from
+// relayEvidenceWindow before it. One line for failed, which finds the
+// evidence already there, and for answeredAt, which is told of it later (a
+// review of cd56879: told late, an answer was held to the silent line
+// whatever the failure — EHOSTUNREACH two seconds behind VK's answer marked
+// the relay if the answer was told at once and did not if the mint that
+// carried it went on to a second call).
+func (r *relayRecord) evidenceSince() time.Time {
+	if r.silent {
+		return r.lastStart
+	}
+	return r.lastStart.Add(-relayEvidenceWindow)
 }
 
 // endStreak: the open streak is over with no verdict — the address is untried

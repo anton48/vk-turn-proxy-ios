@@ -302,7 +302,7 @@ func cookieLinkID(s string) string {
 // (a phone, build 519). Asked with none to be had at all as well: behind a change over
 // two calls it is the order of the re-mints that decides whether the last slot finds
 // its relays avoided or held — and a slot left unfilled is out for a mint's pause.
-func cookieCredForSlot(ctx context.Context, slot int, override []string, held []string, avoid []string) (cred *TURNCreds, mintErr error) {
+func cookieCredForSlot(ctx context.Context, slot int, override []string, held []string, avoid []string, unanswered []string) (cred *TURNCreds, mintErr error) {
 	ch := vkCookieHeader()
 	if ch == "" {
 		return nil, fmt.Errorf("no VK cookie stored: %w", ErrCookieRejected)
@@ -431,14 +431,17 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 			return nil, fmt.Errorf("cookie auth: the TURN override names %d relay(s), every one held by another slot — slot %d unfilled (add relays to the list, or lower Connections)", len(override), slot)
 		}
 		cookieNoteSlotRelay(slot, relay)
-		if slices.Contains(avoid, relay) {
-			// The pool names a fixed slot's relay for ONE reason (quarantinedRelays):
-			// attempts on it went unanswered and nothing has given a verdict. This
-			// slot has no other relay to be handed — what the pool lacks is word
-			// that the network works, and a credential out of the cache is none:
-			// VK is asked, at its floor. Answered, the streak ends and the relay
-			// is dialled again; unanswered, the slot has what it had.
-			cookieAskAgainLocked(ctx, links[slot%len(links)], ch, slot, true)
+		if slices.Contains(unanswered, relay) {
+			// Attempts on this slot's relay went unanswered and nothing has given a
+			// verdict (credPool.unansweredRelays). The slot has no other relay to be
+			// handed — what the pool lacks is word that the network works, and a
+			// credential out of the cache is none: VK is asked, at its floor.
+			// Answered, the streak ends and the relay is dialled again; unanswered,
+			// the slot has what it had. 🚫 Not cut short: the credential in the
+			// cache is no way on, and a VK that takes eleven seconds was asked
+			// thirty times in twenty minutes and never heard. 🚫 And not the slot's
+			// own call whatever came of it last (cookieEvidenceLinkLocked).
+			cookieAskAgainLocked(ctx, cookieEvidenceLinkLocked(links, links[slot%len(links)]), ch, slot, false)
 		}
 		creds, err := cookieMintCachedLocked(ctx, links[slot%len(links)], ch)
 		if err != nil {
@@ -591,7 +594,7 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 			// cut at ten seconds a relay to avoid is not what is taken in its place — the
 			// slot was left with nothing a second before the call named a free pair (a
 			// review of d3c5d26).
-			if !cookieAskAgainLocked(ctx, linkID, ch, slot, ok && credFor(ref.address) != nil) {
+			if !cookieAskAgainLocked(ctx, linkID, ch, slot, ok && credFor(ref.address) != nil && !slices.Contains(unanswered, ref.address)) { // (🚫 a relay left unanswered is nothing to fall back on: the pool waits for VK's word, not for that relay — credPool.unansweredRelays)
 				continue
 			}
 			if ref, ok = pick(); ok && !avoidSet[ref.address] {
@@ -668,7 +671,7 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 // The credential's own relay stands first. The list is taken from the cached
 // mint this very credential came from (its username) — never another call's.
 func cookieSeedCred(ctx context.Context) (*TURNCreds, error) {
-	creds, err := cookieCredForSlot(ctx, 0, nil, nil, nil)
+	creds, err := cookieCredForSlot(ctx, 0, nil, nil, nil, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -719,6 +722,27 @@ func cookieAskAgainLocked(ctx context.Context, linkID, ch string, slot int, shor
 		return false
 	}
 	return true
+}
+
+// cookieEvidenceLinkLocked: which call is asked when what is wanted is VK's
+// word that the network works, and any call's answer is that — own, unless
+// VK's last answer for it was a failure: then the call that may be asked
+// soonest (one never asked first; with every call failing they take turns).
+// A review of cd56879: asked of the slot's own call alone, a call
+// that had stopped answering was asked forty times in twenty minutes beside
+// one that answered. Caller holds cookieMu.
+func cookieEvidenceLinkLocked(links []string, own string) string {
+	failed := func(l string) bool { cc := cookieCache[l]; return cc != nil && cc.err != nil }
+	if !failed(own) {
+		return own
+	}
+	soonest := own
+	for _, l := range links {
+		if cookieCache[l].askFrom().Before(cookieCache[soonest].askFrom()) {
+			soonest = l
+		}
+	}
+	return soonest
 }
 
 // cookieRefreshLocked asks VK for linkID — the ONE place that does, for a mint that is

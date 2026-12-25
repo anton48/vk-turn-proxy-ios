@@ -116,7 +116,7 @@ func overChanges(t *testing.T, f *fieldRelays, links int, changes []time.Duratio
 		defer done()
 		turn <- struct{}{}
 		defer func() { <-turn }()
-		c, err := cookieCredForSlot(mctx, slot, cp.overrideServers(), cp.heldRelaysExcept(slot), cp.quarantinedRelays())
+		c, err := cookieCredForSlot(mctx, slot, cp.overrideServers(), cp.heldRelaysExcept(slot), cp.quarantinedRelays(), cp.unansweredRelays())
 		if err != nil {
 			return "", nil, err
 		}
@@ -397,7 +397,7 @@ func TestWhenTheMinterAsksVKAgain(t *testing.T) {
 				cookieDiscoverIdx = c.links
 			}
 			cookieMu.Unlock()
-			got, err := cookieCredForSlot(context.Background(), c.slot, c.override, c.held, c.avoid)
+			got, err := cookieCredForSlot(context.Background(), c.slot, c.override, c.held, c.avoid, nil)
 			if c.want == "" {
 				if err == nil || !strings.Contains(err.Error(), "unfilled") || asked != c.asked {
 					t.Fatalf("%v, VK asked for %q; want the slot unfilled, %q", err, asked, c.asked)
@@ -437,7 +437,7 @@ func TestTheRelaysOfARenewalAreKnownAtOnce(t *testing.T) {
 			return &TURNCreds{Username: futureUser(fmt.Sprint("mint-", n)), Password: "p", Address: pair[0], Addresses: pair}, nil
 		})
 		slot := func(s int, held, avoid []string) string {
-			c, err := cookieCredForSlot(context.Background(), s, nil, held, avoid)
+			c, err := cookieCredForSlot(context.Background(), s, nil, held, avoid, nil)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -496,7 +496,7 @@ func TestAFailureOfVKIsToldToTheNextMintToo(t *testing.T) {
 				cookieMu.Unlock()
 			}
 			mint := func(slot int) error {
-				_, err := cookieCredForSlot(context.Background(), slot, nil, nil, c.avoid)
+				_, err := cookieCredForSlot(context.Background(), slot, nil, nil, c.avoid, nil)
 				return err
 			}
 			var off *mintHeldOffError
@@ -540,7 +540,7 @@ func TestARequestThatHangsIsGivenUpSoon(t *testing.T) {
 		ctx, done := context.WithTimeout(context.Background(), 30*time.Second)
 		defer done()
 		start := time.Now()
-		got, err := cookieCredForSlot(ctx, 0, nil, nil, []string{relayA, relayB})
+		got, err := cookieCredForSlot(ctx, 0, nil, nil, []string{relayA, relayB}, nil)
 		if err != nil || got.Address != relayA || time.Since(start) > 11*time.Second {
 			t.Fatalf("%v behind: %v, %v; want the credential of before in ten seconds", time.Since(start), got, err)
 		}
@@ -570,7 +570,7 @@ func TestAStartOutlivesAFailedRequest(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			var cp *credPool
 			cp = newCredPool(ctx, 2*c.links, 2*time.Minute, "", func(_ bool, slot int) (string, *TURNCreds, error) {
-				got, err := cookieCredForSlot(ctx, slot, cp.overrideServers(), cp.heldRelaysExcept(slot), cp.quarantinedRelays())
+				got, err := cookieCredForSlot(ctx, slot, cp.overrideServers(), cp.heldRelaysExcept(slot), cp.quarantinedRelays(), cp.unansweredRelays())
 				if err != nil {
 					return "", nil, err
 				}
@@ -607,7 +607,7 @@ func bootOverVK(t *testing.T, f *fieldRelays, links int, old time.Duration, even
 	ctx, cancel := context.WithCancel(context.Background())
 	var cp *credPool
 	cp = newCredPool(ctx, 2*links, 2*time.Minute, "", func(_ bool, slot int) (string, *TURNCreds, error) {
-		got, err := cookieCredForSlot(ctx, slot, cp.overrideServers(), cp.heldRelaysExcept(slot), cp.quarantinedRelays())
+		got, err := cookieCredForSlot(ctx, slot, cp.overrideServers(), cp.heldRelaysExcept(slot), cp.quarantinedRelays(), cp.unansweredRelays())
 		if err != nil {
 			return "", nil, fmt.Errorf("cookie auth: %w", err)
 		}
@@ -688,7 +688,7 @@ func TestAMintWhoseTimeIsOverAsksNothing(t *testing.T) {
 			mint := func(slot int) string {
 				ctx, done := context.WithTimeout(context.Background(), 30*time.Second)
 				defer done()
-				got, err := cookieCredForSlot(ctx, slot, nil, nil, []string{relayA, relayB})
+				got, err := cookieCredForSlot(ctx, slot, nil, nil, []string{relayA, relayB}, nil)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -735,12 +735,12 @@ func TestAMintWhoseTimeIsOverAsksNothing(t *testing.T) {
 				}
 				ctx, done := context.WithTimeout(context.Background(), c.left)
 				defer done()
-				_, err := cookieCredForSlot(ctx, 0, c.override, nil, nil)
+				_, err := cookieCredForSlot(ctx, 0, c.override, nil, nil, nil)
 				var off *mintHeldOffError
 				if asked != c.asks || (err == nil) != (c.asks == 1) || err != nil && (!errors.As(err, &off) || off.until.After(time.Now())) {
 					t.Fatalf("VK asked %d times, %v; want %d, and a mint held off for nobody", asked, err, c.asks)
 				}
-				if got, err := cookieCredForSlot(context.Background(), 0, c.override, nil, nil); err != nil || got.Address != relayC || asked != 1 {
+				if got, err := cookieCredForSlot(context.Background(), 0, c.override, nil, nil, nil); err != nil || got.Address != relayC || asked != 1 {
 					t.Fatalf("the next mint: %v, VK asked %d times", err, asked)
 				}
 			})
@@ -764,7 +764,7 @@ func TestASlotLeftUnfilledByTheFloorSaysUntilWhen(t *testing.T) {
 			cookieMu.Unlock()
 			for _, left := range []time.Duration{30 * time.Second, time.Second} { // …with no time left as with all of it: no call is one there was no time for
 				ctx, done := context.WithTimeout(context.Background(), left)
-				_, err := cookieCredForSlot(ctx, 2, nil, []string{relayA, relayB}, nil)
+				_, err := cookieCredForSlot(ctx, 2, nil, []string{relayA, relayB}, nil, nil)
 				done()
 				if off := new(mintHeldOffError); !errors.As(err, &off) || off.late || !off.until.Equal(time.Now().Add(10*time.Second)) {
 					t.Fatalf("%v left: %v; want a mint held off for ten seconds, and not late", left, err)
@@ -842,7 +842,7 @@ func TestAFreeRelayInHandOutlivesTheSearchForAnother(t *testing.T) {
 				cp = newCredPool(ctx, 4, 2*time.Minute, "", func(_ bool, slot int) (string, *TURNCreds, error) {
 					mctx, done := context.WithTimeout(context.Background(), 30*time.Second)
 					defer done()
-					got, err := cookieCredForSlot(mctx, slot, nil, cp.heldRelaysExcept(slot), cp.quarantinedRelays())
+					got, err := cookieCredForSlot(mctx, slot, nil, cp.heldRelaysExcept(slot), cp.quarantinedRelays(), cp.unansweredRelays())
 					if err != nil {
 						return "", nil, err
 					}
@@ -906,12 +906,12 @@ func TestARelayToAvoidIsNoRelayInHand(t *testing.T) {
 			}
 			ctx, done := context.WithTimeout(context.Background(), 30*time.Second)
 			defer done()
-			got, err := cookieCredForSlot(ctx, slot, nil, nil, avoid)
+			got, err := cookieCredForSlot(ctx, slot, nil, nil, avoid, nil)
 			if off := new(mintHeldOffError); err == nil || errors.As(err, &off) != c.late {
 				t.Fatalf("%v, %v; want no credential, the mint held off: %v", got, err, c.late)
 			}
 			if answers = true; c.late {
-				if got, err := cookieCredForSlot(context.Background(), slot, nil, nil, avoid); err != nil || got.Address != relayC {
+				if got, err := cookieCredForSlot(context.Background(), slot, nil, nil, avoid, nil); err != nil || got.Address != relayC {
 					t.Fatalf("the next worker: %v, %v; want the relay the second call names", got, err)
 				}
 			}
@@ -941,12 +941,12 @@ func TestASlotWhoseMintFailedKeepsItsRelay(t *testing.T) {
 		cookieDiscoverIdx = 2
 		cookieMu.Unlock()
 		for slot := 0; slot < 2; slot++ {
-			if got, err := cookieCredForSlot(context.Background(), slot, nil, nil, nil); err == nil {
+			if got, err := cookieCredForSlot(context.Background(), slot, nil, nil, nil, nil); err == nil {
 				t.Fatalf("slot %d: %v", slot, got)
 			}
 			time.Sleep(cookieAskAnewFloor)
 		}
-		if got, err := cookieCredForSlot(context.Background(), 2, nil, nil, nil); err != nil || got.Address != relayC || asked != "one one two" {
+		if got, err := cookieCredForSlot(context.Background(), 2, nil, nil, nil, nil); err != nil || got.Address != relayC || asked != "one one two" {
 			t.Fatalf("slot 2: %v, %v, VK asked for %q; want the second call's relay", got, err, asked)
 		}
 	})
@@ -990,7 +990,7 @@ func TestAFreeRelayWithNoGoodCredentialIsNotInHand(t *testing.T) {
 			ctx, done := context.WithTimeout(context.Background(), 30*time.Second)
 			defer done()
 			start := time.Now()
-			got, err := cookieCredForSlot(ctx, 2, nil, []string{relayA}, nil) // A's ten seats are another slot's
+			got, err := cookieCredForSlot(ctx, 2, nil, []string{relayA}, nil, nil) // A's ten seats are another slot's
 			if err != nil || got.Address != c.want || time.Since(start) != c.in {
 				t.Fatalf("%v, %v, %v behind; want %s in %v", got, err, time.Since(start), label(c.want), c.in)
 			}
@@ -1017,7 +1017,7 @@ func TestAFreeRelayWhoseCredentialIsDueIsStillAskedFor(t *testing.T) {
 		cookieCache["one"] = &cookieCachedCred{creds: old, at: time.Now().Add(-7 * time.Hour)}
 		cookieDiscoverIdx = 1
 		cookieMu.Unlock()
-		got, err := cookieCredForSlot(context.Background(), 2, nil, []string{relayA}, nil)
+		got, err := cookieCredForSlot(context.Background(), 2, nil, []string{relayA}, nil, nil)
 		if err != nil || got.Address != relayB || !strings.HasSuffix(got.Username, "renewed") || asked != "two one" {
 			t.Fatalf("%v, %v, VK asked for %q; want B with its call's credential renewed", got, err, asked)
 		}
@@ -1046,7 +1046,7 @@ func TestAnAddressTwoCallsNameIsServedByTheGoodCredential(t *testing.T) {
 			cookieDiscoverIdx = 1
 			cookieMu.Unlock()
 			for slot, want := range []string{relayA, relayB} {
-				got, err := cookieCredForSlot(context.Background(), slot+2, nil, nil, nil)
+				got, err := cookieCredForSlot(context.Background(), slot+2, nil, nil, nil, nil)
 				if err != nil || got.Address != want || !strings.HasSuffix(got.Username, "two") {
 					t.Fatalf("slot %d: %v, %v; want %s with the second call's credential", slot+2, got, err, label(want))
 				}
@@ -1076,14 +1076,14 @@ func TestAFixedEntryIsServedByAnyGoodCredential(t *testing.T) {
 			return &TURNCreds{Username: futureUser("two"), Password: "p", Address: relayA, Addresses: []string{relayA, relayB}}, nil
 		})
 		override := []string{relayO, relayF}
-		if got, err := cookieCredForSlot(context.Background(), 0, override, nil, nil); err == nil {
+		if got, err := cookieCredForSlot(context.Background(), 0, override, nil, nil, nil); err == nil {
 			t.Fatalf("the precondition: slot 0 of the first call, which is down, got %v", got)
 		}
-		if got, err := cookieCredForSlot(context.Background(), 1, override, nil, nil); err != nil || got.Address != relayF {
+		if got, err := cookieCredForSlot(context.Background(), 1, override, nil, nil, nil); err != nil || got.Address != relayF {
 			t.Fatalf("slot 1: %v, %v", got, err)
 		}
 		time.Sleep(cookieAskAnewFloor)
-		if got, err := cookieCredForSlot(context.Background(), 0, override, nil, nil); err != nil || got.Address != relayO || !strings.HasSuffix(got.Username, "two") {
+		if got, err := cookieCredForSlot(context.Background(), 0, override, nil, nil, nil); err != nil || got.Address != relayO || !strings.HasSuffix(got.Username, "two") {
 			t.Fatalf("slot 0: %v, %v; want its own relay with the second call's credential", got, err)
 		}
 	})
@@ -1123,7 +1123,7 @@ func TestAMintThatRanOutOfTimeBehindASlowCallIsLate(t *testing.T) {
 			start := time.Now()
 			for worker := 1; ; worker++ {
 				ctx, done := context.WithTimeout(context.Background(), 30*time.Second)
-				got, err := cookieCredForSlot(ctx, 3, nil, held, nil)
+				got, err := cookieCredForSlot(ctx, 3, nil, held, nil, nil)
 				done()
 				if off := new(mintHeldOffError); errors.As(err, &off) && off.late && worker == 1 && !off.until.After(time.Now()) {
 					continue // the next worker, at once
@@ -1173,7 +1173,7 @@ func TestAMintLateWithARelayAndNoCredentialIsLate(t *testing.T) {
 			start := time.Now()
 			for worker := 1; ; worker++ {
 				ctx, done := context.WithTimeout(context.Background(), 30*time.Second)
-				got, err := cookieCredForSlot(ctx, 3, nil, []string{relayA, relayB, relayC}, []string{relayD})
+				got, err := cookieCredForSlot(ctx, 3, nil, []string{relayA, relayB, relayC}, []string{relayD}, nil)
 				done()
 				if off := new(mintHeldOffError); errors.As(err, &off) && off.late && worker == 1 && !off.until.After(time.Now()) {
 					continue // the next worker, at once
@@ -1219,7 +1219,7 @@ func TestARequestIsCutShortOnlyForTheRelayThatWillBeHandedOut(t *testing.T) {
 			ctx, done := context.WithTimeout(context.Background(), 30*time.Second)
 			defer done()
 			start := time.Now()
-			got, err := cookieCredForSlot(ctx, 0, nil, []string{relayB, relayD}, []string{relayA, relayC})
+			got, err := cookieCredForSlot(ctx, 0, nil, []string{relayB, relayD}, []string{relayA, relayC}, nil)
 			if err != nil || got.Address != relayE || time.Since(start) != takes {
 				t.Fatalf("%v, %v, %v behind; want E in %v", got, err, time.Since(start), takes)
 			}
@@ -1254,7 +1254,7 @@ func TestTheRelayInHandIsAnyThatIsReady(t *testing.T) {
 			ctx, done := context.WithTimeout(context.Background(), c.left)
 			defer done()
 			start := time.Now()
-			got, err := cookieCredForSlot(ctx, 4, nil, []string{relayA, relayC}, nil)
+			got, err := cookieCredForSlot(ctx, 4, nil, []string{relayA, relayC}, nil, nil)
 			if err != nil || got.Address != relayD || time.Since(start) != c.in {
 				t.Fatalf("%v, %v, %v behind; want D in %v", got, err, time.Since(start), c.in)
 			}
@@ -1282,7 +1282,7 @@ func TestARequestThatFailsAheadEndsTheMint(t *testing.T) {
 		cookieCache["one"] = &cookieCachedCred{creds: old, at: time.Now().Add(-7 * time.Hour)}
 		cookieDiscoverIdx = 1
 		cookieMu.Unlock()
-		_, err := cookieCredForSlot(context.Background(), 2, nil, []string{relayA}, []string{relayB})
+		_, err := cookieCredForSlot(context.Background(), 2, nil, []string{relayA}, []string{relayB}, nil)
 		if off := new(mintHeldOffError); err == nil || errors.As(err, &off) || asked != "two" {
 			t.Fatalf("%v, VK asked for %q; want a mint that failed, the second call asked and no other", err, asked)
 		}
@@ -1299,7 +1299,7 @@ func TestWhatAMintLeavesItsSlotWith(t *testing.T) {
 	again := func(slot int, held, avoid []string) bool {
 		ctx, done := context.WithTimeout(context.Background(), 30*time.Second)
 		defer done()
-		_, err := cookieCredForSlot(ctx, slot, nil, held, avoid)
+		_, err := cookieCredForSlot(ctx, slot, nil, held, avoid, nil)
 		return err == nil
 	}
 	type answer struct {
@@ -1403,7 +1403,7 @@ func TestWhatAMintLeavesItsSlotWith(t *testing.T) {
 								}
 								ctx, done := context.WithTimeout(context.Background(), left)
 								start := time.Now()
-								got, err := cookieCredForSlot(ctx, slot, nil, held, avoid)
+								got, err := cookieCredForSlot(ctx, slot, nil, held, avoid, nil)
 								took := time.Since(start)
 								done()
 								what := fmt.Sprintf("slot %d, the calls %+v and %+v, the first known for %v, both %v (the second due: %v), %v left, held %d avoided %d, asked %v: %v behind, %v", slot, one, two, known, both, twoDue, left, len(held), len(avoid), asked, took, err)

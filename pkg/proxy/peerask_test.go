@@ -74,7 +74,7 @@ func (w deadRelayWorld) restart(t *testing.T) deadRelayStart {
 		cp = newCredPool(ctx, 2, 2*time.Minute, path, func(_ bool, slot int) (string, *TURNCreds, error) {
 			mctx, done := context.WithTimeout(context.Background(), 30*time.Second)
 			defer done()
-			c, err := cookieCredForSlot(mctx, slot, cp.overrideServers(), cp.heldRelaysExcept(slot), cp.quarantinedRelays())
+			c, err := cookieCredForSlot(mctx, slot, cp.overrideServers(), cp.heldRelaysExcept(slot), cp.quarantinedRelays(), cp.unansweredRelays())
 			if err != nil {
 				return "", nil, err
 			}

@@ -1288,7 +1288,7 @@ func TestTheCookieProbeNamesEveryRelayOfItsCall(t *testing.T) {
 	cookieCache[cookieLinkID(links[1])] = &cookieCachedCred{creds: &TURNCreds{Username: futureUser("link2"), Password: "p2", Address: relayE, Addresses: []string{relayE, relayF}}}
 	cookieMu.Unlock()
 
-	slot0, err := cookieCredForSlot(context.Background(), 0, nil, nil, nil)
+	slot0, err := cookieCredForSlot(context.Background(), 0, nil, nil, nil, nil)
 	if err != nil || !reflect.DeepEqual(slot0.Addresses, []string{relayA}) {
 		t.Fatalf("fixture: the slot's own credential names %d relay(s) (%v), want its one", len(slot0.Addresses), err)
 	}

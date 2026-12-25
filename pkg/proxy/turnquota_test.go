@@ -235,11 +235,11 @@ func TestCookieModeTheMintForAVKSlotAvoidsARelayInQuarantine(t *testing.T) {
 	cookieCache[cookieLinkID(links[1])] = &cookieCachedCred{creds: &TURNCreds{Username: futureUser("link2"), Password: "p", Address: relayC, Addresses: []string{relayC, relayD}}}
 	cookieMu.Unlock()
 	ctx := context.Background()
-	if c, err := cookieCredForSlot(ctx, 0, nil, nil, []string{relayA}); err != nil || c.Address != relayB {
+	if c, err := cookieCredForSlot(ctx, 0, nil, nil, []string{relayA}, nil); err != nil || c.Address != relayB {
 		t.Fatalf("slot 0 with A in quarantine: %+v %v — want B", c, err)
 	}
 	cookieNoteSlotRelay(0, "")
-	if c, err := cookieCredForSlot(ctx, 0, nil, nil, []string{relayA, relayB, relayC, relayD}); err != nil || c.Address != relayA {
+	if c, err := cookieCredForSlot(ctx, 0, nil, nil, []string{relayA, relayB, relayC, relayD}, nil); err != nil || c.Address != relayA {
 		t.Fatalf("slot 0 with every relay in quarantine: %+v %v — want A all the same (nothing else is free)", c, err)
 	}
 	// The pool names its quarantined relays, and both fetch closures pass them.
@@ -255,7 +255,7 @@ func TestCookieModeTheMintForAVKSlotAvoidsARelayInQuarantine(t *testing.T) {
 		t.Fatalf("quarantined relays: %v, want [%s] (B's window is over)", q, relayA)
 	}
 	for _, f := range []string{"credpool.go", "proxy.go"} {
-		if !strings.Contains(goFile(t, f), ".heldRelaysExcept(slot), ") || !strings.Contains(goFile(t, f), ".quarantinedRelays())") {
+		if !strings.Contains(goFile(t, f), ".heldRelaysExcept(slot), ") || !strings.Contains(goFile(t, f), ".quarantinedRelays(), ") {
 			t.Fatalf("%s: the pool's cookie fetch does not tell cookieCredForSlot the quarantined relays", f)
 		}
 	}

@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"log"
 	"math"
-	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -1443,14 +1442,7 @@ func (cp *credPool) quarantinedRelays() []string {
 	seen := map[string]bool{}
 	var out []string
 	now := time.Now()
-	// 🚫 Not an entry of the override's own — a FIXED slot's relay: the minter
-	// names it for no other slot whatever its clock says (cookieCredForSlot),
-	// and for its own slot the list means ONE thing — the reason below.
-	fixed, _ := cp.override.cookieShape()
 	add := func(relay string) {
-		if slices.Contains(fixed, relay) {
-			return
-		}
 		if !seen[relay] && (!cp.relayQuarantineUntilLocked(relay).IsZero() || now.Before(cp.relayBarLocked(relay))) {
 			seen[relay] = true
 			out = append(out, relay)
@@ -1474,19 +1466,40 @@ func (cp *credPool) quarantinedRelays() []string {
 	// this, behind an outage that ended with no path change the pool was
 	// handed its silent relays out of the cache for ever, nothing ever
 	// answered, and nobody came back (measured: not in forty minutes).
-	//
-	// A FIXED slot's relay too, and for it this is the list's one meaning: the
-	// minter has no other relay to hand that slot, so it asks VK for the
-	// evidence itself (a review of 6d1d1c6: under `O:0,$vkurls` a connection
-	// whose own slot is the fixed one was minted for out of the cache for
-	// ever — VK never asked, the streak never ended, no seat in twenty
-	// minutes behind an outage with no path change).
+	out = append(out, cp.unansweredRelaysLocked()...) // (one under its clock as well is named twice: the minter reads a set)
+	sort.Strings(out)
+	return out
+}
+
+// unansweredRelays: the relays that left this path's attempts unanswered,
+// with no verdict yet and nobody hearing them — told to the minter BY NAME,
+// beside what it is to avoid: for these a credential it has in hand is no
+// way on, on that relay or any other the pool is waiting on — what the pool
+// lacks is word that the network works, and only VK's own answer is that.
+// The minter asks for it with the mint's whole time, and for a FIXED slot —
+// which has no other relay to be handed — asks at all (two reviews: under
+// `O:0,$vkurls` a connection whose own slot is the fixed one was minted for
+// out of the cache for ever; and an ask cut at ten seconds «with a
+// credential to fall back on» never heard a VK that takes eleven). Not
+// under cp.mu.
+func (cp *credPool) unansweredRelays() []string {
+	if cp == nil {
+		return nil
+	}
+	cp.mu.Lock()
+	defer cp.mu.Unlock()
+	out := cp.unansweredRelaysLocked()
+	sort.Strings(out)
+	return out
+}
+
+func (cp *credPool) unansweredRelaysLocked() []string {
+	var out []string
 	for relay, r := range cp.health.rec {
 		if r.unanswered > 0 && !r.dead && !cp.health.heardBeside(relay, r) {
-			out = append(out, relay) // (one under its clock as well is named twice: the minter reads a set)
+			out = append(out, relay)
 		}
 	}
-	sort.Strings(out)
 	return out
 }
 
