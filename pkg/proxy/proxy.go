@@ -2848,7 +2848,7 @@ func (p *Proxy) fetchFreshCreds(allowCaptchaBlock bool, slot int) (string, *TURN
 		// Cookie (VKAuth) mode: this pool slot maps to a stable (call, relay) so
 		// conns spread across relays — each (okcdn_userid, relay) is its own ~10
 		// allocation quota (2026-06-28 finding). No captcha bookkeeping here.
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), cookieMintTime)
 		c, cerr := cookieCredForSlot(ctx, slot, p.credPool.overrideServers(), p.credPool.heldRelaysExcept(slot), p.credPool.quarantinedRelays(), p.credPool.unansweredRelays()) // the pool's list, resolved (#105)
 		cancel()
 		if cerr != nil {

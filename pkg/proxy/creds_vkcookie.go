@@ -159,6 +159,11 @@ const cookieAskAnewFloor = 5 * time.Second
 // as VK's failure to answer for that call.
 const cookieLeastTime = 2 * time.Second
 
+// cookieMintTime is what a mint is given by whoever asks for one (the pool's two fetches,
+// the app's probe): a caller's deadline that far ahead is the mint's whole time — and less
+// of it is what a wait for cookieMu, or a request before, has left (cookieAskFirstLocked).
+const cookieMintTime = 30 * time.Second
+
 // cookieAskAgainTimeout bounds such a request: it takes about a second, and while it
 // is out its connection waits and the other slots' mints with it — behind a change of
 // network VK may not answer at all, and there is a credential to fall back on.
@@ -209,6 +214,7 @@ func SetVKCookieAuth(enabled bool, cookieHeader string, links []string) {
 	cookieMu.Lock()
 	cookieCache = map[string]*cookieCachedCred{}
 	cookieFirstTurnAt = map[string]time.Time{}
+	cookieTurnKept = map[string]time.Time{}
 	cookieRelayList = nil
 	cookieRelaySeen = map[string]bool{}
 	cookieDiscoverIdx = 0
@@ -452,8 +458,7 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 				if cookieCache[l].askedJustNow() {
 					continue
 				}
-				cookieFirstTurnAt[l] = time.Now()
-				cookieAskAgainLocked(ctx, l, ch, slot, false)
+				cookieAskFirstLocked(ctx, l, ch, slot)
 				call = l
 				break
 			}
@@ -607,11 +612,8 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 		if word {
 			order = cookieEvidenceOrderLocked(links, vslot/2)
 		}
-		first := true
+		first := word // the first turn of a search for VK's word: the first call in that order that may be asked
 		for _, linkID := range order {
-			if word && first && !cookieCache[linkID].askedJustNow() && cookieTimeLeft(ctx) == nil {
-				cookieFirstTurnAt[linkID], first = time.Now(), false
-			}
 			if !cookieCache[linkID].askedJustNow() {
 				if err := cookieTimeLeft(ctx); err != nil {
 					late = err
@@ -624,7 +626,13 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 			// cut at ten seconds a relay to avoid is not what is taken in its place — the
 			// slot was left with nothing a second before the call named a free pair (a
 			// review of d3c5d26).
-			if !cookieAskAgainLocked(ctx, linkID, ch, slot, ok && credFor(ref.address) != nil && !slices.Contains(unanswered, ref.address)) { // (🚫 a relay left unanswered is nothing to fall back on: the pool waits for VK's word, not for that relay — credPool.unansweredRelays)
+			var answered bool
+			if first && !cookieCache[linkID].askedJustNow() {
+				answered, first = cookieAskFirstLocked(ctx, linkID, ch, slot), false
+			} else {
+				answered = cookieAskAgainLocked(ctx, linkID, ch, slot, ok && credFor(ref.address) != nil && !slices.Contains(unanswered, ref.address)) // (🚫 a relay left unanswered is nothing to fall back on: the pool waits for VK's word, not for that relay — credPool.unansweredRelays)
+			}
+			if !answered {
 				continue
 			}
 			if ref, ok = pick(); ok && !avoidSet[ref.address] {
@@ -754,16 +762,70 @@ func cookieAskAgainLocked(ctx context.Context, linkID, ch string, slot int, shor
 	return true
 }
 
-// cookieFirstTurnAt: when each call last BEGAN a search for VK's word — was the first asked
-// in a mint, with that mint's whole time (cookieEvidenceOrderLocked). Guarded by cookieMu.
+// cookieFirstTurnAt: when each call last HAD the first turn of a search for VK's word — was the
+// first asked in a mint and had what a first turn is for, that mint's whole time
+// (cookieEvidenceOrderLocked). Written by cookieAskFirstLocked alone. Guarded by cookieMu.
 var cookieFirstTurnAt = map[string]time.Time{}
+
+// cookieAskFirstLocked asks VK for linkID as the call with the first turn of a search for VK's
+// word — for a fixed slot and for one of VK's alike — and books the turn if the call has HAD
+// it. Reports whether VK answered. Caller holds cookieMu.
+//
+// 🚫 The turn is a chance to answer with the mint's whole time, and a mint's time begins
+// before it has the lock: with two connections asking, one stands in the queue while the
+// other's request is out. Booked where the call was merely FIRST in a mint: a call not asked
+// at all — under two seconds left — had had its turn, and the next mint, with all its time,
+// went back to the call that does not answer (asked twenty-one times in twenty minutes, the
+// one that answers never); and a call that answers in eleven seconds, asked with the four
+// left behind another's twenty-six, was cut by its caller's deadline and had had its turn
+// just the same — asked twenty times, never heard (a review of abaf93e). So:
+//   - not asked: nothing is booked;
+//   - asked with less than a mint's time (cookieMintTime, cookieLeastTime short of it at
+//     most: what a wait or another request left) and cut by the caller's own deadline:
+//     nothing is booked — the call keeps its turn (cookieTurnKept);
+//   - asked and answered, or failed of ITSELF, with whatever time: booked — it has shown
+//     what it does; and asked with the whole time and cut by the deadline: booked — it hangs.
+//
+// 🚫 The floor is another matter and stands for every request made (cookieCachedCred.at).
+func cookieAskFirstLocked(ctx context.Context, linkID, ch string, slot int) bool {
+	requests, began := cookieRequests, time.Now()
+	end, bounded := ctx.Deadline()
+	short := bounded && end.Sub(began) < cookieMintTime-cookieLeastTime // less than a mint's time: what a wait, or a request before, has left
+	answered := cookieAskAgainLocked(ctx, linkID, ch, slot, false)
+	switch {
+	case cookieRequests == requests:
+	case !answered && short && ctx.Err() != nil:
+		cookieTurnKept[linkID] = cookieCache[linkID].askFrom()
+	default:
+		cookieFirstTurnAt[linkID] = began
+		delete(cookieTurnKept, linkID)
+	}
+	return answered
+}
+
+// cookieTurnKept: the calls that keep a first turn they were asked for on a remainder
+// (cookieAskFirstLocked), each with the moment it may be asked again — its floor behind
+// that request. Guarded by cookieMu.
+//
+// 🚫 Until then NO call is asked for VK's word (cookieEvidenceOrderLocked). The request
+// that was cut has its floor like any other, and a call under its floor is passed over
+// for the turn: the next mint — the one with its whole time — went straight back to the
+// call that had just failed, held the minter for as long as that takes, and the one behind
+// it in the queue came to the call that answers with four seconds again. Keeping the turn
+// alone left such a world: two calls that fail in twenty-six seconds about one that answers
+// in eleven — asked twenty-eight times in twenty minutes, never heard (measured beside the
+// review's remedy for abaf93e). A mint that asks nobody is over at once, so
+// whoever comes behind it has its whole time — and the call its turn.
+// 🚫 Only for THAT floor: a call that somebody else goes on asking is passed over as ever.
+var cookieTurnKept = map[string]time.Time{}
 
 // cookieEvidenceOrderLocked: the order in which the calls are asked when what is wanted
 // is VK's word that the network works — any call's answer is that. From the slot's own
 // call on, as ever, while VK's last answer for that call was no failure. Behind a
 // failure the first turn — the mint's whole time — goes to the call that may be asked
 // now and has gone longest without it (one that never had it, first); the others follow
-// in their usual order, with what the calls before them leave.
+// in their usual order, with what the calls before them leave. NONE — nobody is asked now —
+// while a call keeps a turn it could not use (cookieTurnKept).
 //
 // Two reviews: asked of the slot's own call alone, a call that had stopped answering
 // was asked forty times in twenty minutes beside one that answered (cd56879); and
@@ -777,6 +839,13 @@ func cookieEvidenceOrderLocked(links []string, own int) []string {
 	}
 	if cc := cookieCache[order[0]]; cc == nil || cc.err == nil {
 		return order
+	}
+	for l, till := range cookieTurnKept {
+		if !time.Now().Before(till) || !slices.Contains(links, l) {
+			delete(cookieTurnKept, l)
+			continue
+		}
+		return nil // the turn is that call's, and it may not be asked yet: nobody is
 	}
 	turn := -1
 	for i, l := range order {

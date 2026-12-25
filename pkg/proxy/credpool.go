@@ -164,7 +164,7 @@ func (p *CredPool) standardFetch(cfg CredPoolConfig) func(bool, int) (string, *T
 	return func(_ bool, slot int) (string, *TURNCreds, error) {
 		var creds *TURNCreds
 		if cookieAuthEnabled.Load() {
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(context.Background(), cookieMintTime)
 			c, cerr := cookieCredForSlot(ctx, slot, p.cp.overrideServers(), p.cp.heldRelaysExcept(slot), p.cp.quarantinedRelays(), p.cp.unansweredRelays()) // the pool's list, resolved (#105)
 			cancel()
 			if cerr != nil {

@@ -257,7 +257,7 @@ func GetVKCreds(linkID string, captchaSolver CaptchaSolver, solvedCaptchaSID, so
 		// through fetchFreshCreds -> cookieCredForSlot(slot) so each slot stably
 		// holds a distinct (call, relay) bucket. Single-relay creds; NO captcha;
 		// NO anonymous fallback.
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), cookieMintTime)
 		creds, err := cookieSeedCred(ctx) // the app's probe: VK's relay and every relay VK named with it; the pool's slot 0 takes the override's first when a list is set
 		cancel()
 		if err != nil {
