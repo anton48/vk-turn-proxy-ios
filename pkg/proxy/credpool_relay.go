@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"log"
 	"math"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -941,14 +942,24 @@ func (cp *credPool) noteFetchAnsweredLocked(creds *TURNCreds, start time.Time) {
 	if creds != nil && creds.unasked {
 		return
 	}
+	if creds != nil && !creds.vkAnswered.IsZero() {
+		cp.noteVKAnsweredAtLocked(creds.vkAsked, creds.vkAnswered) // the request's own two ends, not the fetch's (relayHealth.answeredAt)
+		return
+	}
 	cp.noteVKAnsweredLocked(start)
 }
 
 // noteVKAnsweredLocked: VK's API minted a credential (the fetch begun at
 // start) — the network works.
 func (cp *credPool) noteVKAnsweredLocked(start time.Time) {
+	cp.noteVKAnsweredAtLocked(start, time.Time{})
+}
+
+// noteVKAnsweredAtLocked: …to a request that went out at start and was
+// answered at end (zero: now).
+func (cp *credPool) noteVKAnsweredAtLocked(start, end time.Time) {
 	before := cp.deadAddrsLocked()
-	cp.health.answered("", start)
+	cp.health.answeredAt("", start, end)
 	newly := cp.newlyDeadLocked(before)
 	if len(newly) == 0 {
 		return
@@ -1432,7 +1443,14 @@ func (cp *credPool) quarantinedRelays() []string {
 	seen := map[string]bool{}
 	var out []string
 	now := time.Now()
+	// 🚫 Not an entry of the override's own — a FIXED slot's relay: the minter
+	// names it for no other slot whatever its clock says (cookieCredForSlot),
+	// and for its own slot the list means ONE thing — the reason below.
+	fixed, _ := cp.override.cookieShape()
 	add := func(relay string) {
+		if slices.Contains(fixed, relay) {
+			return
+		}
 		if !seen[relay] && (!cp.relayQuarantineUntilLocked(relay).IsZero() || now.Before(cp.relayBarLocked(relay))) {
 			seen[relay] = true
 			out = append(out, relay)
@@ -1456,6 +1474,13 @@ func (cp *credPool) quarantinedRelays() []string {
 	// this, behind an outage that ended with no path change the pool was
 	// handed its silent relays out of the cache for ever, nothing ever
 	// answered, and nobody came back (measured: not in forty minutes).
+	//
+	// A FIXED slot's relay too, and for it this is the list's one meaning: the
+	// minter has no other relay to hand that slot, so it asks VK for the
+	// evidence itself (a review of 6d1d1c6: under `O:0,$vkurls` a connection
+	// whose own slot is the fixed one was minted for out of the cache for
+	// ever — VK never asked, the streak never ended, no seat in twenty
+	// minutes behind an outage with no path change).
 	for relay, r := range cp.health.rec {
 		if r.unanswered > 0 && !r.dead && !cp.health.heardBeside(relay, r) {
 			out = append(out, relay) // (one under its clock as well is named twice: the minter reads a set)

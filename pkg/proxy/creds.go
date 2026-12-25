@@ -193,6 +193,11 @@ type TURNCreds struct {
 	// (credPool.noteFetchAnsweredLocked). False wherever every mint is a
 	// request of its own.
 	unasked bool
+	// vkAsked, vkAnswered: when the request that VK answered for this credential
+	// went out and when its answer came — where the minter knows them apart
+	// from the fetch's own two ends (the cookie minter: creds_vkcookie.go).
+	// Zero: the fetch's are the request's.
+	vkAsked, vkAnswered time.Time
 }
 
 // isTransientNetworkError reports whether err looks like a transient network

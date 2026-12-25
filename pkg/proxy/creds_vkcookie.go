@@ -95,6 +95,10 @@ var cookieRequests int
 // (TURNCreds.unasked). Guarded by cookieMu.
 var cookieAnswers int
 
+// cookieAnswerBegan, cookieAnswerEnded: the two ends of the latest request VK answered
+// (cookieRefreshLocked) — what a mint hands the pool with its credential. Guarded by cookieMu.
+var cookieAnswerBegan, cookieAnswerEnded time.Time
+
 // cookieCachedCred caches one call's minted (multi-relay) cred so both of its
 // relays are served from a single mint until the cred nears expiry.
 type cookieCachedCred struct {
@@ -360,6 +364,12 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 	defer func() {
 		if cred != nil {
 			cred.unasked = cookieAnswers == answers
+			if !cred.unasked {
+				// …and WHEN: the latest request VK answered in this mint — not
+				// the mint's own two ends (it may have waited its turn for
+				// cookieMu, and gone on to a call that did not answer).
+				cred.vkAsked, cred.vkAnswered = cookieAnswerBegan, cookieAnswerEnded
+			}
 		}
 	}()
 	if len(override) > 0 {
@@ -421,6 +431,15 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 			return nil, fmt.Errorf("cookie auth: the TURN override names %d relay(s), every one held by another slot — slot %d unfilled (add relays to the list, or lower Connections)", len(override), slot)
 		}
 		cookieNoteSlotRelay(slot, relay)
+		if slices.Contains(avoid, relay) {
+			// The pool names a fixed slot's relay for ONE reason (quarantinedRelays):
+			// attempts on it went unanswered and nothing has given a verdict. This
+			// slot has no other relay to be handed — what the pool lacks is word
+			// that the network works, and a credential out of the cache is none:
+			// VK is asked, at its floor. Answered, the streak ends and the relay
+			// is dialled again; unanswered, the slot has what it had.
+			cookieAskAgainLocked(ctx, links[slot%len(links)], ch, slot, true)
+		}
 		creds, err := cookieMintCachedLocked(ctx, links[slot%len(links)], ch)
 		if err != nil {
 			// A fixed entry is no relay of any call's: whichever call has a credential
@@ -718,6 +737,7 @@ func cookieRefreshLocked(ctx context.Context, linkID, ch string) (*TURNCreds, er
 		return nil, err
 	}
 	cookieRequests++
+	began := time.Now()
 	creds, err := cookieMintCall(ctx, linkID, ch)
 	cc := cookieCache[linkID]
 	if cc == nil {
@@ -729,6 +749,7 @@ func cookieRefreshLocked(ctx context.Context, linkID, ch string) (*TURNCreds, er
 		return nil, err
 	}
 	cookieAnswers++
+	cookieAnswerBegan, cookieAnswerEnded = began, cc.at
 	cc.creds = creds
 	cookieNoteRelaysLocked(creds, linkID)
 	return creds, nil

@@ -359,14 +359,42 @@ func (h *relayHealth) markLocked(r *relayRecord, now time.Time) {
 // answer to an attempt begun before the last path change is the OLD network's
 // and no evidence for this one.
 func (h *relayHealth) answered(addr string, start time.Time) {
+	h.answeredAt(addr, start, time.Time{})
+}
+
+// answeredAt is answered for an answer whose own moment is known to lie
+// behind the telling: the request went out at start and its answer came at
+// end (zero: now). VK's API is told of that way by the cookie minter — the
+// request it waited to make (one request at a time) and the answer of one
+// call in a mint that went on to ask another are not the fetch's two ends (a
+// review of 6d1d1c6):
+//
+//   - a fetch that queued for five seconds behind another's request and then
+//     asked VK had «begun» before a relay's attempt gave up, and marked that
+//     relay on an answer to a request sent after it;
+//   - a mint whose first call answered, and whose second failed with the
+//     network eight seconds later, told of «VK's answer» at that later moment
+//     — beside an attempt that had begun after the only answer there was.
+//
+// What an answer shows is the network at work between its two ends: evidence
+// against a silent streak only if it came at or after the streak's latest
+// attempt set out, and the end of one only if its request left after that
+// attempt gave up.
+func (h *relayHealth) answeredAt(addr string, start, end time.Time) {
 	now := h.now()
 	if !start.IsZero() && start.Before(h.pathChangedAt) {
 		return
 	}
+	at := now
+	if !end.IsZero() && end.Before(now) {
+		at = end
+	}
 	prev := h.lastAnswer
-	h.lastAnswer = now
-	if addr == "" {
-		h.lastVKAnswer = now
+	if at.After(h.lastAnswer) {
+		h.lastAnswer = at
+	}
+	if addr == "" && at.After(h.lastVKAnswer) {
+		h.lastVKAnswer = at
 	}
 	if addr != "" {
 		// A record is made if there was none: the late failure may still be
@@ -394,6 +422,9 @@ func (h *relayHealth) answered(addr string, start time.Time) {
 			// unknown; the address is untried again on this path.
 			r.endStreak()
 			continue
+		}
+		if !end.IsZero() && at.Before(r.lastStart) {
+			continue // told late, the answer had come before the streak's latest attempt set out: it says nothing of the network during it (failed asks the same of the evidence it finds). An answer told as it comes is behind every attempt that has begun.
 		}
 		if h.heardBeside(a, r) {
 			continue // heard on its own sessions: no mark — and the streak stays (heardBeside)
