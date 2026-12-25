@@ -208,6 +208,7 @@ func SetVKCookieAuth(enabled bool, cookieHeader string, links []string) {
 	cookieLinksStore.Store(norm)
 	cookieMu.Lock()
 	cookieCache = map[string]*cookieCachedCred{}
+	cookieFirstTurnAt = map[string]time.Time{}
 	cookieRelayList = nil
 	cookieRelaySeen = map[string]bool{}
 	cookieDiscoverIdx = 0
@@ -431,6 +432,7 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 			return nil, fmt.Errorf("cookie auth: the TURN override names %d relay(s), every one held by another slot — slot %d unfilled (add relays to the list, or lower Connections)", len(override), slot)
 		}
 		cookieNoteSlotRelay(slot, relay)
+		call := links[slot%len(links)]
 		if slices.Contains(unanswered, relay) {
 			// Attempts on this slot's relay went unanswered and nothing has given a
 			// verdict (credPool.unansweredRelays). The slot has no other relay to be
@@ -440,10 +442,23 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 			// the slot has what it had. 🚫 Not cut short: the credential in the
 			// cache is no way on, and a VK that takes eleven seconds was asked
 			// thirty times in twenty minutes and never heard. 🚫 And not the slot's
-			// own call whatever came of it last (cookieEvidenceLinkLocked).
-			cookieAskAgainLocked(ctx, cookieEvidenceLinkLocked(links, links[slot%len(links)]), ch, slot, false)
+			// own call whatever came of it last (cookieEvidenceOrderLocked).
+			// 🚫 ONE call a mint, the first that may be asked in the order below — and
+			// its credential is the slot's (any call's serves a fixed relay): behind
+			// another call's answer the slot's own, with nothing good in the cache,
+			// was asked as well — thirty seconds more, the minter held all the while
+			// (a review of 84da4a5).
+			for _, l := range cookieEvidenceOrderLocked(links, slot%len(links)) {
+				if cookieCache[l].askedJustNow() {
+					continue
+				}
+				cookieFirstTurnAt[l] = time.Now()
+				cookieAskAgainLocked(ctx, l, ch, slot, false)
+				call = l
+				break
+			}
 		}
-		creds, err := cookieMintCachedLocked(ctx, links[slot%len(links)], ch)
+		creds, err := cookieMintCachedLocked(ctx, call, ch)
 		if err != nil {
 			// A fixed entry is no relay of any call's: whichever call has a credential
 			// that is good serves it, as this slot's own would.
@@ -579,9 +594,24 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 	// cookieTimeLeft says it.
 	var late error
 	if !ok || avoidSet[ref.address] {
-		// From the call this slot's relays come from (two a call), and on.
+		// From the call this slot's relays come from (two a call), and on. 🚫 Not so
+		// where what is asked for is VK's word that the network works — the relay in
+		// hand was left unanswered: any call's answer is that word, each ask has the
+		// mint's whole time, and a call that fails slowly at the head of the list
+		// took all of it every time — two such ahead of one that answers: asked
+		// twenty times each in twenty minutes, the third never (a review of 84da4a5).
+		order, word := make([]string, len(links)), ok && slices.Contains(unanswered, ref.address)
 		for i := range links {
-			linkID := links[(vslot/2+i)%len(links)]
+			order[i] = links[(vslot/2+i)%len(links)]
+		}
+		if word {
+			order = cookieEvidenceOrderLocked(links, vslot/2)
+		}
+		first := true
+		for _, linkID := range order {
+			if word && first && !cookieCache[linkID].askedJustNow() && cookieTimeLeft(ctx) == nil {
+				cookieFirstTurnAt[linkID], first = time.Now(), false
+			}
 			if !cookieCache[linkID].askedJustNow() {
 				if err := cookieTimeLeft(ctx); err != nil {
 					late = err
@@ -724,25 +754,41 @@ func cookieAskAgainLocked(ctx context.Context, linkID, ch string, slot int, shor
 	return true
 }
 
-// cookieEvidenceLinkLocked: which call is asked when what is wanted is VK's
-// word that the network works, and any call's answer is that — own, unless
-// VK's last answer for it was a failure: then the call that may be asked
-// soonest (one never asked first; with every call failing they take turns).
-// A review of cd56879: asked of the slot's own call alone, a call
-// that had stopped answering was asked forty times in twenty minutes beside
-// one that answered. Caller holds cookieMu.
-func cookieEvidenceLinkLocked(links []string, own string) string {
-	failed := func(l string) bool { cc := cookieCache[l]; return cc != nil && cc.err != nil }
-	if !failed(own) {
-		return own
+// cookieFirstTurnAt: when each call last BEGAN a search for VK's word — was the first asked
+// in a mint, with that mint's whole time (cookieEvidenceOrderLocked). Guarded by cookieMu.
+var cookieFirstTurnAt = map[string]time.Time{}
+
+// cookieEvidenceOrderLocked: the order in which the calls are asked when what is wanted
+// is VK's word that the network works — any call's answer is that. From the slot's own
+// call on, as ever, while VK's last answer for that call was no failure. Behind a
+// failure the first turn — the mint's whole time — goes to the call that may be asked
+// now and has gone longest without it (one that never had it, first); the others follow
+// in their usual order, with what the calls before them leave.
+//
+// Two reviews: asked of the slot's own call alone, a call that had stopped answering
+// was asked forty times in twenty minutes beside one that answered (cd56879); and
+// taken by «the call that may be asked soonest», the turns went to whichever call had
+// FAILED soonest — one that fails in twenty seconds ahead of one that answers in
+// eleven left the second ten seconds, every time (84da4a5). Caller holds cookieMu.
+func cookieEvidenceOrderLocked(links []string, own int) []string {
+	order := make([]string, len(links))
+	for i := range links {
+		order[i] = links[(own+i)%len(links)]
 	}
-	soonest := own
-	for _, l := range links {
-		if cookieCache[l].askFrom().Before(cookieCache[soonest].askFrom()) {
-			soonest = l
+	if cc := cookieCache[order[0]]; cc == nil || cc.err == nil {
+		return order
+	}
+	turn := -1
+	for i, l := range order {
+		if !cookieCache[l].askedJustNow() && (turn < 0 || cookieFirstTurnAt[l].Before(cookieFirstTurnAt[order[turn]])) {
+			turn = i
 		}
 	}
-	return soonest
+	if turn <= 0 {
+		return order
+	}
+	out := append(make([]string, 0, len(order)), order[turn])
+	return append(append(out, order[:turn]...), order[turn+1:]...)
 }
 
 // cookieRefreshLocked asks VK for linkID — the ONE place that does, for a mint that is
