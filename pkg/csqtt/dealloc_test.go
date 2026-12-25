@@ -245,6 +245,7 @@ type udpTap struct {
 	down        atomic.Int32
 	mu          sync.Mutex
 	client      *net.UDPAddr
+	bye         atomic.Value // string: where the tap's own last word comes from (its cleanup)
 }
 
 func newUDPTap(t *testing.T, relay string) *udpTap {
@@ -262,12 +263,37 @@ func newUDPTap(t *testing.T, relay string) *udpTap {
 		t.Fatal(err)
 	}
 	p := &udpTap{front: front, back: back}
-	t.Cleanup(func() { front.Close(); back.Close() })
+	passed := make(chan struct{}) // closed when the tap passes nothing up any more
+	// 🚫 The tap is not closed with a datagram still lying in its front socket. Cleanups run last in, first out:
+	// the tap goes BEFORE the relay behind it is asked what it still holds, and the client's last datagram — pion's
+	// own deallocate, written the moment before Close returned — may not have been passed up yet. On a quiet
+	// machine it always had; with eight copies of the test at once one run in sixteen lost it (and beside the
+	// rest of the gate, on some days, every run), and the relay's cleanup found «1 allocation(s) left». So the
+	// tap is sent a last word of its own and waited for: one socket's datagrams are read in the order they came,
+	// so whatever lay before it has gone up.
+	t.Cleanup(func() {
+		if bye, err := net.DialUDP("udp4", nil, front.LocalAddr().(*net.UDPAddr)); err == nil {
+			p.bye.Store(bye.LocalAddr().String())
+			_, _ = bye.Write([]byte{0})
+			select {
+			case <-passed:
+			case <-time.After(5 * time.Second):
+				t.Errorf("the tap had not passed its last datagrams up five seconds behind the test's end")
+			}
+			_ = bye.Close()
+		}
+		front.Close()
+		back.Close()
+	})
 	go func() {
+		defer close(passed)
 		buf := make([]byte, 2048)
 		for {
 			n, from, err := front.ReadFromUDP(buf)
 			if err != nil {
+				return
+			}
+			if bye, _ := p.bye.Load().(string); bye != "" && from.String() == bye {
 				return
 			}
 			p.mu.Lock()
