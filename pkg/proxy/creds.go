@@ -4016,6 +4016,11 @@ func (cp *credPool) tryFill(slot int, allowCaptchaBlock bool, abortIfAvailableGT
 	cp.mu.Lock()
 	if err != nil {
 		cp.noteFetchFailedLocked(err) // VK may have answered in it all the same
+	} else {
+		// 🚫 Before the slot is asked whose it is now: a fill whose slot changed hands while VK
+		// was asked (a Resume) told nothing of VK's answer — and a fetch that FAILED behind
+		// the same answer did (a review of a3fac4f).
+		cp.noteFetchAnsweredLocked(creds, fetchStart)
 	}
 	if !cp.ownsLocked(slot, gen) {
 		// The slot changed hands while we fetched — a Resume reset the pool
@@ -4054,7 +4059,6 @@ func (cp *credPool) tryFill(slot int, allowCaptchaBlock bool, abortIfAvailableGT
 		// counted under THEIR key and their releases never reach this entry —
 		// and the previous holders when the same credential is issued again.
 		cp.placeLocked(slot, credPoolEntry{addr: addr, addrs: cp.candidatesForSlot(slot, creds), creds: creds, ts: time.Now(), minted: true, active: cp.outstandingLocked(slot, creds), gen: gen})
-		cp.noteFetchAnsweredLocked(creds, fetchStart)
 		_ = cp.noteMintLocked(slot)
 		filled := cp.countFreshLocked()
 		cp.mu.Unlock()

@@ -1663,3 +1663,147 @@ func TestBothFetchCallsReportAFailureThatHeardVK(t *testing.T) {
 		t.Errorf("%d fetch call(s) of the pool in creds.go, want the two this scan knows", fetches)
 	}
 }
+
+// …and the search for the slot's own relay asks nothing either (a review of a3fac4f): with a relay left unanswered
+// in hand and a turn kept, a call still to be DISCOVERED was asked in front of the order that says «nobody» — one
+// request more, and the worker behind it short of its time again. The call stays one to discover, by whoever comes
+// next. The controls: no turn kept; a turn kept and the relay in hand avoided for its clock, not left unanswered —
+// a search for other relays, which the turn does not hold.
+func TestWhileATurnIsKeptTheSearchForTheSlotsOwnRelayAsksNothing(t *testing.T) {
+	mixed2 := []string{"198.51.100.250:19302:0", "198.51.100.251:19302:0", TURNServersVK}
+	for _, w := range []struct {
+		name       string
+		kept       bool
+		unanswered bool // the relay in hand was left unanswered (else: avoided for its clock)
+		asked      bool
+	}{
+		{"a turn kept, the relay in hand left unanswered", true, true, false},
+		{"the control: no turn kept", false, true, true},
+		{"the control: a turn kept, the relay in hand avoided for its clock", true, false, true},
+	} {
+		inFakeTime(t, w.name, func(t *testing.T) {
+			cookieTestMode(t, callURLs(2)...)
+			links := cookieLinks()
+			asked := 0
+			standInForVK(func(ctx context.Context, linkID, _ string) (*TURNCreds, error) {
+				asked++
+				pair := []string{relayA, relayB}
+				if linkID == links[1] {
+					pair = []string{relayC, relayD}
+				}
+				return &TURNCreds{Username: futureUser("of-" + linkID), Password: "p", Address: pair[0], Addresses: pair}, nil
+			})
+			var relays []string
+			for slot := 2; slot <= 3; slot++ { // VK's first two slots, behind the two fixed ones: the first call's pair — the second call is still to discover
+				c, err := cookieCredForSlot(context.Background(), slot, mixed2, relays, nil, nil)
+				if err != nil {
+					t.Fatalf("slot %d: %v", slot, err)
+				}
+				relays = append(relays, c.Address)
+			}
+			if asked != 1 || len(relays) != 2 || relays[0] != relayA || relays[1] != relayB {
+				t.Fatalf("VK asked %d time(s) and named %d relay(s) — the fixture wants the first call alone, naming A and B", asked, len(relays))
+			}
+			time.Sleep(time.Minute)
+			cookieMu.Lock()
+			cookieCache[links[1]] = &cookieCachedCred{at: time.Now().Add(-10 * time.Minute), err: errors.New("VK did not answer for the call")}
+			if w.kept {
+				cookieTurnKept[links[0]] = time.Now().Add(30 * time.Second)
+			}
+			discovered := cookieDiscoverIdx
+			cookieMu.Unlock()
+			cookieAssignMu.Lock()
+			delete(cookieRelayAssigned, 2) // A is no slot's any more: free, and the one in hand for the slot that asks
+			cookieAssignMu.Unlock()
+			asked = 0
+			held, avoid := []string{relayB}, []string{relayA} // B another slot's; A free, and the one to keep away from (the fixed relays are the fixed slots' as it is)
+			var unanswered []string
+			if w.unanswered {
+				unanswered = []string{relayA}
+			}
+			ctx, done := context.WithTimeout(context.Background(), cookieMintTime)
+			defer done()
+			_, _ = cookieCredForSlot(ctx, 4, mixed2, held, avoid, unanswered)
+			cookieMu.Lock()
+			now := cookieDiscoverIdx
+			cookieMu.Unlock()
+			want := discovered
+			if w.asked {
+				want++ // …asked by the search itself: the call is discovered
+			}
+			if (asked > 0) != w.asked || now != want {
+				t.Errorf("VK was asked %d time(s), the calls discovered went %d → %d; want asked: %v and %d discovered — a call not asked stays one to discover, and where nothing holds the search it is the search that asks", asked, discovered, now, w.asked, want)
+			}
+		})
+	}
+}
+
+// A fill whose slot changed hands while VK was asked (a Resume resets the pool) tells of VK's answer all the same
+// (a review of a3fac4f): a fetch that FAILED behind VK's answer reported it, one that brought a credential into a
+// slot no longer its own did not — the answer that came with more was worth less.
+func TestAFillWhoseSlotChangedHandsStillReportsVKsAnswer(t *testing.T) {
+	for _, reset := range []bool{false, true} {
+		name := "the control: the slot stays the fill's"
+		if reset {
+			name = "the pool is reset while VK is asked"
+		}
+		inFakeTime(t, name, func(t *testing.T) {
+			cookieTestMode(t, callURLs(2)...)
+			links := cookieLinks()
+			var during func()
+			standInForVK(func(ctx context.Context, linkID, _ string) (*TURNCreds, error) {
+				pair := []string{relayA, relayB}
+				if linkID == links[1] {
+					pair = []string{relayC, relayD}
+				}
+				select {
+				case <-time.After(300 * time.Millisecond):
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				if during != nil {
+					during()
+				}
+				return &TURNCreds{Username: futureUser("of-" + linkID), Password: "p", Address: pair[0], Addresses: pair}, nil
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var cp *credPool
+			cp = newCredPool(ctx, 4, 2*time.Minute, "", func(_ bool, slot int) (string, *TURNCreds, error) {
+				mctx, done := context.WithTimeout(context.Background(), cookieMintTime)
+				defer done()
+				c, err := cookieCredForSlot(mctx, slot, cp.overrideServers(), cp.heldRelaysExcept(slot), cp.quarantinedRelays(), cp.unansweredRelays())
+				if err != nil {
+					return "", nil, fmt.Errorf("vk-cookie: %w", err)
+				}
+				return c.Address, c, nil
+			}, withControlTCP(true))
+			cp.setColdStartTarget(connsPerSlot * 4)
+			for slot := 0; slot < 2; slot++ {
+				if !cp.tryFill(slot, false, 0) {
+					t.Fatalf("slot %d not filled", slot)
+				}
+			}
+			time.Sleep(time.Minute)
+			cp.mu.Lock()
+			cp.health.failed(relayA, time.Now().Add(-5*time.Second), true) // an attempt on A went unanswered
+			cp.mu.Unlock()
+			time.Sleep(time.Second)
+			resets := 0
+			if reset {
+				during = func() { resets++; cp.invalidate() }
+			}
+			cp.tryFill(2, false, 0) // the second call is asked, and names a free pair
+			cp.mu.Lock()
+			r := cp.health.rec[relayA]
+			open := r != nil && r.unanswered > 0
+			cp.mu.Unlock()
+			if reset && resets != 1 {
+				t.Fatalf("the pool was reset %d time(s) while VK was asked, the fixture wants one", resets)
+			}
+			if open {
+				t.Errorf("behind a fill VK answered for, the relay's streak is still open — VK's answer was not told")
+			}
+		})
+	}
+}

@@ -608,7 +608,18 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 		return r, credFor(r.address), true
 	}
 	inHand := func() bool { _, _, got := ready(); return got }
+	var kept time.Time // a call keeps its first turn till then (cookieTurnKept): this mint asks VK nothing
 	for (len(cookieRelayList) <= vslot || !ok) && cookieDiscoverIdx < len(links) {
+		// 🚫 Not past a turn kept, where what this mint has in hand is a relay left unanswered —
+		// a search for VK's word, then: a call still to be discovered was asked here, in front
+		// of the order that says «nobody». One request, not a loop — and enough to leave the
+		// worker behind short of its time again (a review of a3fac4f). The call stays one to
+		// discover, by whoever comes next.
+		if ok && slices.Contains(unanswered, ref.address) {
+			if _, kept = cookieEvidenceOrderLocked(links, vslot/2); !kept.IsZero() {
+				break
+			}
+		}
 		if err := cookieTimeLeft(ctx); err != nil {
 			if inHand() {
 				break
@@ -646,7 +657,6 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 	// late: a call that might have been asked was not, for want of time — as
 	// cookieTimeLeft says it.
 	var late error
-	var kept time.Time // a call keeps its first turn till then (cookieTurnKept): this mint asks VK nothing
 	if !ok || avoidSet[ref.address] {
 		// From the call this slot's relays come from (two a call), and on. 🚫 Not so
 		// where what is asked for is VK's word that the network works — the relay in
