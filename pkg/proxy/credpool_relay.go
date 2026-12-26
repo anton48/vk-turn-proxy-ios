@@ -1032,6 +1032,14 @@ func (cp *credPool) noteMintLocked(slot int) bool {
 // carried no handshake — eighty-four requests in four and a half hours in the
 // model of it, where two a re-try say all there is to hear). One real answer
 // that names nothing the pool can use ends the asking till the pause is over.
+//
+// 🚫 …and holds it only where a mint would REPLACE it (mintTargetLocked's second
+// pass — the re-mint that made the bursts). While a slot stands vacant a mint
+// goes there, and may need no word of VK's at all: behind a Resume the pool is
+// empty, the first mint asks VK and lands the marked relay under its clock —
+// the pause begins — and the call's OTHER relay, free, its credential in the
+// minter's hands, belongs in the slot beside it. Held for the whole pause that
+// connection waited two minutes for what the next hand-out brings at once.
 func (cp *credPool) healthParkLocked() error {
 	now := cp.health.now()
 	_, _, nextDue := cp.peerRecoveryChoiceLocked(-1)
@@ -1052,7 +1060,7 @@ func (cp *credPool) healthParkLocked() error {
 			nextDue = due
 		}
 	}
-	if blocked == 0 && (waiting == 0 || !now.Before(cp.deadMintUntil)) {
+	if blocked == 0 && (waiting == 0 || !now.Before(cp.deadMintUntil) || cp.vacantSlotLocked()) {
 		return nil
 	}
 	if len(cp.override.servers) > 0 {
@@ -1079,6 +1087,18 @@ func (cp *credPool) healthParkLocked() error {
 		wait = fmt.Sprintf("the next re-try in %s", nextDue.Sub(now).Round(time.Second))
 	}
 	return &poolParkError{msg: fmt.Sprintf("credpool: %s (%d credential(s) held) — parking, %s", why, blocked+waiting, wait), wake: cp.slotAvailableCh}
+}
+
+// vacantSlotLocked: some slot the configuration gives a relay stands vacant
+// for a mint (vacantForMintLocked). Caller holds cp.mu.
+func (cp *credPool) vacantSlotLocked() bool {
+	now := time.Now() // (the clock the mint pause and the fetch flag are written by)
+	for i := 0; i < min(cp.size, len(cp.pool)); i++ {
+		if !cp.configuredOffLocked(i) && cp.vacantForMintLocked(i, now) {
+			return true
+		}
+	}
+	return false
 }
 
 // armHealthWakeLocked wakes the parked connections at `at` (a re-try due, a

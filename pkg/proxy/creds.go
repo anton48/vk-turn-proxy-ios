@@ -2688,6 +2688,16 @@ func (cp *credPool) ownSlotLocked(connIdx int) int {
 	return ownSlot
 }
 
+// vacantForMintLocked: a mint may go into slot and REPLACES nothing there that
+// a hand-out could still use or wait for — mintTargetLocked's first pass, and
+// what the dead-mint pause asks before it holds a hand-out (healthParkLocked).
+// Not a slot whose credential is fresh (saturated-fresh: its ten connections
+// are bound to it) or waits on a clock (about to be usable by itself), not one
+// under a failed mint's pause, not one being minted for. Caller holds cp.mu.
+func (cp *credPool) vacantForMintLocked(slot int, now time.Time) bool {
+	return !cp.isFreshLocked(slot) && !cp.pendingLocked(slot) && !now.Before(cp.pool[slot].cooldownUntil) && !cp.pool[slot].fetching
+}
+
 // mintTargetLocked is the slot a mint made for connIdx would go into NOW, -1
 // when there is none: handOut's fetch target, and what a waiter that is not
 // asking for a hand-out is told (lookForWaiter) — ONE choice for both. Caller
@@ -2712,20 +2722,10 @@ func (cp *credPool) mintTargetLocked(connIdx, ownSlot int) int {
 	now := time.Now()
 	target := -1
 	for _, slot := range candidatesOrdered() {
-		if cp.isFreshLocked(slot) {
-			continue // saturated-fresh, must not be replaced
+		if cp.vacantForMintLocked(slot, now) {
+			target = slot
+			break
 		}
-		if cp.pendingLocked(slot) {
-			continue // disk-loaded, waiting on saturation cooldown
-		}
-		if now.Before(cp.pool[slot].cooldownUntil) {
-			continue
-		}
-		if cp.pool[slot].fetching {
-			continue
-		}
-		target = slot
-		break
 	}
 
 	if target == -1 {
