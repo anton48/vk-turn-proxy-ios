@@ -1807,3 +1807,97 @@ func TestAFillWhoseSlotChangedHandsStillReportsVKsAnswer(t *testing.T) {
 		})
 	}
 }
+
+// The dead-mint pause — begun by VK's real answer naming only relays the pool cannot dial — holds a credential that
+// WAITS on its relay's clock too. Behind each re-try of a marked relay its lease ends and the relay stands under
+// its clock: the slot was then not «fresh», the park did not count it, and the minter — told to keep away from a
+// relay under its clock — asked VK anew at its floor, both calls every half minute for as long as the clock ran:
+// ten requests behind every re-try, each answer the same pair (a phone's night, 2026-12-25). The controls: the
+// pause over — a mint; under its clock with nothing marked (a change of network: VK may name another pair) — a mint.
+func TestTheDeadMintPauseHoldsASlotThatWaitsOnItsRelaysClock(t *testing.T) {
+	for _, w := range []struct {
+		name   string
+		marked bool          // the slot's relay is marked (else: nothing is — a pool reset under the relay's clock)
+		later  time.Duration // how long behind the mint that began the pause the next hand-out comes
+		mints  bool
+	}{
+		{"its relay marked, the pause running", true, time.Second, false},
+		{"the control: the pause over, the clock still running", true, deadMintPause + time.Second, true},
+		{"the control: nothing marked — the pause holds no slot that has a relay to dial", false, time.Second, true},
+	} {
+		inFakeTime(t, w.name, func(t *testing.T) {
+			cookieTestMode(t, callURLs(1)...)
+			pair := []string{relayA, relayB}
+			standInForVK(func(ctx context.Context, linkID, _ string) (*TURNCreds, error) {
+				return &TURNCreds{Username: futureUser("of-" + linkID), Password: "p", Address: pair[0], Addresses: pair}, nil
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			fetches := 0
+			var cp *credPool
+			cp = newCredPool(ctx, 2, 2*time.Minute, "", func(_ bool, slot int) (string, *TURNCreds, error) {
+				fetches++
+				mctx, done := context.WithTimeout(context.Background(), cookieMintTime)
+				defer done()
+				c, err := cookieCredForSlot(mctx, slot, cp.overrideServers(), cp.heldRelaysExcept(slot), cp.quarantinedRelays(), cp.unansweredRelays())
+				if err != nil {
+					return "", nil, fmt.Errorf("vk-cookie: %w", err)
+				}
+				return c.Address, c, nil
+			}, withControlTCP(true))
+			cp.setColdStartTarget(connsPerSlot * 2)
+			// the first relay: one session, ended — the relay under its clock; the second: all ten seats taken
+			for s := 0; s < 2; s++ {
+				if !cp.tryFill(s, false, 0) {
+					t.Fatalf("slot %d not filled", s)
+				}
+			}
+			addr, creds, slot, hand, err := cp.handOut(0, false)
+			if err != nil || addr != relayA {
+				t.Fatalf("conn 0 handed %q, %v — the fixture wants the first relay", addr, err)
+			}
+			cp.noteAllocatedAt(slot, creds, addr, time.Now(), hand)
+			for conn := connsPerSlot; conn < 2*connsPerSlot; conn++ {
+				a, c, s, h, err := cp.handOut(conn, false)
+				if err != nil || a != relayB {
+					t.Fatalf("conn %d handed %q, %v — the fixture wants the second relay", conn, a, err)
+				}
+				cp.noteAllocatedAt(s, c, a, time.Now(), h)
+			}
+			time.Sleep(31 * time.Second)  // (past the minter's floor: the mint below asks VK)
+			cp.release(slot, creds, addr) // the lease ends: the relay stands under its clock
+			time.Sleep(time.Second)
+			if w.marked {
+				// …and is marked. The next hand-out mints: VK answers with the same pair, the credential lands
+				// under the relay's clock with no relay to dial — and the pause begins.
+				cp.mu.Lock()
+				cp.health.rec[relayA] = &relayRecord{dead: true, deadSince: cp.health.now(), retried: cp.health.now(), retries: 6} // (its next re-try half an hour off)
+				cp.mu.Unlock()
+				if _, _, _, _, err := cp.handOut(0, false); err == nil || fetches == 0 {
+					t.Fatalf("the hand-out behind the mark ended with %v after %d fetch(es) — the fixture wants a mint that parks", err, fetches)
+				}
+			} else {
+				cp.invalidate() // a reset: the slot is filled anew under the relay's clock, with a relay to dial
+				if !cp.tryFill(0, false, 0) {
+					t.Fatalf("slot 0 not filled anew")
+				}
+				cp.mu.Lock()
+				cp.deadMintPause, cp.deadMintUntil = deadMintPause, cp.health.now().Add(deadMintPause)
+				cp.mu.Unlock()
+			}
+			time.Sleep(w.later)
+			cp.mu.Lock()
+			pending, relay, paused := cp.pendingLocked(0), cp.hasRelayLocked(0), cp.health.now().Before(cp.deadMintUntil)
+			cp.mu.Unlock()
+			if !pending || relay == w.marked || paused != (w.later < deadMintPause) {
+				t.Fatalf("slot 0 waits on its relay's clock: %v, has a relay to dial: %v, the pause runs: %v — not the row's world", pending, relay, paused)
+			}
+			fetches = 0
+			_, _, _, _, err = cp.handOut(0, false)
+			var park *poolParkError
+			if (fetches > 0) != w.mints || (!w.mints && !errors.As(err, &park)) {
+				t.Errorf("the hand-out made %d fetch(es) and ended with %v; want a mint: %v, and where none a park", fetches, err, w.mints)
+			}
+		})
+	}
+}

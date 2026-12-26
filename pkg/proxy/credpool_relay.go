@@ -1020,20 +1020,39 @@ func (cp *credPool) noteMintLocked(slot int) bool {
 // is no way out when the override list is set (the mint would name the same
 // list) or while the dead-mint pause runs; the connections wait for a re-try
 // to come due, a mark to clear or the pause to end. nil: carry on to a mint.
+//
+// 🚫 The pause holds a credential that WAITS on its relay's clock as well, where
+// every relay it names is marked. Behind each re-try of a marked relay its
+// lease ends and the relay stands under its clock: the slot is then not
+// «fresh», was not counted here, and the pause — begun by VK's real answer
+// naming that very pair again — held nobody. The minter is told to keep
+// away from a relay under its clock and asks VK anew at its floor: both calls
+// every half minute for as long as the clock runs, five times behind every
+// re-try, each answer the same pair (a phone's night, 2026-12-25: a relay that
+// carried no handshake — eighty-four requests in four and a half hours in the
+// model of it, where two a re-try say all there is to hear). One real answer
+// that names nothing the pool can use ends the asking till the pause is over.
 func (cp *credPool) healthParkLocked() error {
 	now := cp.health.now()
 	_, _, nextDue := cp.peerRecoveryChoiceLocked(-1)
-	blocked := 0
+	blocked, waiting := 0, 0 // fresh and blocked by its marks · waiting on its relay's clock, every relay it names marked
 	for i := range cp.pool {
-		if !cp.isFreshLocked(i) || cp.usableLocked(i) || cp.configuredOffLocked(i) {
+		if cp.configuredOffLocked(i) || cp.hasRelayLocked(i) {
 			continue
 		}
-		blocked++
+		switch {
+		case cp.isFreshLocked(i):
+			blocked++
+		case cp.pendingLocked(i):
+			waiting++
+		default:
+			continue
+		}
 		if _, _, due := cp.health.probe(cp.candidatesLocked(i)); !due.IsZero() && (nextDue.IsZero() || due.Before(nextDue)) {
 			nextDue = due
 		}
 	}
-	if blocked == 0 {
+	if blocked == 0 && (waiting == 0 || !now.Before(cp.deadMintUntil)) {
 		return nil
 	}
 	if len(cp.override.servers) > 0 {
@@ -1041,7 +1060,7 @@ func (cp *credPool) healthParkLocked() error {
 	}
 	var why string
 	switch {
-	case len(cp.override.servers) > 0 && !cp.override.hasVK():
+	case blocked > 0 && len(cp.override.servers) > 0 && !cp.override.hasVK():
 		// A FIXED list: a mint would name the same relays. With `$vkurls` in
 		// it a fresh credential may come with other VK relays — a mint is the
 		// way out, as without an override (the cases below).
@@ -1059,7 +1078,7 @@ func (cp *credPool) healthParkLocked() error {
 	if !nextDue.IsZero() {
 		wait = fmt.Sprintf("the next re-try in %s", nextDue.Sub(now).Round(time.Second))
 	}
-	return &poolParkError{msg: fmt.Sprintf("credpool: %s (%d credential(s) held) — parking, %s", why, blocked, wait), wake: cp.slotAvailableCh}
+	return &poolParkError{msg: fmt.Sprintf("credpool: %s (%d credential(s) held) — parking, %s", why, blocked+waiting, wait), wake: cp.slotAvailableCh}
 }
 
 // armHealthWakeLocked wakes the parked connections at `at` (a re-try due, a
