@@ -674,9 +674,11 @@ func workerBehindAnOutage(t *testing.T, override []string, worker int, calls []v
 // all of them again in that order `every` behind the last one's (the pool wakes the parked at once). A worker that
 // came while another's mint was out stood in the minter's queue (cookieMu) with its own thirty seconds
 // running: its mint is given the time that is left of them. (One goroutine: a wait for a mutex is none the
-// bubble's clock moves in.) soon: the requests VK got for a call sooner than thirty seconds behind the end
-// of the one before for that call — every credential here is good, so that is the floor.
-func workersBehindAnOutage(t *testing.T, override []string, workers []int, calls []vkCall, every time.Duration, together bool) (back []time.Duration, asked []int, soon int) {
+// bubble's clock moves in.) stale: the calls whose credential in the MINTER's cache is inside its last half hour
+// at the heal — one the pool hands out no more, and the minter asks for anew when it is due. soon: the requests
+// VK got for a call sooner behind the end of the one before for that call than its floor: thirty seconds while
+// the cache holds a good credential for the call, five while it holds none (the fixture's own knowledge of it).
+func workersBehindAnOutage(t *testing.T, override []string, workers []int, calls []vkCall, every time.Duration, together bool, stale ...int) (back []time.Duration, asked []int, soon int) {
 	t.Helper()
 	worker := workers[0]
 	f := &fieldRelays{same: true}
@@ -686,14 +688,22 @@ func workersBehindAnOutage(t *testing.T, override []string, workers []int, calls
 	healed := time.Time{}
 	asked = make([]int, links)
 	ended := make([]time.Time, links) // when the latest request for each call ended
-	var waiting time.Time             // since when the worker now asking has stood in the minter's queue (zero: it has not)
+	good := make([]bool, links)       // whether the minter's cache holds a credential for the call that is good
+	for c := range good {
+		good[c] = !slices.Contains(stale, c)
+	}
+	var waiting time.Time // since when the worker now asking has stood in the minter's queue (zero: it has not)
 	standInForVK(func(ctx context.Context, linkID, ck string) (*TURNCreds, error) {
 		if healed.IsZero() {
 			return f.mint(ctx, linkID, ck)
 		}
 		c := slices.Index(ids, linkID)
 		asked[c]++
-		if !ended[c].IsZero() && time.Since(ended[c]) < 30*time.Second {
+		floor := 30 * time.Second
+		if !good[c] {
+			floor = 5 * time.Second
+		}
+		if !ended[c].IsZero() && time.Since(ended[c]) < floor {
 			soon++
 		}
 		defer func() { ended[c] = time.Now() }()
@@ -709,15 +719,14 @@ func workersBehindAnOutage(t *testing.T, override []string, workers []int, calls
 		if calls[c].fails {
 			return nil, errors.New("this call does not answer")
 		}
+		good[c] = true
 		return f.mint(ctx, linkID, ck)
 	})
 	f.inUse, f.heldTill = map[string]int{}, map[string][]time.Time{}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	size := 2 * links
-	if len(override) > 0 {
-		size++
-	}
+	fixed, _ := (turnOverride{servers: override}).cookieShape()
+	size := 2*links + len(fixed)
 	var cp *credPool
 	cp = newCredPool(ctx, size, 2*time.Minute, "", func(_ bool, slot int) (string, *TURNCreds, error) {
 		since := time.Now()
@@ -815,6 +824,11 @@ func workersBehindAnOutage(t *testing.T, override []string, workers []int, calls
 	f.down = false
 	f.takes = time.Millisecond // (the call's own time is the stand-in's above)
 	f.mu.Unlock()
+	cookieMu.Lock()
+	for _, c := range stale { // the same credential, ten minutes from its expiry
+		staleInCacheLocked(t, ids[c])
+	}
+	cookieMu.Unlock()
 	healed = time.Now()
 	back, next, came := make([]time.Duration, len(workers)), make([]time.Time, len(workers)), make([]bool, len(workers))
 	for i := range workers {
@@ -1092,7 +1106,8 @@ func TestTheOrderOfCallsForVKsWord(t *testing.T) {
 		name := map[string]string{links[0]: "a", links[1]: "b", links[2]: "c"}
 		order := func(own int) string {
 			var out []string
-			for _, l := range cookieEvidenceOrderLocked(links, own) {
+			asks, _ := cookieEvidenceOrderLocked(links, own)
+			for _, l := range asks {
 				out = append(out, name[l])
 			}
 			return strings.Join(out, " ")
@@ -1114,7 +1129,8 @@ func TestTheOrderOfCallsForVKsWord(t *testing.T) {
 		}
 		// …and NOBODY while a call keeps a turn it could not use, till that call may be asked (a review of abaf93e)
 		in := func(own int) (out string) {
-			for _, l := range cookieEvidenceOrderLocked(links, own) {
+			asks, _ := cookieEvidenceOrderLocked(links, own)
+			for _, l := range asks {
 				out += name[l]
 			}
 			return out
@@ -1126,6 +1142,11 @@ func TestTheOrderOfCallsForVKsWord(t *testing.T) {
 		if got := in(0); got != "" {
 			t.Errorf("with a call keeping its turn under its floor the calls asked are %q, want none: the mint with the whole time goes back to one that has had its turn", got)
 		}
+		cookieTurnKept[links[2]] = now.Add(40 * time.Second) // …and with two kept, till the first of them may be asked
+		if _, kept := cookieEvidenceOrderLocked(links, 0); !kept.Equal(now.Add(29 * time.Second)) {
+			t.Errorf("with two turns kept nobody is asked till %v from now, want the earlier floor's end (29s)", kept.Sub(now))
+		}
+		delete(cookieTurnKept, links[2])
 		cookieTurnKept["a call the list no longer names"] = now.Add(time.Hour)
 		time.Sleep(29 * time.Second)
 		if got := in(0); got != "bac" || len(cookieTurnKept) != 0 {
@@ -1159,20 +1180,51 @@ func TestTheOrderOfCallsForVKsWord(t *testing.T) {
 // a call under its floor is passed over, and the mint with the whole time went back to the call that had just
 // failed (asked twenty-eight times, never heard). With the turn KEPT for that floor: none.
 func TestWorkersQueuedForTheMinterReachACallThatAnswers(t *testing.T) {
-	kinds := []struct {
-		name string
-		vkCall
-	}{
+	kinds := []queueKind{
 		{"answers", vkCall{}}, {"answers in 11s", vkCall{takes: 11 * time.Second}},
 		{"fails", vkCall{takes: 900 * time.Millisecond, fails: true}}, {"fails in 16s", vkCall{takes: 16 * time.Second, fails: true}},
 		{"fails in 26s", vkCall{takes: 26 * time.Second, fails: true}}, {"hangs", vkCall{takes: time.Hour, fails: true}},
 	}
+	// every credential in the minter's cache good: one call and two of every kind; three of four kinds (the
+	// table of six kinds cubed is seventy seconds under the race detector, and found nothing these do not)
+	worlds, answering := queuedWorlds(t, kinds, 1, 2, "")
+	w1, a1 := queuedWorlds(t, []queueKind{kinds[1], kinds[2], kinds[4], kinds[5]}, 3, 3, "")
+	// …and with a call's credential inside its last half hour — the first call's, or every call's: one call and two
+	w2, a2 := queuedWorlds(t, kinds, 1, 2, "the first call's credential stale")
+	w3, a3 := queuedWorlds(t, kinds, 1, 2, "every call's credential stale")
+	t.Logf("%d worlds, %d with a call that answers", worlds+w1+w2+w3, answering+a1+a2+a3)
+}
+
+// The edge of a mint's time (a review of c2f44d0): a call that fails of itself in under two seconds leaves the worker
+// behind it more than the whole time less the least — and a call that needs twenty-nine seconds, asked with
+// twenty-eight and cut, was booked as having had its turn: asked ten times in ten minutes, each time with 28.3 s.
+func TestWorkersQueuedAtTheEdgeOfAMintsTimeReachACallThatAnswers(t *testing.T) {
+	worlds, answering := queuedWorlds(t, []queueKind{
+		{"answers in 27s", vkCall{takes: 27 * time.Second}}, {"answers in 29s", vkCall{takes: 29 * time.Second}},
+		{"fails in 1.8s", vkCall{takes: 1800 * time.Millisecond, fails: true}}, {"fails in 2.5s", vkCall{takes: 2500 * time.Millisecond, fails: true}},
+		{"hangs", vkCall{takes: time.Hour, fails: true}},
+	}, 1, 2, "")
+	t.Logf("%d worlds, %d with a call that answers", worlds, answering)
+}
+
+type queueKind struct {
+	name string
+	vkCall
+}
+
+// queuedWorlds runs every world of minLinks to maxLinks calls of the kinds given, for each pair (or three) of workers
+// and each way of asking again, with the minter's cache as said (""; the first call's credential stale; every
+// call's), and fails the test for a world in which a call answers and a worker has no seat in time, or VK is asked
+// for a call inside its floor.
+func queuedWorlds(t *testing.T, kinds []queueKind, minLinks, maxLinks int, cache string) (worlds, answering int) {
+	t.Helper()
 	mixed := []string{"198.51.100.250:19302:0", TURNServersVK}
+	mixed2 := []string{"198.51.100.250:19302:0", "198.51.100.251:19302:0", TURNServersVK}
 	pairs := []struct {
 		name     string
 		override []string
 		workers  []int
-		links    int // the fewest calls that give both workers a slot
+		links    int // the fewest calls that give every worker a slot
 	}{
 		{"no override, two slots of one call", nil, []int{0, 10}, 1}, {"no override, two slots of one call, the second first", nil, []int{10, 0}, 1},
 		{"no override, slots of two calls", nil, []int{0, 20}, 2}, {"no override, slots of two calls, the second first", nil, []int{20, 0}, 2},
@@ -1180,12 +1232,29 @@ func TestWorkersQueuedForTheMinterReachACallThatAnswers(t *testing.T) {
 		{"two of VK's slots under the override", mixed, []int{10, 30}, 2}, {"two of VK's slots under the override, the second first", mixed, []int{30, 10}, 2},
 		{"three: the fixed slot and two of VK's", mixed, []int{0, 10, 20}, 1}, {"three: two of VK's slots and the fixed", mixed, []int{20, 10, 0}, 1},
 		{"three, no override: slots of two calls", nil, []int{0, 10, 20}, 2}, {"three, no override: slots of two calls, the last first", nil, []int{20, 10, 0}, 2},
+		{"one worker, a slot of VK's", nil, []int{0}, 1}, {"one worker, the fixed slot", mixed, []int{0}, 1},
+		{"two fixed slots", mixed2, []int{0, 10}, 1}, {"two fixed slots, the second first", mixed2, []int{10, 0}, 1},
+		{"a fixed slot of two, then one of VK's", mixed2, []int{0, 20}, 1}, {"one of VK's slots, then a fixed one of two", mixed2, []int{20, 0}, 1},
 	}
-	worlds, bad, never, answering, worst := 0, 0, 0, 0, time.Duration(0)
-	for links := 1; links <= 3; links++ {
+	bad, never, worst, longest := 0, 0, time.Duration(0), time.Duration(0)
+	for _, k := range kinds {
+		if !k.fails {
+			longest = max(longest, k.takes)
+		}
+	}
+	for links := minLinks; links <= maxLinks; links++ {
 		n := 1
 		for i := 0; i < links; i++ {
 			n *= len(kinds)
+		}
+		var stale []int
+		switch cache {
+		case "the first call's credential stale":
+			stale = []int{0}
+		case "every call's credential stale":
+			for c := 0; c < links; c++ {
+				stale = append(stale, c)
+			}
 		}
 		for w := 0; w < n; w++ {
 			var calls []vkCall
@@ -1208,15 +1277,18 @@ func TestWorkersQueuedForTheMinterReachACallThatAnswers(t *testing.T) {
 					if cad.together {
 						every = fmt.Sprintf("together every %v", cad.every)
 					}
+					if cache != "" {
+						every += ", " + cache
+					}
 					worlds++
 					answering += map[bool]int{true: 1}[answers]
 					var back []time.Duration
 					var asked []int
 					var soon int
 					synctest.Test(t, func(t *testing.T) {
-						back, asked, soon = workersBehindAnOutage(t, p.override, p.workers, calls, cad.every, cad.together)
+						back, asked, soon = workersBehindAnOutage(t, p.override, p.workers, calls, cad.every, cad.together, stale...)
 					})
-					within := queuedWithin(links, len(p.workers))
+					within := queuedWithin(links, len(p.workers), longest)
 					late, out := slices.Max(back), slices.Min(back) < 0
 					switch {
 					case answers && (out || late > within):
@@ -1228,7 +1300,7 @@ func TestWorkersQueuedForTheMinterReachACallThatAnswers(t *testing.T) {
 					case soon > 0:
 						bad++
 						if bad <= 8 {
-							t.Errorf("%s, calls %s, asking %s: %d request(s) for a call sooner than thirty seconds behind the one before (asked %v)", p.name, strings.Join(names, " · "), every, soon, asked)
+							t.Errorf("%s, calls %s, asking %s: %d request(s) for a call inside its floor behind the one before (asked %v)", p.name, strings.Join(names, " · "), every, soon, asked)
 						}
 					}
 					if answers && !out {
@@ -1238,16 +1310,17 @@ func TestWorkersQueuedForTheMinterReachACallThatAnswers(t *testing.T) {
 			}
 		}
 	}
-	t.Logf("%d worlds, %d with a call that answers; the latest seat %v behind the heal", worlds, answering, worst)
+	t.Logf("%q: %d worlds, %d with a call that answers; the latest seat %v behind the heal", cache, worlds, answering, worst)
 	if bad > 0 {
-		t.Errorf("%d of %d worlds wrong (%d with a call that answers; a worker never back in %d)", bad, worlds, answering, never)
+		t.Errorf("%q: %d of %d worlds wrong (%d with a call that answers; a worker never back in %d)", cache, bad, worlds, answering, never)
 	}
+	return worlds, answering
 }
 
 // queuedWithin: as for one worker — a call that hangs may take a mint and the wait behind it before the turn has
-// gone round — and one mint more for each worker that stood in the queue.
-func queuedWithin(links, workers int) time.Duration {
-	return time.Duration(links)*90*time.Second + time.Duration(workers)*30*time.Second
+// gone round — one mint more for each worker that stood in the queue, and the answer's own time.
+func queuedWithin(links, workers int, answer time.Duration) time.Duration {
+	return time.Duration(links)*90*time.Second + time.Duration(workers)*30*time.Second + answer
 }
 
 // callURLs: n call links, each of a length of its own — the stand-in VK names a call's pair of relays by it.
@@ -1269,17 +1342,27 @@ func TestTheFirstTurnIsBookedForACallThatHadIt(t *testing.T) {
 		left   time.Duration // of the caller's time when the call is asked (0: no deadline)
 		call   vkCall
 		asked  bool
-		booked bool // the call has had its turn
-		kept   bool // it keeps it
+		booked bool          // the call has had its turn
+		kept   bool          // it keeps it
+		behind bool          // asked behind the call with the first turn, not as that call
+		ended  time.Duration // a request to VK ended that long before this ask (0: none)
 	}{
-		{"not asked, with under two seconds left", 1900 * time.Millisecond, vkCall{}, false, false, false},
-		{"asked with four seconds and cut by the caller's deadline", 4 * time.Second, vkCall{takes: 11 * time.Second}, true, false, true},
-		{"asked with four seconds, failed of itself", 4 * time.Second, vkCall{takes: time.Second, fails: true}, true, true, false},
-		{"asked with four seconds, answered", 4 * time.Second, vkCall{takes: time.Second}, true, true, false},
-		{"asked with a mint's whole time and cut", cookieMintTime, hangs, true, true, false},
-		{"asked the least time short of a mint's and cut", 28 * time.Second, hangs, true, true, false},
-		{"asked a moment shorter than that and cut", 28*time.Second - time.Millisecond, hangs, true, false, true},
-		{"asked with no deadline at all, failed of itself", 0, vkCall{takes: time.Second, fails: true}, true, true, false},
+		{"not asked, with under two seconds left", 1900 * time.Millisecond, vkCall{}, false, false, false, false, 0},
+		{"asked with four seconds and cut by the caller's deadline", 4 * time.Second, vkCall{takes: 11 * time.Second}, true, false, true, false, 0},
+		{"asked with four seconds, failed of itself", 4 * time.Second, vkCall{takes: time.Second, fails: true}, true, true, false, false, 0},
+		{"asked with four seconds, answered", 4 * time.Second, vkCall{takes: time.Second}, true, true, false, false, 0},
+		{"asked with a mint's whole time and cut", cookieMintTime, hangs, true, true, false, false, 0},
+		{"asked the least time short of a mint's and cut", 28 * time.Second, hangs, true, true, false, false, 0},
+		{"asked a moment shorter than that and cut", 28*time.Second - time.Millisecond, hangs, true, false, true, false, 0},
+		{"asked with no deadline at all, failed of itself", 0, vkCall{takes: time.Second, fails: true}, true, true, false, false, 0},
+		// …and nothing short of a mint's time where a request is known to have ended inside this mint's own: 28.3 s
+		// left, so the mint is 1.7 s old (a review of c2f44d0)
+		{"asked with 28.3s, a request having ended a second before: cut", 28300 * time.Millisecond, hangs, true, false, true, false, time.Second},
+		{"asked with 28.3s, a request having ended two seconds before — ahead of this mint: cut", 28300 * time.Millisecond, hangs, true, true, false, false, 2 * time.Second},
+		// …and a call asked BEHIND the first: no turn to book, and cut on what the first left it keeps the next one
+		{"behind the first: asked with four seconds and cut", 4 * time.Second, vkCall{takes: 11 * time.Second}, true, false, true, true, 0},
+		{"behind the first: asked with four seconds, failed of itself", 4 * time.Second, vkCall{takes: time.Second, fails: true}, true, false, false, true, 0},
+		{"behind the first: asked with four seconds, answered", 4 * time.Second, vkCall{takes: time.Second}, true, false, false, true, 0},
 	} {
 		inFakeTime(t, w.name, func(t *testing.T) {
 			cookieTestMode(t, callURLs(1)...)
@@ -1305,7 +1388,10 @@ func TestTheFirstTurnIsBookedForACallThatHadIt(t *testing.T) {
 			began := time.Now()
 			cookieMu.Lock()
 			defer cookieMu.Unlock()
-			answered := cookieAskFirstLocked(ctx, link, vkCookieHeader(), 0)
+			if w.ended > 0 {
+				cookieRequestEnded = began.Add(-w.ended)
+			}
+			answered := cookieAskWordLocked(ctx, link, vkCookieHeader(), 0, !w.behind)
 			at, booked := cookieFirstTurnAt[link]
 			till, kept := cookieTurnKept[link]
 			if (asked > 0) != w.asked || answered != (w.asked && !w.call.fails && !w.kept) {
@@ -1321,16 +1407,16 @@ func TestTheFirstTurnIsBookedForACallThatHadIt(t *testing.T) {
 			if floor := cookieCache[link].askFrom(); !till.Equal(floor) || !till.After(time.Now()) {
 				t.Fatalf("the turn is kept till %v from now, the call's floor ends %v from now", time.Until(till), time.Until(floor))
 			}
-			if got := cookieEvidenceOrderLocked([]string{link}, 0); got != nil {
-				t.Errorf("with its turn kept and its floor standing the calls to ask are %d, want none", len(got))
+			if got, kept := cookieEvidenceOrderLocked([]string{link}, 0); got != nil || !kept.Equal(till) {
+				t.Errorf("with its turn kept and its floor standing the calls to ask are %d, nobody till %v from now — want none, till the floor's end", len(got), time.Until(kept))
 			}
 			time.Sleep(time.Until(till))
-			if got := cookieEvidenceOrderLocked([]string{link}, 0); len(got) != 1 || len(cookieTurnKept) != 0 {
+			if got, kept := cookieEvidenceOrderLocked([]string{link}, 0); len(got) != 1 || !kept.IsZero() || len(cookieTurnKept) != 0 {
 				t.Errorf("at the floor's end the calls to ask are %d with %d turn(s) kept, want the call and none", len(got), len(cookieTurnKept))
 			}
 			// …and booked at last, it is kept no more
 			cookieTurnKept[link] = time.Now().Add(time.Hour)
-			cookieAskFirstLocked(context.Background(), link, vkCookieHeader(), 0)
+			cookieAskWordLocked(context.Background(), link, vkCookieHeader(), 0, true)
 			if _, still := cookieTurnKept[link]; still || !cookieFirstTurnAt[link].After(began) {
 				t.Errorf("asked again with all the time there is, the turn is still kept (%v) or not booked", still)
 			}
@@ -1341,18 +1427,19 @@ func TestTheFirstTurnIsBookedForACallThatHadIt(t *testing.T) {
 		cookieTestMode(t, callURLs(2)...)
 		cookieMu.Lock()
 		cookieTurnKept[cookieLinks()[0]] = time.Now().Add(time.Hour)
+		cookieRequestEnded = time.Now()
 		cookieMu.Unlock()
 		cookieTestMode(t, callURLs(2)...)
 		cookieMu.Lock()
 		defer cookieMu.Unlock()
-		if len(cookieTurnKept) != 0 {
-			t.Errorf("%d turn(s) kept from the configuration before", len(cookieTurnKept))
+		if len(cookieTurnKept) != 0 || !cookieRequestEnded.IsZero() {
+			t.Errorf("%d turn(s) kept from the configuration before, its last request's end on record: %v", len(cookieTurnKept), !cookieRequestEnded.IsZero())
 		}
 	})
 }
 
 // The wiring, in the source: whoever asks the minter for a credential gives it a mint's time — what a first turn's
-// «whole time» is measured against (cookieAskFirstLocked). A caller with less would never book a call that hangs.
+// «whole time» is measured against (cookieAskWordLocked). A caller with less would never book a call that hangs.
 func TestEveryCallerGivesTheMinterAMintsTime(t *testing.T) {
 	for f, call := range map[string]string{"credpool.go": "cookieCredForSlot(ctx, ", "proxy.go": "cookieCredForSlot(ctx, ", "creds.go": "cookieSeedCred(ctx)"} {
 		src, err := os.ReadFile(f)
@@ -1372,5 +1459,207 @@ func TestEveryCallerGivesTheMinterAMintsTime(t *testing.T) {
 		if calls != 1 {
 			t.Errorf("%s: %d call(s) of the minter by %q, want the one this scan knows", f, calls, call)
 		}
+	}
+}
+
+// staleInCacheLocked puts the minter's cached credential for a call inside its last half hour: the same credential,
+// ten minutes from its expiry — one the pool hands out no more. Caller holds cookieMu.
+func staleInCacheLocked(t *testing.T, linkID string) {
+	t.Helper()
+	cc := cookieCache[linkID]
+	if cc == nil || cc.creds == nil {
+		t.Fatalf("no credential in the minter's cache for the call to make stale")
+	}
+	exp, ok := parseCredExpiry(cc.creds.Username)
+	if !ok {
+		t.Fatalf("the cached credential's name carries no expiry")
+	}
+	old := *cc.creds
+	old.Username = strings.Replace(old.Username, fmt.Sprint(exp.Unix()), fmt.Sprint(time.Now().Add(10*time.Minute).Unix()), 1)
+	if credsValid(&old) || !cookieCredStale(&old) {
+		t.Fatalf("the credential made stale is one the pool would still hand out")
+	}
+	cc.creds = &old
+}
+
+// While a call keeps its first turn, a mint that looks for VK's word asks VK NOTHING — not for a credential that is
+// due either (a review of c2f44d0: the slot's own call, with nothing good in the cache, was asked past the order
+// that said «nobody»). What the cache holds is handed, any call's on a fixed slot; with nothing good there the
+// mint is held off till the kept call's floor is over — not failed. The control: with no turn kept, VK is asked.
+func TestWhileATurnIsKeptAMintForVKsWordAsksNothing(t *testing.T) {
+	mixed := []string{"198.51.100.250:19302:0", TURNServersVK}
+	for _, w := range []struct {
+		name  string
+		slot  int   // 0: the fixed slot; 1: VK's first
+		stale []int // the calls with nothing good in the cache
+		kept  bool
+		asked bool // VK is asked
+		cred  bool // a credential is handed
+	}{
+		{"the fixed slot, its own call's credential stale, another call's good", 0, []int{0}, true, false, true},
+		{"the fixed slot, every call's credential stale", 0, []int{0, 1}, true, false, false},
+		{"a slot of VK's, its relay's credential stale", 1, []int{0}, true, false, false},
+		{"no turn kept: the fixed slot asks", 0, []int{0, 1}, false, true, true},
+		{"no turn kept: a slot of VK's asks", 1, []int{0}, false, true, true},
+	} {
+		inFakeTime(t, w.name, func(t *testing.T) {
+			f := &fieldRelays{same: true}
+			f.inUse, f.heldTill = map[string]int{}, map[string][]time.Time{}
+			cookieTestMode(t, callURLs(2)...)
+			links := cookieLinks()
+			asked := 0
+			standInForVK(func(ctx context.Context, linkID, ck string) (*TURNCreds, error) {
+				asked++
+				return f.mint(ctx, linkID, ck)
+			})
+			var relays []string
+			for slot := 0; slot <= 4; slot++ { // the fixed relay, then VK's four: every call in the cache
+				var held []string
+				held = append(held, relays...)
+				c, err := cookieCredForSlot(context.Background(), slot, mixed, held, nil, nil)
+				if err != nil {
+					t.Fatalf("slot %d: %v", slot, err)
+				}
+				relays = append(relays, c.Address)
+			}
+			time.Sleep(time.Minute) // every floor over
+			till := time.Now().Add(20 * time.Second)
+			cookieMu.Lock()
+			for _, c := range w.stale {
+				staleInCacheLocked(t, links[c])
+			}
+			cookieCache[links[0]].err = errors.New("VK did not answer for the call last time") // behind a failure the turn goes round
+			if w.kept {
+				cookieTurnKept[links[1]] = till
+			}
+			cookieMu.Unlock()
+			asked = 0
+			var held []string
+			for i, r := range relays {
+				if i != w.slot {
+					held = append(held, r)
+				}
+			}
+			ctx, done := context.WithTimeout(context.Background(), cookieMintTime)
+			defer done()
+			c, err := cookieCredForSlot(ctx, w.slot, mixed, held, relays, relays)
+			if (asked > 0) != w.asked {
+				t.Errorf("VK was asked %d time(s); want asked: %v", asked, w.asked)
+			}
+			if (c != nil) != w.cred {
+				t.Fatalf("a credential handed: %v (%v), want %v", c != nil, err, w.cred)
+			}
+			if c != nil && w.kept && !c.unasked {
+				t.Errorf("the credential handed with a turn kept says VK answered for it")
+			}
+			if c == nil {
+				var off *mintHeldOffError
+				if !errors.As(err, &off) || off.late || !off.until.Equal(till) {
+					t.Errorf("the mint ends with %v — want one held off till the kept call's floor is over, not failed", err)
+				}
+			}
+		})
+	}
+}
+
+// A mint that hands no credential and in which VK answered all the same says so with its error, and the pool takes
+// VK's word with a failed fetch as with a credential (a review of c2f44d0). Two calls that name ONE pair, both
+// relays held by the pool's first two slots, one of them left unanswered: the third slot's mint asks VK, is
+// answered, finds no relay to hand and fails — and the streak ends on that answer. The control: VK not answering.
+func TestVKsAnswerInAMintThatHandsNoCredentialReachesThePool(t *testing.T) {
+	for _, vkDown := range []bool{false, true} {
+		name := "VK answers"
+		if vkDown {
+			name = "the control: VK does not answer"
+		}
+		inFakeTime(t, name, func(t *testing.T) {
+			cookieTestMode(t, callURLs(2)...)
+			down := false
+			pair := []string{relayA, relayB}
+			standInForVK(func(ctx context.Context, linkID, _ string) (*TURNCreds, error) {
+				select {
+				case <-time.After(300 * time.Millisecond):
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+				if down {
+					return nil, errors.New("VK does not answer")
+				}
+				return &TURNCreds{Username: futureUser("of-" + linkID), Password: "p", Address: pair[0], Addresses: pair}, nil
+			})
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			var cp *credPool
+			var last error
+			cp = newCredPool(ctx, 4, 2*time.Minute, "", func(_ bool, slot int) (string, *TURNCreds, error) {
+				mctx, done := context.WithTimeout(context.Background(), cookieMintTime)
+				defer done()
+				c, err := cookieCredForSlot(mctx, slot, cp.overrideServers(), cp.heldRelaysExcept(slot), cp.quarantinedRelays(), cp.unansweredRelays())
+				if err != nil {
+					last = err
+					return "", nil, fmt.Errorf("vk-cookie: %w", err)
+				}
+				return c.Address, c, nil
+			}, withControlTCP(true))
+			cp.setColdStartTarget(connsPerSlot * 4)
+			for slot := 0; slot < 2; slot++ { // the pair's two relays, a slot each
+				if !cp.tryFill(slot, false, 0) {
+					t.Fatalf("slot %d not filled", slot)
+				}
+			}
+			time.Sleep(time.Minute)
+			cp.mu.Lock()
+			cp.health.failed(relayA, time.Now().Add(-5*time.Second), true) // an attempt on A went unanswered
+			open := cp.health.rec[relayA] != nil && cp.health.rec[relayA].unanswered > 0
+			cp.mu.Unlock()
+			if !open {
+				t.Fatalf("the fixture left no streak open on the relay")
+			}
+			time.Sleep(time.Second)
+			down = vkDown
+			if cp.tryFill(2, false, 0) {
+				t.Fatalf("the third slot was filled: both relays VK names are another slot's")
+			}
+			var heard *vkAnsweredError
+			if got := errors.As(last, &heard); got == vkDown {
+				t.Fatalf("the mint's error %q carries VK's answer: %v, want %v", last, got, !vkDown)
+			}
+			if heard != nil && (heard.asked.IsZero() || heard.answered.Sub(heard.asked) != 300*time.Millisecond || heard.Error() != heard.err.Error()) {
+				t.Errorf("the answer's two ends are %v apart (want the request's own 300ms), the error reads %q for %q", heard.answered.Sub(heard.asked), heard.Error(), heard.err.Error())
+			}
+			cp.mu.Lock()
+			r := cp.health.rec[relayA]
+			still := r != nil && r.unanswered > 0
+			cp.mu.Unlock()
+			if still == !vkDown {
+				t.Errorf("behind the failed mint the relay's streak is open: %v, want %v — VK's answer ends it, a credential or none", still, vkDown)
+			}
+		})
+	}
+}
+
+// The wiring, in the source: both of the pool's fetch calls tell of a FAILED fetch through the one place that
+// reads VK's answer out of its error — on the line behind taking the lock again, before anything is decided.
+func TestBothFetchCallsReportAFailureThatHeardVK(t *testing.T) {
+	src, err := os.ReadFile("creds.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines, fetches := strings.Split(string(src), "\n"), 0
+	for i, line := range lines {
+		if !strings.Contains(line, ":= cp.fetch(allowCaptchaBlock, ") {
+			continue
+		}
+		fetches++
+		errName := strings.TrimSpace(strings.Split(strings.Split(line, ":=")[0], ",")[2])
+		want := []string{"", "cp.mu.Lock()", "if " + errName + " != nil {", "cp.noteFetchFailedLocked(" + errName + ")"}
+		for j, w := range want {
+			if i+1+j >= len(lines) || !strings.HasPrefix(strings.TrimSpace(lines[i+1+j]), w) || (w == "" && strings.TrimSpace(lines[i+1+j]) != "") {
+				t.Errorf("creds.go:%d: behind the fetch, line +%d is not %q", i+1, j+1, w)
+			}
+		}
+	}
+	if fetches != 2 {
+		t.Errorf("%d fetch call(s) of the pool in creds.go, want the two this scan knows", fetches)
 	}
 }

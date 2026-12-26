@@ -948,6 +948,20 @@ func (cp *credPool) noteFetchAnsweredLocked(creds *TURNCreds, start time.Time) {
 	cp.noteVKAnsweredLocked(start)
 }
 
+// noteFetchFailedLocked: a fetch brought no credential. VK may have answered in
+// it all the same — the cookie minter says so with its error (vkAnsweredError),
+// and the network works by that word as by a credential's: a silent relay's
+// streak ends on it. 🚫 The pool heard of VK's answer only with a credential in
+// hand; a mint that asked, was answered and found no relay to hand left every
+// streak open (a review of c2f44d0). Both of the pool's fetch calls report a
+// failure through here.
+func (cp *credPool) noteFetchFailedLocked(err error) {
+	var heard *vkAnsweredError
+	if errors.As(err, &heard) {
+		cp.noteVKAnsweredAtLocked(heard.asked, heard.answered)
+	}
+}
+
 // noteVKAnsweredLocked: VK's API minted a credential (the fetch begun at
 // start) — the network works.
 func (cp *credPool) noteVKAnsweredLocked(start time.Time) {

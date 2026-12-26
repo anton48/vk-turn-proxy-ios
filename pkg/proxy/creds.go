@@ -3015,6 +3015,9 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr strin
 	addr, creds, fetchErr := cp.fetch(allowCaptchaBlock, target)
 
 	cp.mu.Lock()
+	if fetchErr != nil {
+		cp.noteFetchFailedLocked(fetchErr) // VK may have answered in it all the same
+	}
 	// The slot may have changed hands during the fetch (a Resume reset the
 	// pool, invalidateEntry cleared it, a later claim took it): then what
 	// sits there is not ours to overwrite or to put on cooldown. A credential
@@ -4011,6 +4014,9 @@ func (cp *credPool) tryFill(slot int, allowCaptchaBlock bool, abortIfAvailableGT
 	addr, creds, err := cp.fetch(allowCaptchaBlock, slot)
 
 	cp.mu.Lock()
+	if err != nil {
+		cp.noteFetchFailedLocked(err) // VK may have answered in it all the same
+	}
 	if !cp.ownsLocked(slot, gen) {
 		// The slot changed hands while we fetched — a Resume reset the pool
 		// (invalidate), invalidateEntry cleared it, or a later claim took it.
