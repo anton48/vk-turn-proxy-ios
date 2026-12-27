@@ -2693,9 +2693,24 @@ func (cp *credPool) ownSlotLocked(connIdx int) int {
 // what the dead-mint pause asks before it holds a hand-out (healthParkLocked).
 // Not a slot whose credential is fresh (saturated-fresh: its ten connections
 // are bound to it) or waits on a clock (about to be usable by itself), not one
-// under a failed mint's pause, not one being minted for. Caller holds cp.mu.
+// under a failed mint's pause, not one being minted for — and not a slot the
+// configuration gives no relay (beyond a fixed list: its mint is refused as
+// «unfilled», and with a connection of that number asking it was the target
+// ahead of a vacant slot the list does serve — a review of 6553133).
+// Caller holds cp.mu.
 func (cp *credPool) vacantForMintLocked(slot int, now time.Time) bool {
-	return !cp.isFreshLocked(slot) && !cp.pendingLocked(slot) && !now.Before(cp.pool[slot].cooldownUntil) && !cp.pool[slot].fetching
+	return !cp.configuredOffLocked(slot) && !cp.isFreshLocked(slot) && !cp.pendingLocked(slot) && !now.Before(cp.pool[slot].cooldownUntil) && !cp.pool[slot].fetching
+}
+
+// worthMintingLocked: slot stands vacant for a mint, and a mint has something to
+// bring there — ONE answer for the choice of a mint's target (mintTargetLocked's
+// first pass) and for the dead-mint pause's leave to mint at all
+// (healthParkLocked). While that pause runs — VK keeps naming relays the pool
+// cannot dial — a vacant slot the minter has nothing for is no target: every
+// call asked, every credential good, every relay named another slot's
+// (nothingToMintLocked). Its mint would ask every call again. Caller holds cp.mu.
+func (cp *credPool) worthMintingLocked(slot int, now time.Time) bool {
+	return cp.vacantForMintLocked(slot, now) && !(cp.health.now().Before(cp.deadMintUntil) && cp.nothingToMintLocked(slot))
 }
 
 // mintTargetLocked is the slot a mint made for connIdx would go into NOW, -1
@@ -2722,7 +2737,7 @@ func (cp *credPool) mintTargetLocked(connIdx, ownSlot int) int {
 	now := time.Now()
 	target := -1
 	for _, slot := range candidatesOrdered() {
-		if cp.vacantForMintLocked(slot, now) {
+		if cp.worthMintingLocked(slot, now) {
 			target = slot
 			break
 		}
@@ -2743,9 +2758,10 @@ func (cp *credPool) mintTargetLocked(connIdx, ownSlot int) int {
 		// stands, 2026-11-01). 🚫 Not "barred now": what a mint brought under a
 		// bar that stood already is the answer to that bar, and the next mint
 		// brings no better (mintMayHelpLocked).
+		unanswered := cp.unansweredRelaysLocked()
 		for _, slot := range candidatesOrdered() {
 			e := cp.pool[slot]
-			blocked := e.creds != nil && !cp.health.hasCandidate(cp.candidatesLocked(slot)) // every relay it names is marked: a fresh mint may bring others
+			blocked := e.creds != nil && !cp.health.hasCandidate(cp.candidatesLocked(slot)) && cp.mintBringsLocked(slot, unanswered) // every relay it names is marked: a fresh mint may bring others
 			benched := e.creds != nil && cp.mintMayHelpLocked(slot, cp.peekAddrLocked(slot, connIdx), now)
 			if e.creds != nil && (benched || blocked) && e.active == 0 && !e.fetching && !now.Before(e.cooldownUntil) {
 				target = slot

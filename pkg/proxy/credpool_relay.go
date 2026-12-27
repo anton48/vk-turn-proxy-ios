@@ -1089,13 +1089,72 @@ func (cp *credPool) healthParkLocked() error {
 	return &poolParkError{msg: fmt.Sprintf("credpool: %s (%d credential(s) held) — parking, %s", why, blocked+waiting, wait), wake: cp.slotAvailableCh}
 }
 
-// vacantSlotLocked: some slot the configuration gives a relay stands vacant
-// for a mint (vacantForMintLocked). Caller holds cp.mu.
+// vacantSlotLocked: some slot stands vacant for a mint that has something to
+// bring there (worthMintingLocked — the mint's own choice of a target). Caller
+// holds cp.mu.
 func (cp *credPool) vacantSlotLocked() bool {
 	now := time.Now() // (the clock the mint pause and the fetch flag are written by)
 	for i := 0; i < min(cp.size, len(cp.pool)); i++ {
-		if !cp.configuredOffLocked(i) && cp.vacantForMintLocked(i, now) {
+		if cp.worthMintingLocked(i, now) {
 			return true
+		}
+	}
+	return false
+}
+
+// nothingToMintLocked: the minter has nothing to hand slot that the pool could
+// dial, and no request to make that VK has not answered (cookie mode:
+// cookieNothingToHand, told the relays that are no use to this slot — the
+// other slots' own, and the marked ones no re-try is due on: handed one of
+// those the slot would wait as the credential beside it does, and the mint
+// that hands it asks VK first, the relay being one to keep away from). In the
+// other modes a mint is a new identity and always a request: the cookie
+// minter has discovered nothing there, and says so. Caller holds cp.mu.
+func (cp *credPool) nothingToMintLocked(slot int) bool {
+	noUse := cp.heldRelaysExceptLocked(slot)
+	now := cp.health.now()
+	for relay, r := range cp.health.rec {
+		if r != nil && r.dead && !cp.health.isPeerFailed(relay) && !cp.health.hasCandidate([]string{relay}) {
+			noUse = append(noUse, relay)
+		}
+	}
+	for relay := range cp.health.peerFailed {
+		if cp.health.peerRecoveryDueAt(relay).After(now) { // (its recovery check not due yet)
+			noUse = append(noUse, relay)
+		}
+	}
+	return cookieNothingToHand(slot, cp.override.servers, noUse)
+}
+
+// fixedSlotLocked: slot is a FIXED entry's of an override list in cookie mode
+// (turnOverride.cookieShape) — it dials that entry whatever VK names. Caller
+// holds cp.mu.
+func (cp *credPool) fixedSlotLocked(slot int) bool {
+	fixed, _ := cp.override.cookieShape() // (no list: none)
+	return cp.mode == credCacheModeCookie && slot < len(fixed)
+}
+
+// mintBringsLocked: a mint for slot, whose every relay is marked or left
+// unanswered, has something to bring: other relays (any slot but a fixed
+// entry's — VK may name others), or VK's word for a relay left unanswered (the
+// fixed entry's slot: its mint asks for it — cookieCredForSlot).
+//
+// 🚫 Not a fixed entry's slot whose relay is MARKED: it is handed the same relay
+// with every mint, out of the minter's cache, and no word of VK's ends a mark.
+// Standing first in its own connection's order it was the target at every
+// hand-out — a mint a second for twenty minutes, VK not asked once — and the
+// slots VK would have named other relays for never had their turn (a review of
+// 6553133; under `O,$vkurls`, every relay marked, the fixed slot's connection
+// asking alone). Caller holds cp.mu.
+func (cp *credPool) mintBringsLocked(slot int, unanswered []string) bool {
+	if !cp.fixedSlotLocked(slot) {
+		return true
+	}
+	for _, relay := range cp.candidatesLocked(slot) {
+		for _, u := range unanswered {
+			if u == relay {
+				return true
+			}
 		}
 	}
 	return false
@@ -1567,6 +1626,10 @@ func (cp *credPool) heldRelaysExcept(slot int) []string {
 	}
 	cp.mu.Lock()
 	defer cp.mu.Unlock()
+	return cp.heldRelaysExceptLocked(slot)
+}
+
+func (cp *credPool) heldRelaysExceptLocked(slot int) []string {
 	var out []string
 	for i := range cp.pool {
 		if i == slot || cp.pool[i].creds == nil {

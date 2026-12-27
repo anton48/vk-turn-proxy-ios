@@ -82,6 +82,96 @@ var (
 	cookieAssignMu sync.Mutex
 )
 
+// cookieKnowledge: what VK's answers have told the minter so far, for the pool to
+// read WITHOUT a lock of the minter's — cookieMu is held for the length of a request,
+// and the pool asks under its own lock, at every hand-out it might park
+// (cookieNothingToHand). One immutable value behind one pointer, written under
+// cookieMu at the end of everything that changes what it is made of
+// (cookiePublishLocked).
+type cookieKnowledge struct {
+	calls  map[string]*TURNCreds // call → the latest credential VK gave for it (nil: none yet)
+	relays []string              // the distinct relays VK has named, whichever request named them (cookieRelayList's addresses)
+}
+
+var cookieKnown atomic.Pointer[cookieKnowledge]
+
+// cookiePublishLocked: the minter's knowledge as it stands now, for cookieKnown. Caller
+// holds cookieMu.
+func cookiePublishLocked() {
+	k := &cookieKnowledge{calls: make(map[string]*TURNCreds, len(cookieCache))}
+	for id, cc := range cookieCache {
+		if cc != nil {
+			k.calls[id] = cc.creds
+		}
+	}
+	for _, ref := range cookieRelayList {
+		k.relays = append(k.relays, ref.address)
+	}
+	cookieKnown.Store(k)
+}
+
+// cookieFreeFor: addr may be handed to slot — no other slot of the pool holds it
+// (held), and it is not reserved for another slot in this process (assigned: two
+// mints in flight must not take one relay). ONE question for the minter's choice
+// and for what the pool is told of it (cookieNothingToHand).
+func cookieFreeFor(slot int, held map[string]bool, assigned map[int]string, addr string) bool {
+	if held[addr] {
+		return false
+	}
+	for s, a := range assigned {
+		if a == addr && s != slot {
+			return false
+		}
+	}
+	return true
+}
+
+// cookieNothingToHand: a mint for slot — one of VK's — would have nothing to hand, and
+// no request to make that VK has not answered already: every call has been asked — by
+// the discovery or by a request for other relays, each notes the relays it is told of —
+// and its credential is one the pool hands out, and every relay they named is no use to
+// this slot (noUse: another slot's, or one the pool will not dial — what the pool
+// says) or reserved for another. Such a mint asks every call again, to be told what it was told (the dead-mint
+// pause's own premise: VK keeps naming the same relays — credPool.worthMintingLocked);
+// with calls that name ONE pair the slots beyond that pair stood vacant for good, and
+// each asked every call anew inside the pause, one slot a floor: nine requests in two
+// minutes with three calls (a review of 6553133). False for a fixed entry's slot,
+// which wants a credential and no relay; false while a call is still to be asked, a
+// credential is due, or a relay known is free — a mint has something to go on.
+// 🚫 Never cookieMu: the knowledge published (cookieKnown), and cookieAssignMu for a
+// moment — the pool calls this under cp.mu.
+func cookieNothingToHand(slot int, override []string, noUse []string) bool {
+	links, k := cookieLinks(), cookieKnown.Load()
+	if k == nil || len(links) == 0 {
+		return false
+	}
+	heldSet := make(map[string]bool, len(noUse))
+	for _, a := range noUse {
+		heldSet[a] = true
+	}
+	if len(override) > 0 {
+		fixed, vkTail := (turnOverride{servers: override}).cookieShape()
+		if slot < len(fixed) || !vkTail {
+			return false
+		}
+		for _, a := range fixed {
+			heldSet[a] = true // a fixed entry is a fixed slot's, whoever VK hands it to
+		}
+	}
+	for _, l := range links {
+		if !credsValid(k.calls[l]) {
+			return false
+		}
+	}
+	assigned := cookieAssigned()
+	for _, a := range k.relays {
+		if cookieFreeFor(slot, heldSet, assigned, a) {
+			return false
+		}
+	}
+	return true
+}
+
 // cookieMintCall asks VK for one call's credential. A variable for the tests (set
 // and read under cookieMu).
 var cookieMintCall = getVKCredsViaCookies
@@ -248,6 +338,7 @@ func SetVKCookieAuth(enabled bool, cookieHeader string, links []string) {
 	cookieAssignMu.Lock()
 	cookieRelayAssigned = map[int]string{}
 	cookieAssignMu.Unlock()
+	cookiePublishLocked()
 	cookieMu.Unlock()
 }
 
@@ -359,17 +450,7 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 	// in this process (two mints in flight must not take one relay). The
 	// reservations read under cookieAssignMu (cookieAssigned), the decision
 	// under cookieMu.
-	free := func(addr string) bool {
-		if heldSet[addr] {
-			return false
-		}
-		for s, a := range cookieAssigned() {
-			if a == addr && s != slot {
-				return false
-			}
-		}
-		return true
-	}
+	free := func(addr string) bool { return cookieFreeFor(slot, heldSet, cookieAssigned(), addr) }
 
 	// The list in cookie mode (turnOverride.cookieShape): the FIXED entries
 	// take the slots 0..m-1; `$vkurls` takes every slot from m on — VK's
@@ -378,6 +459,7 @@ func cookieCredForSlot(ctx context.Context, slot int, override []string, held []
 	vslot := slot
 	cookieMu.Lock()
 	defer cookieMu.Unlock()
+	defer cookiePublishLocked() // (before the unlock: what this mint learnt, for the pool — cookieKnown)
 	// A mint that hands no credential may have heard VK all the same, and says so with its
 	// error (vkAnsweredError). Behind the two below: they settle what the error IS.
 	answers := cookieAnswers

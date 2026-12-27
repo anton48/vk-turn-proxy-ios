@@ -1480,6 +1480,7 @@ func staleInCacheLocked(t *testing.T, linkID string) {
 		t.Fatalf("the credential made stale is one the pool would still hand out")
 	}
 	cc.creds = &old
+	cookiePublishLocked() // (the pool reads what the minter knows from there)
 }
 
 // While a call keeps its first turn, a mint that looks for VK's word asks VK NOTHING — not for a credential that is
@@ -2034,6 +2035,377 @@ func TestTheDeadMintPauseLeavesAVacantSlotToItsMint(t *testing.T) {
 			var park *poolParkError
 			if !errors.As(err, &park) || fetches != 0 || asked != 0 {
 				t.Errorf("the next hand-out: %v, %d fetch(es), VK asked %d — want a park, no fetch", err, fetches, asked)
+			}
+		})
+	}
+}
+
+// pausePool: cookie mode over the real minter — n calls, VK naming pair(call) for each — and a pool of two slots a
+// call beside the list's fixed entries. asked counts the requests to VK, fetched lists the slots minted for.
+func pausePool(t *testing.T, n int, override turnOverride, pair func(call int) []string) (cp *credPool, asked *int, fetched *[]int) {
+	t.Helper()
+	cookieTestMode(t, callURLs(n)...)
+	ids := cookieLinks()
+	asked, fetched = new(int), new([]int)
+	standInForVK(func(ctx context.Context, linkID, _ string) (*TURNCreds, error) {
+		*asked++
+		p := pair(slices.Index(ids, linkID))
+		return &TURNCreds{Username: futureUser(fmt.Sprintf("pause-%s-%d", linkID, *asked)), Password: "p", Address: p[0], Addresses: slices.Clone(p)}, nil
+	})
+	fixed, _ := override.cookieShape()
+	size := 2*n + len(fixed)
+	cp = newCredPool(context.Background(), size, 2*time.Minute, "", func(_ bool, slot int) (string, *TURNCreds, error) {
+		*fetched = append(*fetched, slot)
+		mctx, done := context.WithTimeout(context.Background(), cookieMintTime)
+		defer done()
+		c, err := cookieCredForSlot(mctx, slot, cp.overrideServers(), cp.heldRelaysExcept(slot), cp.quarantinedRelays(), cp.unansweredRelays())
+		if err != nil {
+			return "", nil, fmt.Errorf("mint: %w", err)
+		}
+		return c.Address, c, nil
+	}, withControlTCP(true))
+	if len(override.servers) > 0 {
+		cp.setOverride(override)
+	}
+	cp.setColdStartTarget(connsPerSlot * size)
+	return cp, asked, fetched
+}
+
+// markedFarOff: relay is marked, its next re-try half an hour off.
+func markedFarOff(cp *credPool, relay string) {
+	cp.mu.Lock()
+	cp.health.rec[relay] = &relayRecord{dead: true, deadSince: cp.health.now(), retried: cp.health.now(), retries: 6}
+	cp.mu.Unlock()
+}
+
+// Calls that name ONE pair leave the slots beyond that pair vacant for good — and a vacant slot the minter has
+// nothing for is no way out of the dead-mint pause: its mint asks every call again, to be told what it was told.
+// Behind a Resume, A marked and under its clock, B's ten seats out: the slots beyond the pair asked every call anew
+// inside the pause, one slot a floor — four requests in the two minutes with two calls, nine with three (a review of
+// 6553133). The controls: the pause over — the vacant slot is a mint's target again; and with one call, the slot
+// beside the waiting one vacant and its relay free but MARKED — a mint would hand what the pool cannot dial: held.
+func TestCallsThatNameOnePairAskNothingInsideTheDeadMintPause(t *testing.T) {
+	for _, w := range []struct {
+		name   string
+		calls  int
+		marked string // how the second relay is marked: "" · "dead" · "peer" · the same with a re-try due (the first one is marked and under its clock)
+		seated bool   // …inside the pause: on the second relay, as its re-try
+	}{
+		{"one call", 1, "", false},
+		{"two calls", 2, "", false},
+		{"three calls", 3, "", false},
+		{"one call, its other relay marked", 1, "dead", false},
+		{"one call, its other relay refused by the peer", 1, "peer", false},
+		{"one call, its other relay marked and its re-try due", 1, "dead, due", true},
+		{"one call, its other relay refused by the peer and its check due", 1, "peer, due", true},
+	} {
+		inFakeTime(t, w.name, func(t *testing.T) {
+			cp, asked, fetched := pausePool(t, w.calls, turnOverride{}, func(int) []string { return []string{relayA, relayB} })
+			for s := 0; s < 2; s++ {
+				if !cp.tryFill(s, false, 0) {
+					t.Fatalf("slot %d was not filled", s)
+				}
+			}
+			a, c, s, h, err := cp.handOut(0, false)
+			if err != nil || a != relayA {
+				t.Fatalf("the first connection: on the first relay %v, %v", a == relayA, err)
+			}
+			cp.noteAllocatedAt(s, c, a, time.Now(), h)
+			if w.marked == "" { // the second relay's ten seats out
+				for conn := connsPerSlot; conn < 2*connsPerSlot; conn++ {
+					a, c, s, h, err := cp.handOut(conn, false)
+					if err != nil || a != relayB {
+						t.Fatalf("conn %d: on the second relay %v, %v", conn, a == relayB, err)
+					}
+					cp.noteAllocatedAt(s, c, a, time.Now(), h)
+				}
+			}
+			time.Sleep(31 * time.Second) // (past the minter's floor)
+			cp.release(s, c, a)
+			time.Sleep(time.Second)
+			markedFarOff(cp, relayA)
+			switch w.marked {
+			case "dead":
+				markedFarOff(cp, relayB)
+			case "peer":
+				cp.mu.Lock()
+				cp.health.peerFailed[relayB] = peerRelayMark{next: cp.health.now().Add(30 * time.Minute), retries: 6} // (its recovery check half an hour off)
+				cp.mu.Unlock()
+			case "dead, due":
+				cp.mu.Lock()
+				cp.health.rec[relayB] = &relayRecord{dead: true, deadSince: cp.health.now().Add(-time.Hour), retried: cp.health.now().Add(-time.Hour)}
+				cp.mu.Unlock()
+			case "peer, due":
+				cp.mu.Lock()
+				cp.health.peerFailed[relayB] = peerRelayMark{next: cp.health.now().Add(-time.Second)}
+				cp.mu.Unlock()
+			}
+			cp.invalidate() // a Resume
+			*asked = 0
+			if _, _, _, _, err := cp.handOut(0, false); err == nil {
+				t.Fatalf("the first hand-out behind the reset was seated")
+			}
+			cp.mu.Lock()
+			paused := cp.health.now().Before(cp.deadMintUntil)
+			cp.mu.Unlock()
+			if *asked == 0 || !paused {
+				t.Fatalf("the world is not the one named: VK asked %d time(s) (want a real answer), the pause runs %v", *asked, paused)
+			}
+			// the pause's two minutes, a hand-out every three seconds — by a connection whose own slot lies beyond the
+			// pair where there is one: the mint's target is the slot it has something for, not that one
+			*asked, *fetched = 0, nil
+			seated := false
+			for begun := time.Now(); !seated && time.Since(begun) < 117*time.Second; {
+				time.Sleep(3 * time.Second)
+				addr, _, _, _, err := cp.handOut((2*w.calls-1)*connsPerSlot, false)
+				seated = err == nil && addr == relayB
+				if err == nil && !seated {
+					t.Fatalf("seated inside the pause, and not on the second relay")
+				}
+			}
+			if seated != w.seated {
+				t.Fatalf("seated inside the pause: %v, want %v (mints for the slots %v)", seated, w.seated, *fetched)
+			}
+			if w.seated {
+				return
+			}
+			beyond := slices.ContainsFunc(*fetched, func(slot int) bool { return slot >= 2 })
+			if *asked != 0 || beyond || (w.marked != "" && len(*fetched) != 0) {
+				t.Errorf("inside the pause: VK asked %d time(s), mints for the slots %v — want VK not asked, no mint for a slot beyond the pair, and none at all where the relay beside is marked", *asked, *fetched)
+			}
+			if w.calls == 1 {
+				return
+			}
+			// the control: the pause over — the vacant slot is a mint's target again
+			time.Sleep(4 * time.Second)
+			*fetched = nil
+			cp.handOut(0, false)
+			if !slices.ContainsFunc(*fetched, func(slot int) bool { return slot >= 2 }) {
+				t.Errorf("behind the pause: mints for the slots %v — want one for a slot beyond the pair", *fetched)
+			}
+		})
+	}
+}
+
+// What the pool is told of the minter's knowledge (cookieNothingToHand): nothing to hand only where every call was
+// asked, each credential is one the pool hands out, and every relay named is no use to the slot or another's.
+func TestWhenTheMinterHasNothingToHandASlot(t *testing.T) {
+	two := []string{relayA, relayB}
+	for _, w := range []struct {
+		name     string
+		calls    int
+		ask      int // how many of the calls were asked
+		due      bool
+		slot     int
+		override []string
+		noUse    []string
+		assigned map[int]string
+		want     bool
+	}{
+		{"every relay another slot's", 2, 2, false, 2, nil, two, nil, true},
+		{"a relay free", 2, 2, false, 2, nil, []string{relayA}, nil, false},
+		{"a relay free, reserved for another slot", 2, 2, false, 2, nil, []string{relayA}, map[int]string{1: relayB}, true},
+		{"a relay free, reserved for this slot", 2, 2, false, 2, nil, []string{relayA}, map[int]string{2: relayB}, false},
+		{"a call not asked yet", 2, 1, false, 2, nil, two, nil, false},
+		{"a credential due", 2, 2, true, 2, nil, two, nil, false},
+		{"a fixed entry's slot", 2, 2, false, 0, []string{relayO, TURNServersVK}, two, nil, false},
+		{"under a fixed list", 2, 2, false, 2, []string{relayO, relayC}, two, nil, false},
+		{"a VK slot under a list: a relay VK names that is a fixed entry is the fixed slot's", 2, 2, false, 2, []string{relayB, TURNServersVK}, []string{relayA}, nil, true},
+		{"nothing known", 2, 0, false, 2, nil, two, nil, false},
+		{"configured anew: what was known is gone", 2, -2, false, 2, nil, two, nil, false},
+	} {
+		t.Run(w.name, func(t *testing.T) {
+			cookieTestMode(t, callURLs(w.calls)...)
+			standInForVK(func(ctx context.Context, linkID, _ string) (*TURNCreds, error) {
+				return &TURNCreds{Username: futureUser("known-" + linkID), Password: "p", Address: relayA, Addresses: two}, nil
+			})
+			ids := cookieLinks()
+			cookieMu.Lock()
+			for i := 0; i < max(w.ask, -w.ask); i++ {
+				if _, err := cookieMintCachedLocked(context.Background(), ids[i], "c"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if w.due {
+				staleInCacheLocked(t, ids[0])
+			}
+			cookiePublishLocked()
+			cookieMu.Unlock()
+			if w.ask < 0 { // every call asked — and the same calls configured anew
+				SetVKCookieAuth(true, "c", callURLs(w.calls))
+			}
+			for s, a := range w.assigned {
+				cookieNoteSlotRelay(s, a)
+			}
+			if got := cookieNothingToHand(w.slot, w.override, w.noUse); got != w.want {
+				t.Errorf("nothing to hand: %v, want %v", got, w.want)
+			}
+		})
+	}
+}
+
+// The mint's target is never a slot the configuration gives no relay: under a fixed list of two a connection whose
+// own slot lies beyond the list was minted for THERE — refused as «unfilled» — with a slot of the list vacant beside
+// it; and the pause's leave to mint and the mint's choice of a target answered two different questions (a review of
+// 6553133).
+func TestAMintsTargetIsNeverASlotBeyondAFixedList(t *testing.T) {
+	for _, conn := range []int{connsPerSlot, 2 * connsPerSlot, 3 * connsPerSlot} { // (their own slots: the vacant one of the list, and the two beyond it)
+		inFakeTime(t, fmt.Sprintf("conn %d", conn), func(t *testing.T) {
+			list := turnOverride{servers: []string{relayO, relayC}, quotas: map[string]int{relayC: 4 * connsPerSlot}}
+			cp, _, fetched := pausePool(t, 1, list, func(int) []string { return []string{relayA, relayB} })
+			if !cp.tryFill(0, false, 0) { // the list's first relay filled, its ten seats out: slot 1 vacant, slots 2 and 3 beyond the list
+				t.Fatalf("slot 0 was not filled")
+			}
+			for c := 0; c < connsPerSlot; c++ {
+				a, cr, s, h, err := cp.handOut(c, false)
+				if err != nil || s != 0 {
+					t.Fatalf("conn %d: slot %d, %v", c, s, err)
+				}
+				cp.noteAllocatedAt(s, cr, a, time.Now(), h)
+			}
+			*fetched = nil
+			_, _, slot, _, err := cp.handOut(conn, false)
+			if err != nil || slot != 1 || !slices.Equal(*fetched, []int{1}) {
+				t.Errorf("the hand-out: slot %d, %v, minted for %v — want a seat in slot 1 and one mint, for slot 1", slot, err, *fetched)
+			}
+		})
+	}
+}
+
+// A fixed entry's slot whose relay is MARKED is not minted for again: it is handed the same relay with every mint,
+// out of the minter's cache, and no word of VK's ends a mark. Under `O,$vkurls`, every relay marked, VK ready to
+// name another pair, the fixed slot's connection asking alone: standing first in that connection's order the slot
+// was its mint's target at every hand-out — a mint a second for twenty minutes, VK not asked once, never seated —
+// and the slots VK would have named other relays for never had their turn (a review of 6553133).
+func TestAFixedSlotWhoseRelayIsMarkedIsNotMintedForAgain(t *testing.T) {
+	inFakeTime(t, "the fixed slot's connection alone", func(t *testing.T) {
+		pair := []string{relayA, relayB}
+		cp, asked, fetched := pausePool(t, 1, turnOverride{servers: []string{relayO, TURNServersVK}}, func(int) []string { return pair })
+		for s := 0; s < 3; s++ {
+			if !cp.tryFill(s, false, 0) {
+				t.Fatalf("slot %d was not filled", s)
+			}
+		}
+		// one session on each relay, ended — every relay under its clock — and every relay marked
+		type lease struct {
+			slot  int
+			creds *TURNCreds
+			addr  string
+		}
+		var out []lease
+		for s := 0; s < 3; s++ {
+			a, c, slot, h, err := cp.handOut(s*connsPerSlot, false)
+			if err != nil || slot != s {
+				t.Fatalf("conn %d: slot %d, %v", s*connsPerSlot, slot, err)
+			}
+			cp.noteAllocatedAt(slot, c, a, time.Now(), h)
+			out = append(out, lease{slot, c, a})
+		}
+		time.Sleep(31 * time.Second) // (past the minter's floor)
+		for _, l := range out {
+			cp.release(l.slot, l.creds, l.addr)
+			markedFarOff(cp, l.addr)
+		}
+		time.Sleep(time.Second)
+		// a connection of one of VK's slots asks: its slot is minted for anew, VK names the old pair — the pause begins
+		if _, _, _, _, err := cp.handOut(connsPerSlot, false); err == nil || *asked < 2 {
+			t.Fatalf("the hand-out that begins the pause: %v, VK asked %d time(s) in all (want a park behind a real answer)", err, *asked)
+		}
+		time.Sleep(2 * time.Second)
+		cp.invalidate()                 // a Resume: every slot is filled again out of the minter's cache, VK asked a moment ago
+		pair = []string{relayE, relayF} // VK names another pair from here on
+		*asked, *fetched = 0, nil
+		var seated string
+		for begun := time.Now(); seated == "" && time.Since(begun) < 5*time.Minute; time.Sleep(time.Second) {
+			if a, c, s, h, err := cp.handOut(0, false); err == nil {
+				cp.noteAllocatedAt(s, c, a, time.Now(), h)
+				seated = a
+			}
+		}
+		fixed := 0
+		for _, s := range *fetched {
+			if s == 0 {
+				fixed++
+			}
+		}
+		if (seated != relayE && seated != relayF) || fixed > 1 {
+			t.Errorf("the fixed slot's connection: seated on a relay of the new pair %v, VK asked %d time(s), %d mint(s) for the fixed slot of %d — want a seat there, and the fixed slot minted for once at most", seated == relayE || seated == relayF, *asked, fixed, len(*fetched))
+		}
+	})
+}
+
+// The second pass of a mint's target — a credential whose every relay is marked or left unanswered, nobody on it — is
+// for a slot a mint brings something to (mintBringsLocked): a fixed entry's slot only while its relay is left
+// UNANSWERED (its mint asks VK's word); any slot of a pool that is not cookie mode's (a fresh mint is a new identity,
+// and under `O,$vkurls` may name other relays of VK's).
+func TestAMintIsMadeForAFixedSlotOnlyWhereItBringsSomething(t *testing.T) {
+	list := turnOverride{servers: []string{relayO, TURNServersVK}}
+	for _, w := range []struct {
+		name   string
+		cookie bool
+		state  string // of the list's own relay, slot 0: "marked" · "unanswered"
+		want   int
+	}{
+		{"cookie mode: the fixed slot's relay marked", true, "marked", -1},
+		{"cookie mode: the fixed slot's relay left unanswered", true, "unanswered", 0},
+		{"not cookie mode: the list's relay and VK's all marked", false, "marked", 0},
+	} {
+		inFakeTime(t, w.name, func(t *testing.T) {
+			var cp *credPool
+			if w.cookie {
+				cp, _, _ = pausePool(t, 1, list, func(int) []string { return []string{relayA, relayB} })
+			} else {
+				n := 0
+				cp = newCredPool(context.Background(), 2, 2*time.Minute, "", func(bool, int) (string, *TURNCreds, error) {
+					n++
+					return relayA, &TURNCreds{Username: futureUser(fmt.Sprintf("anon-%d", n)), Password: "p", Address: relayA, Addresses: []string{relayA, relayB}}, nil
+				}, withControlTCP(true))
+				cp.setOverride(list)
+				cp.setColdStartTarget(connsPerSlot * 2)
+			}
+			for s := 0; s < cp.size; s++ {
+				if !cp.tryFill(s, false, 0) {
+					t.Fatalf("slot %d was not filled", s)
+				}
+			}
+			if w.cookie { // VK's slots: every seat out — no seat for the connection, nothing to mint into
+				for conn := connsPerSlot; conn < 3*connsPerSlot; conn++ {
+					a, c, s, h, err := cp.handOut(conn, false)
+					if err != nil || s == 0 {
+						t.Fatalf("conn %d: slot %d, %v", conn, s, err)
+					}
+					cp.noteAllocatedAt(s, c, a, time.Now(), h)
+				}
+			}
+			switch {
+			case w.state == "unanswered":
+				time.Sleep(10 * time.Minute) // (no answer of anybody's near the attempt: a streak, not a mark)
+				a, c, s, h, err := cp.handOut(0, false)
+				if err != nil || s != 0 {
+					t.Fatalf("the fixed slot's connection: slot %d, %v", s, err)
+				}
+				begun := time.Now()
+				time.Sleep(5 * time.Second)
+				cp.release(s, c, a)
+				cp.noteRelayFailureSeen(0, s, c, a, begun, true, h, false)
+			case w.cookie:
+				markedFarOff(cp, relayO)
+			default:
+				for _, relay := range []string{relayO, relayA, relayB} {
+					markedFarOff(cp, relay)
+				}
+			}
+			time.Sleep(3 * time.Second) // (past the relay's second behind a give-back)
+			cp.mu.Lock()
+			noCandidate := !cp.health.hasCandidate(cp.candidatesLocked(0))
+			marked := cp.health.rec[relayO] != nil && cp.health.rec[relayO].dead
+			got := cp.mintTargetLocked(0, 0)
+			cp.mu.Unlock()
+			if !noCandidate || marked != (w.state == "marked") {
+				t.Fatalf("the world is not the one named: slot 0's credential has no relay to dial %v, its relay marked %v", noCandidate, marked)
+			}
+			if got != w.want {
+				t.Errorf("the mint's target for the connection of slot 0: %d, want %d", got, w.want)
 			}
 		})
 	}
