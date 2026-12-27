@@ -236,6 +236,20 @@ func TestASlotBeyondTheListDoesNotHoldTheBootstrap(t *testing.T) {
 	if err != nil || slot == 3 || mints.Load() != 1 || addr != relayE {
 		t.Fatalf("get(0) with the only cached credential beyond the list: addr %q slot %d mints %d err %v — want a mint into a slot of the list, the list's first relay", addr, slot, mints.Load(), err)
 	}
+	// …nor where no entry of the list stands vacant: both filled, every seat out. (With a slot vacant the leave a
+	// vacant slot gives the park — healthParkLocked's `way`, 2026-12-27 — lets the mint through whatever is counted
+	// as blocked; here the count alone decides.)
+	for conn := 1; conn < 2*connsPerSlot; conn++ {
+		if _, _, _, err := cp.get(conn, false); err != nil {
+			t.Fatalf("conn %d of the list's twenty: %v", conn, err)
+		}
+	}
+	cp.mu.Lock()
+	park := cp.healthParkLocked()
+	cp.mu.Unlock()
+	if park != nil {
+		t.Fatalf("the list's two entries full, a credential beyond the list: the relay-health park holds (%v) — a slot switched off is not one whose relays are unreachable", park)
+	}
 	cp.mu.Lock()
 	defer cp.mu.Unlock()
 	if len(cp.health.rec) != 0 {

@@ -1040,6 +1040,22 @@ func (cp *credPool) noteMintLocked(slot int) bool {
 // the pause begins — and the call's OTHER relay, free, its credential in the
 // minter's hands, belongs in the slot beside it. Held for the whole pause that
 // connection waited two minutes for what the next hand-out brings at once.
+//
+// 🚫 …and beside a FRESH credential blocked by its marks the same, in cookie
+// mode — there the minter knows what VK has named, and the pool can ask
+// whether a mint brings a vacant slot anything else (vacantSlotLocked). A
+// relay marked before any allocation was made on it has no clock running: its
+// credential is not «waiting», it is fresh and blocked. Behind a Resume the
+// first mint keeps away from that relay, asks VK, is named the same pair and
+// lands it in its slot — the pause begins — and the call's other relay, free,
+// its credential in the minter's hands, stood beside it for the two minutes
+// (a review of decd3c7: the bootstrap up at the 120th second for the 10th —
+// from the commit that told the minter of marked relays). Under a FIXED list
+// the same question is put with the pause or without it: «a mint would name
+// the same relays» is true of the blocked slot's re-mint, not of the list's
+// next entry standing vacant — and while conn 0 is brought up alone no grower
+// fills that slot. In the other modes a mint is a new identity and a request
+// to VK whatever slot it is for: there the holds stand whole.
 func (cp *credPool) healthParkLocked() error {
 	now := cp.health.now()
 	_, _, nextDue := cp.peerRecoveryChoiceLocked(-1)
@@ -1060,27 +1076,32 @@ func (cp *credPool) healthParkLocked() error {
 			nextDue = due
 		}
 	}
-	if blocked == 0 {
-		if waiting == 0 || !now.Before(cp.deadMintUntil) {
-			return nil
-		}
+	inPause := now.Before(cp.deadMintUntil)
+	// way: a slot stands vacant for a mint that has something to bring there —
+	// the way out the holds below leave open. With none: a vacant slot the
+	// minter has nothing for but a relay under a mark — the mark's next re-try
+	// is a moment to wake at (the slot is vacant, so no credential's own
+	// re-try, above, names that relay).
+	way := func() bool {
 		worth, due := cp.vacantSlotLocked()
-		if worth {
-			return nil
-		}
-		// A vacant slot the minter has nothing for but a relay under a mark:
-		// the mark's next re-try is a moment to wake at — the slot is vacant,
-		// so no credential's own re-try (above) names that relay.
-		if !due.IsZero() && (nextDue.IsZero() || due.Before(nextDue)) {
+		if !worth && !due.IsZero() && (nextDue.IsZero() || due.Before(nextDue)) {
 			nextDue = due
 		}
+		return worth
+	}
+	if blocked == 0 && (waiting == 0 || !inPause || way()) {
+		return nil
 	}
 	if len(cp.override.servers) > 0 {
 		go cp.reresolveOverride("every relay of the list marked unreachable", true) // DNS may name another relay by now (#105)
 	}
+	fixedList := blocked > 0 && len(cp.override.servers) > 0 && !cp.override.hasVK()
+	if blocked > 0 && (inPause || fixedList) && cp.mode == credCacheModeCookie && way() {
+		return nil // (cookie mode alone: elsewhere a mint is a new identity and a request, whatever slot it is for)
+	}
 	var why string
 	switch {
-	case blocked > 0 && len(cp.override.servers) > 0 && !cp.override.hasVK():
+	case fixedList:
 		// A FIXED list: a mint would name the same relays. With `$vkurls` in
 		// it a fresh credential may come with other VK relays — a mint is the
 		// way out, as without an override (the cases below).
@@ -1108,13 +1129,11 @@ func (cp *credPool) healthParkLocked() error {
 func (cp *credPool) vacantSlotLocked() (worth bool, due time.Time) {
 	now := time.Now() // (the clock the mint pause and the fetch flag are written by)
 	for i := 0; i < min(cp.size, len(cp.pool)); i++ {
-		if cp.worthMintingLocked(i, now) {
+		is, at := cp.worthMintingLocked(i, now) // 🚫 one look a slot: its answer and its moment together
+		if is {
 			return true, time.Time{}
 		}
-		if !cp.vacantForMintLocked(i, now) {
-			continue
-		}
-		if _, at := cp.nothingToMintLocked(i); !at.IsZero() && (due.IsZero() || at.Before(due)) {
+		if !at.IsZero() && (due.IsZero() || at.Before(due)) {
 			due = at
 		}
 	}

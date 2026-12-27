@@ -2708,16 +2708,29 @@ func (cp *credPool) vacantForMintLocked(slot int, now time.Time) bool {
 // (healthParkLocked). While that pause runs — VK keeps naming relays the pool
 // cannot dial — a vacant slot the minter has nothing for is no target: every
 // call asked, every credential good, every relay named another slot's
-// (nothingToMintLocked). Its mint would ask every call again. Caller holds cp.mu.
-func (cp *credPool) worthMintingLocked(slot int, now time.Time) bool {
+// (nothingToMintLocked). Its mint would ask every call again.
+//
+// due: for a slot that stands vacant and is no target NOW, the moment that
+// changes by itself — a mark's re-try coming due on a relay the minter knows
+// that is free for it (zero: no such moment; and zero with any other answer).
+// 🚫 The answer and its moment come out of ONE look at the marks. Asked as two
+// questions — «a target?» here, then «from when?» of nothingToMintLocked once
+// more — a re-try that came due between the two looks was «not yet» to the
+// first and «nothing to wait for» to the second: the hand-out parked with no
+// wake armed for the moment that had just passed (a review of decd3c7; two
+// readings of a clock are two moments). Caller holds cp.mu.
+func (cp *credPool) worthMintingLocked(slot int, now time.Time) (worth bool, due time.Time) {
 	if !cp.vacantForMintLocked(slot, now) {
-		return false
+		return false, time.Time{}
 	}
 	if !cp.health.now().Before(cp.deadMintUntil) {
-		return true
+		return true, time.Time{}
 	}
-	nothing, _ := cp.nothingToMintLocked(slot)
-	return !nothing
+	nothing, due := cp.nothingToMintLocked(slot)
+	if !nothing {
+		return true, time.Time{}
+	}
+	return false, due
 }
 
 // mintTargetLocked is the slot a mint made for connIdx would go into NOW, -1
@@ -2744,7 +2757,7 @@ func (cp *credPool) mintTargetLocked(connIdx, ownSlot int) int {
 	now := time.Now()
 	target := -1
 	for _, slot := range candidatesOrdered() {
-		if cp.worthMintingLocked(slot, now) {
+		if worth, _ := cp.worthMintingLocked(slot, now); worth { // (the moment it would become one is the park's to arm: vacantSlotLocked)
 			target = slot
 			break
 		}
