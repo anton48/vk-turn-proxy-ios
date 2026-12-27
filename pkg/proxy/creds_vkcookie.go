@@ -130,7 +130,7 @@ func cookieFreeFor(slot int, held map[string]bool, assigned map[int]string, addr
 // no request to make that VK has not answered already: every call has been asked — by
 // the discovery or by a request for other relays, each notes the relays it is told of —
 // and its credential is one the pool hands out, and every relay they named is no use to
-// this slot (noUse: another slot's, or one the pool will not dial — what the pool
+// this slot (noUse: another slot's; marked: one the pool will not dial yet — what the pool
 // says) or reserved for another. Such a mint asks every call again, to be told what it was told (the dead-mint
 // pause's own premise: VK keeps naming the same relays — credPool.worthMintingLocked);
 // with calls that name ONE pair the slots beyond that pair stood vacant for good, and
@@ -138,12 +138,17 @@ func cookieFreeFor(slot int, held map[string]bool, assigned map[int]string, addr
 // minutes with three calls (a review of 6553133). False for a fixed entry's slot,
 // which wants a credential and no relay; false while a call is still to be asked, a
 // credential is due, or a relay known is free — a mint has something to go on.
+// waits: the relays known that ARE free for the slot and held back by a mark alone
+// (marked) — when the first of them may be tried again there is something to hand, and
+// nobody announces that moment but whoever asked here (credPool.healthParkLocked: the
+// slot stands vacant, so no credential's own re-try names it — a connection slept
+// to its own timer past a relay due half a minute earlier; a review of b7a5584).
 // 🚫 Never cookieMu: the knowledge published (cookieKnown), and cookieAssignMu for a
 // moment — the pool calls this under cp.mu.
-func cookieNothingToHand(slot int, override []string, noUse []string) bool {
+func cookieNothingToHand(slot int, override []string, noUse []string, marked []string) (nothing bool, waits []string) {
 	links, k := cookieLinks(), cookieKnown.Load()
 	if k == nil || len(links) == 0 {
-		return false
+		return false, nil
 	}
 	heldSet := make(map[string]bool, len(noUse))
 	for _, a := range noUse {
@@ -152,7 +157,7 @@ func cookieNothingToHand(slot int, override []string, noUse []string) bool {
 	if len(override) > 0 {
 		fixed, vkTail := (turnOverride{servers: override}).cookieShape()
 		if slot < len(fixed) || !vkTail {
-			return false
+			return false, nil
 		}
 		for _, a := range fixed {
 			heldSet[a] = true // a fixed entry is a fixed slot's, whoever VK hands it to
@@ -160,16 +165,20 @@ func cookieNothingToHand(slot int, override []string, noUse []string) bool {
 	}
 	for _, l := range links {
 		if !credsValid(k.calls[l]) {
-			return false
+			return false, nil
 		}
 	}
 	assigned := cookieAssigned()
 	for _, a := range k.relays {
-		if cookieFreeFor(slot, heldSet, assigned, a) {
-			return false
+		if !cookieFreeFor(slot, heldSet, assigned, a) {
+			continue
 		}
+		if !slices.Contains(marked, a) {
+			return false, nil
+		}
+		waits = append(waits, a)
 	}
-	return true
+	return true, waits
 }
 
 // cookieMintCall asks VK for one call's credential. A variable for the tests (set

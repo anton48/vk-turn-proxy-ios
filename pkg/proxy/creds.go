@@ -2710,7 +2710,14 @@ func (cp *credPool) vacantForMintLocked(slot int, now time.Time) bool {
 // call asked, every credential good, every relay named another slot's
 // (nothingToMintLocked). Its mint would ask every call again. Caller holds cp.mu.
 func (cp *credPool) worthMintingLocked(slot int, now time.Time) bool {
-	return cp.vacantForMintLocked(slot, now) && !(cp.health.now().Before(cp.deadMintUntil) && cp.nothingToMintLocked(slot))
+	if !cp.vacantForMintLocked(slot, now) {
+		return false
+	}
+	if !cp.health.now().Before(cp.deadMintUntil) {
+		return true
+	}
+	nothing, _ := cp.nothingToMintLocked(slot)
+	return !nothing
 }
 
 // mintTargetLocked is the slot a mint made for connIdx would go into NOW, -1
@@ -2760,6 +2767,13 @@ func (cp *credPool) mintTargetLocked(connIdx, ownSlot int) int {
 		// brings no better (mintMayHelpLocked).
 		unanswered := cp.unansweredRelaysLocked()
 		for _, slot := range candidatesOrdered() {
+			if cp.configuredOffLocked(slot) {
+				// Switched off by the list: it may still hold a credential,
+				// names no relay — «every relay it names is marked» was true of
+				// it — and its mint is refused as «unfilled» (a review of
+				// b7a5584: four slots filled, then a fixed list of two).
+				continue
+			}
 			e := cp.pool[slot]
 			blocked := e.creds != nil && !cp.health.hasCandidate(cp.candidatesLocked(slot)) && cp.mintBringsLocked(slot, unanswered) // every relay it names is marked: a fresh mint may bring others
 			benched := e.creds != nil && cp.mintMayHelpLocked(slot, cp.peekAddrLocked(slot, connIdx), now)

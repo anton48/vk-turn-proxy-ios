@@ -1060,8 +1060,20 @@ func (cp *credPool) healthParkLocked() error {
 			nextDue = due
 		}
 	}
-	if blocked == 0 && (waiting == 0 || !now.Before(cp.deadMintUntil) || cp.vacantSlotLocked()) {
-		return nil
+	if blocked == 0 {
+		if waiting == 0 || !now.Before(cp.deadMintUntil) {
+			return nil
+		}
+		worth, due := cp.vacantSlotLocked()
+		if worth {
+			return nil
+		}
+		// A vacant slot the minter has nothing for but a relay under a mark:
+		// the mark's next re-try is a moment to wake at — the slot is vacant,
+		// so no credential's own re-try (above) names that relay.
+		if !due.IsZero() && (nextDue.IsZero() || due.Before(nextDue)) {
+			nextDue = due
+		}
 	}
 	if len(cp.override.servers) > 0 {
 		go cp.reresolveOverride("every relay of the list marked unreachable", true) // DNS may name another relay by now (#105)
@@ -1090,16 +1102,23 @@ func (cp *credPool) healthParkLocked() error {
 }
 
 // vacantSlotLocked: some slot stands vacant for a mint that has something to
-// bring there (worthMintingLocked — the mint's own choice of a target). Caller
-// holds cp.mu.
-func (cp *credPool) vacantSlotLocked() bool {
+// bring there (worthMintingLocked — the mint's own choice of a target); with
+// none, `due` is the earliest moment a vacant slot will have one by a mark's
+// re-try coming due (zero: no such moment). Caller holds cp.mu.
+func (cp *credPool) vacantSlotLocked() (worth bool, due time.Time) {
 	now := time.Now() // (the clock the mint pause and the fetch flag are written by)
 	for i := 0; i < min(cp.size, len(cp.pool)); i++ {
 		if cp.worthMintingLocked(i, now) {
-			return true
+			return true, time.Time{}
+		}
+		if !cp.vacantForMintLocked(i, now) {
+			continue
+		}
+		if _, at := cp.nothingToMintLocked(i); !at.IsZero() && (due.IsZero() || at.Before(due)) {
+			due = at
 		}
 	}
-	return false
+	return false, due
 }
 
 // nothingToMintLocked: the minter has nothing to hand slot that the pool could
@@ -1109,21 +1128,50 @@ func (cp *credPool) vacantSlotLocked() bool {
 // those the slot would wait as the credential beside it does, and the mint
 // that hands it asks VK first, the relay being one to keep away from). In the
 // other modes a mint is a new identity and always a request: the cookie
-// minter has discovered nothing there, and says so. Caller holds cp.mu.
-func (cp *credPool) nothingToMintLocked(slot int) bool {
-	noUse := cp.heldRelaysExceptLocked(slot)
+// minter has discovered nothing there, and says so.
+//
+// due: when that changes by itself — the earliest re-try, or check of the
+// peer, of a marked relay the minter knows that is free for this slot (zero:
+// none). Caller holds cp.mu.
+func (cp *credPool) nothingToMintLocked(slot int) (nothing bool, due time.Time) {
+	marks := cp.markedNotDueLocked()
+	marked := make([]string, 0, len(marks))
+	for relay := range marks {
+		marked = append(marked, relay)
+	}
+	nothing, waits := cookieNothingToHand(slot, cp.override.servers, cp.heldRelaysExceptLocked(slot), marked)
+	for _, relay := range waits {
+		if at := marks[relay]; due.IsZero() || at.Before(due) {
+			due = at
+		}
+	}
+	return nothing, due
+}
+
+// markedNotDueLocked: the marked relays the pool will not dial NOW — no re-try
+// due on them (none yet, or one out), no check of the peer due — each with the
+// moment it may be tried again. One reading for what a vacant slot has no use
+// for (nothingToMintLocked) and what the minter is told to keep away from
+// (quarantinedRelays); with no claim taken on the re-try (dueCandidate,
+// peerRecoveryDueAt). 🚫 Not a marked relay whose re-try IS due: the pool wants
+// it dialled, and a minter told to keep away asks VK first. Caller holds cp.mu.
+func (cp *credPool) markedNotDueLocked() map[string]time.Time {
 	now := cp.health.now()
-	for relay, r := range cp.health.rec {
-		if r != nil && r.dead && !cp.health.isPeerFailed(relay) && !cp.health.hasCandidate([]string{relay}) {
-			noUse = append(noUse, relay)
-		}
-	}
+	marks := map[string]time.Time{}
 	for relay := range cp.health.peerFailed {
-		if cp.health.peerRecoveryDueAt(relay).After(now) { // (its recovery check not due yet)
-			noUse = append(noUse, relay)
+		if at := cp.health.peerRecoveryDueAt(relay); at.After(now) {
+			marks[relay] = at
 		}
 	}
-	return cookieNothingToHand(slot, cp.override.servers, noUse)
+	for relay, r := range cp.health.rec {
+		if r == nil || !r.dead || cp.health.isPeerFailed(relay) {
+			continue
+		}
+		if _, ok, at := cp.health.dueCandidate([]string{relay}); !ok {
+			marks[relay] = at
+		}
+	}
+	return marks
 }
 
 // fixedSlotLocked: slot is a FIXED entry's of an override list in cookie mode
@@ -1540,8 +1588,10 @@ func (cp *credPool) capLocked(slot int) int {
 	return cp.capOnLocked(cp.dialNowLocked(slot))
 }
 
-// quarantinedRelays: the relays whose quota clock is running (cookie mode) —
-// what the minter's discovery is told to prefer others over. Not under cp.mu.
+// quarantinedRelays: the relays the minter is told to keep away from (cookie
+// mode) — those whose quota clock is running, those left unanswered, and those
+// that are MARKED: another relay is preferred, and with none VK is asked
+// again. Not under cp.mu.
 func (cp *credPool) quarantinedRelays() []string {
 	if cp == nil {
 		return nil
@@ -1579,6 +1629,19 @@ func (cp *credPool) quarantinedRelays() []string {
 	// handed its silent relays out of the cache for ever, nothing ever
 	// answered, and nobody came back (measured: not in forty minutes).
 	out = append(out, cp.unansweredRelaysLocked()...) // (one under its clock as well is named twice: the minter reads a set)
+	// …and a MARKED relay, whether its clock runs or not. A slot whose every
+	// relay is marked is minted for anew because a fresh mint may name others
+	// (mintTargetLocked's second pass) — and a mint not told of the mark hands
+	// the same relay out of the cache, with no request: a mint a second, VK
+	// never asked, for as long as no clock happened to run on that relay, with
+	// VK ready to name another pair (a review of b7a5584: 1 800 mints in thirty
+	// minutes, no seat). Told, the minter hands another relay it knows, and
+	// once it knows none asks VK — at its floor; an answer that names the same
+	// relays begins the dead-mint pause, which is what bounds the asking.
+	// (Not one whose re-try is due: markedNotDueLocked.)
+	for relay := range cp.markedNotDueLocked() {
+		out = append(out, relay)
+	}
 	sort.Strings(out)
 	return out
 }
