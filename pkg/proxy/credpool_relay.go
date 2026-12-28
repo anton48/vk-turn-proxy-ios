@@ -1681,6 +1681,20 @@ func (cp *credPool) quarantinedRelays() []string {
 	}
 	cp.mu.Lock()
 	defer cp.mu.Unlock()
+	return cp.quarantinedRelaysLocked()
+}
+
+// readyToMintLocked: the minter has, for slot, a relay a connection can dial
+// NOW (cookie mode; cookieHasRelayFor) — one it knows, free for that slot, and
+// none of those it is told to keep away from. What a mint's target prefers
+// while the dead-mint pause runs (mintTargetLocked). Never a fixed entry's
+// slot: its relay is the list's, whatever VK has named. Caller holds cp.mu.
+func (cp *credPool) readyToMintLocked(slot int) bool {
+	return cookieHasRelayFor(slot, cp.override.servers, cp.heldRelaysExceptLocked(slot), cp.quarantinedRelaysLocked())
+}
+
+// quarantinedRelaysLocked is quarantinedRelays for a caller that holds cp.mu.
+func (cp *credPool) quarantinedRelaysLocked() []string {
 	// A relay's clock runs behind a lease that ended there OR behind a 486 that
 	// benched it (tcphold.go) — a relay that refused its FIRST allocation has
 	// the bench and no lease that ever ended: both sets of keys are asked.

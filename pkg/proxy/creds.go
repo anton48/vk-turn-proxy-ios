@@ -2756,8 +2756,30 @@ func (cp *credPool) mintTargetLocked(connIdx, ownSlot int) int {
 
 	now := time.Now()
 	target := -1
+	// The first slot in the connection's order that is worth a mint — and,
+	// while the dead-mint pause runs, a later one for which the minter has a
+	// relay a connection can dial NOW, if there is one (readyToMintLocked).
+	// 🚫 «Worth» is wider than that: a slot whose relay is due by its mark and
+	// still under its quota clock is worth a mint, and the mint asks VK first
+	// and lands it to wait. Standing first in the order it was the target
+	// with the slot beside it ready — the pool emptied inside the pause, woken
+	// at the right moment, the 36th second: a request for nothing, the
+	// bootstrap's one early attempt spent, and the relay that could be dialled
+	// handed at the 60th (the user's reading of the tables, a day behind
+	// 338927e). With none ready the first choice stands: its mint is what may
+	// bring another pair from VK.
+	prefer := cp.mode == credCacheModeCookie && cp.health.now().Before(cp.deadMintUntil)
 	for _, slot := range candidatesOrdered() {
-		if worth, _ := cp.worthMintingLocked(slot, now); worth { // (the moment it would become one is the park's to arm: vacantSlotLocked)
+		if worth, _ := cp.worthMintingLocked(slot, now); !worth { // (the moment it would become one is the park's to arm: vacantSlotLocked)
+			continue
+		}
+		if target == -1 {
+			target = slot
+		}
+		if !prefer {
+			break
+		}
+		if cp.readyToMintLocked(slot) {
 			target = slot
 			break
 		}

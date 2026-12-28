@@ -146,9 +146,33 @@ func cookieFreeFor(slot int, held map[string]bool, assigned map[int]string, addr
 // 🚫 Never cookieMu: the knowledge published (cookieKnown), and cookieAssignMu for a
 // moment — the pool calls this under cp.mu.
 func cookieNothingToHand(slot int, override []string, noUse []string, marked []string) (nothing bool, waits []string) {
-	links, k := cookieLinks(), cookieKnown.Load()
-	if k == nil || len(links) == 0 {
+	links, k, free, ok := cookieFreeRelaysFor(slot, override, noUse)
+	if !ok {
 		return false, nil
+	}
+	for _, l := range links {
+		if !credsValid(k.calls[l]) {
+			return false, nil
+		}
+	}
+	for _, a := range free {
+		if !slices.Contains(marked, a) {
+			return false, nil
+		}
+		waits = append(waits, a)
+	}
+	return true, waits
+}
+
+// cookieFreeRelaysFor: the relays the minter knows that are FREE for slot, one of VK's — no other slot's (noUse), reserved
+// for no other in this process, no fixed entry of the list (a fixed entry is a fixed slot's, whoever VK hands it to) — with
+// the calls and the knowledge they were read from, out of ONE look. ok false: nothing is known yet, or the slot is a fixed
+// entry's, or stands under a fixed list. ONE answer for «has the minter nothing to hand this slot» (cookieNothingToHand)
+// and «has it a relay to dial for this slot now» (cookieHasRelayFor). 🚫 Never cookieMu.
+func cookieFreeRelaysFor(slot int, override []string, noUse []string) (links []string, k *cookieKnowledge, free []string, ok bool) {
+	links, k = cookieLinks(), cookieKnown.Load()
+	if k == nil || len(links) == 0 {
+		return nil, nil, nil, false
 	}
 	heldSet := make(map[string]bool, len(noUse))
 	for _, a := range noUse {
@@ -157,28 +181,35 @@ func cookieNothingToHand(slot int, override []string, noUse []string, marked []s
 	if len(override) > 0 {
 		fixed, vkTail := (turnOverride{servers: override}).cookieShape()
 		if slot < len(fixed) || !vkTail {
-			return false, nil
+			return nil, nil, nil, false
 		}
 		for _, a := range fixed {
 			heldSet[a] = true // a fixed entry is a fixed slot's, whoever VK hands it to
 		}
 	}
-	for _, l := range links {
-		if !credsValid(k.calls[l]) {
-			return false, nil
-		}
-	}
 	assigned := cookieAssigned()
 	for _, a := range k.relays {
-		if !cookieFreeFor(slot, heldSet, assigned, a) {
-			continue
+		if cookieFreeFor(slot, heldSet, assigned, a) {
+			free = append(free, a)
 		}
-		if !slices.Contains(marked, a) {
-			return false, nil
-		}
-		waits = append(waits, a)
 	}
-	return true, waits
+	return links, k, free, true
+}
+
+// cookieHasRelayFor: the minter knows a relay that a mint for slot — one of VK's — would hand and a connection could
+// dial NOW: free for the slot (cookieFreeRelaysFor) and none of those the pool tells it to keep away from (avoid: under
+// its quota clock, left unanswered, marked with no re-try due — credPool.quarantinedRelays). Narrower than «something to
+// hand» (cookieNothingToHand's other side): a relay under its clock is something to hand — and what the mint then does
+// is ask VK first, and land it to wait. The credential's term is not asked: a mint that renews one brings that relay
+// all the same. 🚫 Never cookieMu — the pool calls this under cp.mu.
+func cookieHasRelayFor(slot int, override []string, noUse []string, avoid []string) bool {
+	_, _, free, _ := cookieFreeRelaysFor(slot, override, noUse)
+	for _, a := range free {
+		if !slices.Contains(avoid, a) {
+			return true
+		}
+	}
+	return false
 }
 
 // cookieMintCall asks VK for one call's credential. A variable for the tests (set
