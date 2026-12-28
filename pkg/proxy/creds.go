@@ -2726,7 +2726,7 @@ func (cp *credPool) worthMintingLocked(slot int, now time.Time) (worth bool, due
 	if !cp.health.now().Before(cp.deadMintUntil) {
 		return true, time.Time{}
 	}
-	nothing, due := cp.nothingToMintLocked(slot)
+	nothing, due, _ := cp.nothingToMintLocked(slot)
 	if !nothing {
 		return true, time.Time{}
 	}

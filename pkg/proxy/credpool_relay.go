@@ -1089,7 +1089,25 @@ func (cp *credPool) healthParkLocked() error {
 		}
 		return worth
 	}
-	if blocked == 0 && (waiting == 0 || !inPause || way()) {
+	if blocked == 0 && waiting == 0 {
+		// No credential stands in a slot for the pause to hold a hand-out
+		// beside — the pool emptied by a Resume INSIDE the pause, the minter's
+		// cache as it was. The hand-out goes on, and finds no target: while
+		// the pause runs a vacant slot the minter has nothing for is none
+		// (worthMintingLocked). It parks on «no slot», whose wake knows a
+		// relay's clock and a failed mint's pause, not this: nobody was woken
+		// when a mark's re-try gave a vacant slot a relay to dial — the
+		// bootstrap up at the 60th second, by its own timer, for the 31st (a
+		// review of 6a16db2) — nor at the pause's end, whose own wake, armed
+		// where the pause began, is gone with the first earlier one (the pool
+		// keeps ONE moment). Armed here; no park of this function's — the
+		// search for a seat goes on as it did.
+		if inPause {
+			cp.armHealthWakeLocked(cp.vacantSeatMomentLocked())
+		}
+		return nil
+	}
+	if blocked == 0 && (!inPause || way()) {
 		return nil
 	}
 	if len(cp.override.servers) > 0 {
@@ -1140,6 +1158,40 @@ func (cp *credPool) vacantSlotLocked() (worth bool, due time.Time) {
 	return false, due
 }
 
+// vacantSeatMomentLocked: inside the dead-mint pause, the first moment a slot
+// that stands vacant and is no mint's target (worthMintingLocked) will have a
+// relay a connection can DIAL — a marked relay the minter knows, free for that
+// slot, its re-try (or the peer's check) due and its quota clock out — and the
+// pause's end at the latest, where every such slot is a target again. Zero:
+// none stands so, or one is a target now (the hand-out that goes on takes it).
+// ONE look a slot: the answer and the moments together. 🚫 Not the mark's
+// moment alone, which is what the park beside a credential arms (way): due by
+// its mark, a relay whose seats may still be held is one the minter keeps away
+// from — woken then, the bootstrap spent its one early attempt on a mint that
+// asked VK and landed that relay to wait, and came up at its next scheduled
+// attempt, later than with no wake at all (the table of the same review:
+// eighteen worlds, 60 s for 36). Caller holds cp.mu.
+func (cp *credPool) vacantSeatMomentLocked() time.Time {
+	now := time.Now() // (the clock the mint pause and the fetch flag are written by)
+	var at time.Time
+	for i := 0; i < min(cp.size, len(cp.pool)); i++ {
+		if !cp.vacantForMintLocked(i, now) {
+			continue
+		}
+		nothing, _, seat := cp.nothingToMintLocked(i)
+		if !nothing {
+			return time.Time{}
+		}
+		if seat.IsZero() || cp.deadMintUntil.Before(seat) {
+			seat = cp.deadMintUntil
+		}
+		if at.IsZero() || seat.Before(at) {
+			at = seat
+		}
+	}
+	return at
+}
+
 // nothingToMintLocked: the minter has nothing to hand slot that the pool could
 // dial, and no request to make that VK has not answered (cookie mode:
 // cookieNothingToHand, told the relays that are no use to this slot — the
@@ -1151,8 +1203,10 @@ func (cp *credPool) vacantSlotLocked() (worth bool, due time.Time) {
 //
 // due: when that changes by itself — the earliest re-try, or check of the
 // peer, of a marked relay the minter knows that is free for this slot (zero:
-// none). Caller holds cp.mu.
-func (cp *credPool) nothingToMintLocked(slot int) (nothing bool, due time.Time) {
+// none). seat: the earliest moment one of those relays can be DIALLED — its
+// mark's moment, and not before its quota clock, or a refusal's bar, is out
+// (zero: none). Caller holds cp.mu.
+func (cp *credPool) nothingToMintLocked(slot int) (nothing bool, due, seat time.Time) {
 	marks := cp.markedNotDueLocked()
 	marked := make([]string, 0, len(marks))
 	for relay := range marks {
@@ -1160,11 +1214,21 @@ func (cp *credPool) nothingToMintLocked(slot int) (nothing bool, due time.Time) 
 	}
 	nothing, waits := cookieNothingToHand(slot, cp.override.servers, cp.heldRelaysExceptLocked(slot), marked)
 	for _, relay := range waits {
-		if at := marks[relay]; due.IsZero() || at.Before(due) {
+		at := marks[relay]
+		if due.IsZero() || at.Before(due) {
 			due = at
 		}
+		if until := cp.relayQuarantineUntilLocked(relay); until.After(at) {
+			at = until
+		}
+		if until := cp.relayBarLocked(relay); until.After(at) {
+			at = until
+		}
+		if seat.IsZero() || at.Before(seat) {
+			seat = at
+		}
 	}
-	return nothing, due
+	return nothing, due, seat
 }
 
 // markedNotDueLocked: the marked relays the pool will not dial NOW — no re-try

@@ -2631,6 +2631,11 @@ func TestTheDeadMintPauseLeavesAVacantSlotBesideAFreshCredentialBlockedByItsMark
 		{"the other relay marked too, far off", false, "marked"},
 		{"the other relay marked, its re-try half a minute off", false, "due"},
 		{"the peer's mark; the other relay marked, its re-try half a minute off", true, "due"},
+		// LEFT as pushed, on purpose (2026-12-27): beside a credential the park arms the MARK's moment, though the relay
+		// stands under its quota clock still. The mint woken for then asks VK — a seat at once where VK names a new pair,
+		// a request for nothing where it names the same (the tables of a review of 6a16db2: put off to the clock's end,
+		// 436 worlds up sooner and 128 later). Only the empty pool's wake waits for the clock (vacantSeatMomentLocked).
+		{"the other relay marked, its re-try half a minute off, and under its quota clock", false, "due, clocked"},
 	} {
 		inFakeTime(t, w.name, func(t *testing.T) {
 			cp, asked, fetched := pausePool(t, 1, turnOverride{}, func(int) []string { return []string{relayA, relayB} })
@@ -2639,7 +2644,15 @@ func TestTheDeadMintPauseLeavesAVacantSlotBesideAFreshCredentialBlockedByItsMark
 					t.Fatalf("slot %d was not filled", s)
 				}
 			}
-			time.Sleep(32 * time.Second) // (past the minter's floor; no allocation is ever made on the first relay)
+			time.Sleep(32 * time.Second)    // (past the minter's floor; no allocation is ever made on the first relay)
+			if w.beside == "due, clocked" { // a session of ours on the other relay, ended at the Resume
+				addr, creds, slot, hand, err := cp.handOut(connsPerSlot, false)
+				if err != nil || addr != relayB {
+					t.Fatalf("the other relay's session: on it %v, %v", addr == relayB, err)
+				}
+				cp.noteAllocatedAt(slot, creds, addr, time.Now(), hand)
+				cp.release(slot, creds, addr)
+			}
 			cp.mu.Lock()
 			now := cp.health.now()
 			if w.peer {
@@ -2650,7 +2663,7 @@ func TestTheDeadMintPauseLeavesAVacantSlotBesideAFreshCredentialBlockedByItsMark
 			switch w.beside {
 			case "marked":
 				cp.health.rec[relayB] = &relayRecord{dead: true, deadSince: now, retried: now, retries: 6}
-			case "due":
+			case "due", "due, clocked":
 				cp.health.rec[relayB] = &relayRecord{dead: true, deadSince: now.Add(-time.Hour), retried: now.Add(31*time.Second - probeBackoff(0))}
 			}
 			cp.mu.Unlock()
@@ -2688,7 +2701,7 @@ func TestTheDeadMintPauseLeavesAVacantSlotBesideAFreshCredentialBlockedByItsMark
 				if !errors.As(err, &park) || len(*fetched) != 0 || *asked != 0 {
 					t.Errorf("with nothing for the vacant slot: %v, %d mint(s), VK asked %d — want a park, no mint, no request", err, len(*fetched), *asked)
 				}
-			case "due":
+			case "due", "due, clocked":
 				if !errors.As(err, &park) {
 					t.Fatalf("before the re-try is due: %v, want a park", err)
 				}
@@ -2699,6 +2712,9 @@ func TestTheDeadMintPauseLeavesAVacantSlotBesideAFreshCredentialBlockedByItsMark
 				}
 				if at := time.Since(begun).Round(time.Second); at != 31*time.Second {
 					t.Errorf("woken %v behind the Resume, want 31s — the moment the other relay may be tried again", at)
+				}
+				if w.beside == "due, clocked" {
+					return // (what the hand-out then does is the minter's: the relay is one to keep away from)
 				}
 				if addr, _, _, _, err := cp.handOut(0, false); err != nil || addr != relayB || *asked != 0 {
 					t.Errorf("woken: %v, on the other relay %v, VK asked %d", err, addr == relayB, *asked)
@@ -2911,5 +2927,187 @@ func TestAParkBesideAVacantSlotArmsTheReTrysMomentWhicheverLookItComesDueBehind(
 		if parked == 0 || free == 0 {
 			t.Errorf("peer %v: %d park(s) and %d way(s) out over the sweep — it must straddle the look", peer, parked, free)
 		}
+	}
+}
+
+// A Resume INSIDE the dead-mint pause leaves the pool empty and the minter's cache as it was: no credential stands in a
+// slot for the pause to hold a hand-out beside, the hand-out goes on and finds no target — a vacant slot the minter has
+// nothing for is none while the pause runs — and parks on «no slot», whose wake knows a relay's clock and a failed
+// mint's pause. Nobody was woken when a mark's re-try gave a vacant slot its relay, nor at the pause's end (a review
+// of 6a16db2: both relays marked, their re-tries 31 and 36 s off — the bootstrap up at the 60th second, by its own
+// timer). Each row has an earlier wake of the pool's fire first: the one timer holds one moment, and the wake armed
+// where the pause began is gone by then. The moment is the first at which a relay can be DIALLED: one due by its mark
+// and still under its quota clock, or a refusal's bar, is passed over — woken for it, the bootstrap spent its one early
+// attempt on a mint that asked VK and landed that relay to wait (the table of the same review).
+func TestAPoolEmptiedInsideTheDeadMintPauseIsWokenAtAMarksReTryAndAtThePausesEnd(t *testing.T) {
+	for _, w := range []struct {
+		name  string
+		peer  bool          // the relay due first is marked by the peer
+		due   time.Duration // …and may be tried again that long behind the Resume (0: both marks half an hour off)
+		held  string        // the relay due first: "" · "clock" (a session of ours ended on it at the Resume) · "bar" (a quota refusal's cooldown stands on it)
+		three bool          // the call names a third relay, no slot's own and free for either: marked, due twenty seconds behind the first
+	}{
+		{"a re-try due 31 s behind the Resume", false, 31 * time.Second, "", false},
+		{"the peer's check due 31 s behind the Resume", true, 31 * time.Second, "", false},
+		{"both marks far off: the pause's end", false, 0, "", false},
+		{"the relay due first under its quota clock: the other's moment", false, 31 * time.Second, "clock", false},
+		{"the relay due first under a quota refusal's bar: the other's moment", false, 31 * time.Second, "bar", false},
+		{"a call naming three relays: the earliest of a slot's", false, 31 * time.Second, "", true},
+	} {
+		inFakeTime(t, w.name, func(t *testing.T) {
+			named := []string{relayA, relayB}
+			if w.three {
+				named = append(named, relayC)
+			}
+			cp, asked, _ := pausePool(t, 1, turnOverride{}, func(int) []string { return named })
+			for s := 0; s < 2; s++ {
+				if !cp.tryFill(s, false, 0) {
+					t.Fatalf("slot %d was not filled", s)
+				}
+			}
+			time.Sleep(32 * time.Second) // (past the minter's floor)
+			var endSession func()
+			if w.held == "clock" { // a session of ours on the second relay, ended at the Resume: its quota clock runs from there
+				addr, creds, slot, hand, err := cp.handOut(connsPerSlot, false)
+				if err != nil || addr != relayB {
+					t.Fatalf("the second relay's session: on it %v, %v", addr == relayB, err)
+				}
+				cp.noteAllocatedAt(slot, creds, addr, time.Now(), hand)
+				endSession = func() { cp.release(slot, creds, addr) }
+			}
+			for _, relay := range named {
+				markedFarOff(cp, relay)
+			}
+			*asked = 0
+			if _, _, _, _, err := cp.handOut(0, false); err == nil { // its re-mint asks VK, is named the same pair: the pause begins
+				t.Fatalf("with both relays marked a hand-out seated")
+			}
+			cp.mu.Lock()
+			pauseEnd := cp.deadMintUntil
+			paused := cp.health.now().Before(pauseEnd)
+			cp.mu.Unlock()
+			if *asked != 1 || !paused {
+				t.Fatalf("before the Resume: VK asked %d (want 1), the pause running %v", *asked, paused)
+			}
+			time.Sleep(2 * time.Second)
+			if endSession != nil {
+				endSession()
+			}
+			cp.invalidate() // a Resume inside the pause: the pool empty
+			begun := time.Now()
+			cp.mu.Lock()
+			if w.held == "bar" {
+				if cp.quotaUntil == nil {
+					cp.quotaUntil = map[string]time.Time{}
+				}
+				cp.quotaUntil[relayB] = begun.Add(3 * time.Minute)
+			}
+			if w.three {
+				cp.health.rec[relayC] = &relayRecord{dead: true, deadSince: begun.Add(-time.Hour), retried: begun.Add(w.due + 20*time.Second - probeBackoff(0))}
+			}
+			if w.due > 0 {
+				if w.peer {
+					delete(cp.health.rec, relayB)
+					cp.health.peerFailed[relayB] = peerRelayMark{next: begun.Add(w.due)}
+				} else {
+					cp.health.rec[relayB] = &relayRecord{dead: true, deadSince: begun.Add(-time.Hour), retried: begun.Add(w.due - probeBackoff(0))}
+				}
+				cp.health.rec[relayA] = &relayRecord{dead: true, deadSince: begun.Add(-time.Hour), retried: begun.Add(w.due + 5*time.Second - probeBackoff(0))}
+			}
+			cp.armHealthWakeLocked(begun.Add(time.Second)) // an earlier end of something else: it fires, and the record comes down
+			cp.mu.Unlock()
+			time.Sleep(2 * time.Second)
+			*asked = 0
+			_, _, _, _, err := cp.handOut(0, false)
+			var park *poolParkError
+			if !errors.As(err, &park) || *asked != 0 {
+				t.Fatalf("the pool empty inside the pause: %v, VK asked %d — want a park and no request", err, *asked)
+			}
+			select {
+			case <-park.wake:
+			case <-time.After(10 * time.Minute):
+				t.Fatalf("never woken")
+			}
+			at := time.Since(begun).Round(time.Second)
+			if w.due == 0 {
+				if want := pauseEnd.Sub(begun).Round(time.Second); at != want {
+					t.Errorf("woken %v behind the Resume, want %v — the pause's end", at, want)
+				}
+				return
+			}
+			want, on := w.due, relayB
+			if w.held != "" { // the relay due first cannot be dialled yet: the other's moment, five seconds on
+				want, on = w.due+5*time.Second, relayA
+			}
+			if at != want {
+				t.Errorf("woken %v behind the Resume, want %v — the first moment a relay can be dialled again", at, want)
+			}
+			if addr, _, _, _, err := cp.handOut(0, false); err != nil || addr != on || *asked != 0 {
+				t.Errorf("woken: %v, on the relay that can be dialled %v, VK asked %d", err, addr == on, *asked)
+			}
+		})
+	}
+}
+
+// The same through the real bootstrap (startConnections): a Resume inside the pause, both relays marked, their re-tries
+// 31 and 36 s off — conn 0 is up on the first of them at its moment, VK not asked. It was up at the 60th second, on the
+// other one, by the wait's own timer (a review of 6a16db2).
+func TestAStartInsideTheDeadMintPauseComesUpAtAMarksReTry(t *testing.T) {
+	for _, peer := range []bool{false, true} {
+		inFakeTime(t, fmt.Sprintf("the relay due first marked by the peer %v", peer), func(t *testing.T) {
+			cp, asked, _ := pausePool(t, 1, turnOverride{}, func(int) []string { return []string{relayA, relayB} })
+			for s := 0; s < 2; s++ {
+				if !cp.tryFill(s, false, 0) {
+					t.Fatalf("slot %d was not filled", s)
+				}
+			}
+			time.Sleep(32 * time.Second)
+			markedFarOff(cp, relayA)
+			markedFarOff(cp, relayB)
+			if _, _, _, _, err := cp.handOut(0, false); err == nil { // the pause begins
+				t.Fatalf("with both relays marked a hand-out seated")
+			}
+			time.Sleep(2 * time.Second)
+			cp.invalidate() // a Resume inside the pause
+			start := time.Now()
+			cp.mu.Lock()
+			if peer {
+				delete(cp.health.rec, relayB)
+				cp.health.peerFailed[relayB] = peerRelayMark{next: start.Add(31 * time.Second)}
+			} else {
+				cp.health.rec[relayB] = &relayRecord{dead: true, deadSince: start.Add(-time.Hour), retried: start.Add(31*time.Second - probeBackoff(0))}
+			}
+			cp.health.rec[relayA] = &relayRecord{dead: true, deadSince: start.Add(-time.Hour), retried: start.Add(36*time.Second - probeBackoff(0))}
+			cp.mu.Unlock()
+			*asked = 0
+			ctx, cancel := context.WithCancel(context.Background())
+			var on string
+			seen, done := bootstrapUnderTest(cp, ctx, func(p *Proxy) error {
+				a, _, _, _, err := p.resolveTURNAddr(context.Background(), 0, false)
+				if err == nil {
+					on = a
+				}
+				return err
+			})
+			up, gaveUp := time.Duration(-1), false
+			for time.Since(start) < 5*time.Minute && up < 0 && !gaveUp {
+				time.Sleep(100 * time.Millisecond)
+				if c := seen(); len(c) > 0 && c[len(c)-1].err == nil {
+					up = c[len(c)-1].at.Sub(start).Round(time.Second)
+				}
+				select {
+				case <-done:
+					gaveUp = true
+				default:
+				}
+			}
+			cancel()
+			if !gaveUp {
+				<-done
+			}
+			if gaveUp || up != 31*time.Second || on != relayB || *asked != 0 {
+				t.Errorf("the start: given up %v, conn 0 up at %v on the relay due first %v, VK asked %d — want it up there at 31s with no request", gaveUp, up, on == relayB, *asked)
+			}
+		})
 	}
 }
