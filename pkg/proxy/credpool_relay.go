@@ -1069,8 +1069,15 @@ func (cp *credPool) noteMintLocked(slot int) bool {
 // small worlds: 248 of 30 784 at the 60th second for the 36th or the 38th —
 // each beside VK naming the same pair again, which is the pause's premise).
 // The price, measured and chosen (the user's word): where VK WOULD have named
-// another pair to that request, the start waits for the re-try or the pause's
-// end instead — 288 worlds later, most by five or six seconds.
+// another pair to that request, the start waits for the re-try instead — 192
+// worlds later, by five or six seconds.
+//
+// 🚫 …and only while something DOES come due before the pause's end. With
+// nothing due inside it — the blocked relay's re-try half an hour off, every
+// other relay under a clock that outlasts the pause — the hold protected no
+// attempt and cost the whole pause: 80 worlds up at the 118th second for the
+// 30th, each with VK naming another pair to the request of the 30th. There a
+// slot worth a mint is let through, as before the hold.
 //
 // The rows, by the two counts (fresh and blocked · waiting on a clock, every
 // relay marked):
@@ -1083,11 +1090,13 @@ func (cp *credPool) noteMintLocked(slot int) bool {
 //	       at the earliest of the credentials' re-tries, a mark's re-try that
 //	       makes a vacant slot worth one, the pause's end.
 //	>0, *  under a fixed list, or inside the pause: no park while a vacant
-//	       slot is READY (cookie mode; in the others none is); else parked,
-//	       woken at the earliest of the credentials' re-tries, the moment a
-//	       vacant slot will be ready, the pause's end (a fixed list outside
-//	       the pause has none). Outside the pause with no fixed list: no park,
-//	       a mint is the way.
+//	       slot is READY (cookie mode; in the others none is) — nor, inside
+//	       the pause in cookie mode, while one is WORTH a mint and nothing
+//	       comes due before the pause's end; else parked, woken at the
+//	       earliest of the credentials' re-tries, the moment a vacant slot
+//	       will be ready (or worth a mint, where that is the question), the
+//	       pause's end (a fixed list outside the pause has none). Outside the
+//	       pause with no fixed list: no park, a mint is the way.
 //
 // 🚫 The two rows ask different questions on purpose. Beside a WAITING
 // credential «ready» was measured too and is worse: 282 worlds later and 22
@@ -1157,6 +1166,16 @@ func (cp *credPool) healthParkLocked() error {
 		}
 		if !at.IsZero() && (nextDue.IsZero() || at.Before(nextDue)) {
 			nextDue = at
+		}
+		// …unless NOTHING comes due before the pause's end — no credential's
+		// re-try, no moment a vacant slot will be ready: then a mint spoils
+		// nothing by going first, and a slot worth one is let through as it
+		// was (way; with none, its mark's re-try is the moment to wake at).
+		// (Under a fixed list outside the pause the question has no «yes»: a
+		// slot worth a mint there is a fixed entry's, and ready. And nextDue is
+		// a moment: a credential stands blocked by a mark, and a mark has one.)
+		if cp.mode == credCacheModeCookie && !nextDue.Before(cp.deadMintUntil) && way() {
+			return nil // (cookie mode alone: elsewhere every vacant slot is «worth» a mint — a new identity and a request)
 		}
 	}
 	var why string
