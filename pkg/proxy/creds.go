@@ -2779,7 +2779,7 @@ func (cp *credPool) mintTargetLocked(connIdx, ownSlot int) int {
 		if !prefer {
 			break
 		}
-		if cp.readyToMintLocked(slot) {
+		if ready, _ := cp.readyToMintLocked(slot); ready { // (the moment it would be is the park's to arm: readyVacantLocked)
 			target = slot
 			break
 		}

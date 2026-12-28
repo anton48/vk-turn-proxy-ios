@@ -1056,6 +1056,42 @@ func (cp *credPool) noteMintLocked(slot int) bool {
 // next entry standing vacant — and while conn 0 is brought up alone no grower
 // fills that slot. In the other modes a mint is a new identity and a request
 // to VK whatever slot it is for: there the holds stand whole.
+//
+// 🚫 …but beside a BLOCKED credential the vacant slot must be READY, not merely
+// worth a mint (readyVacantLocked): a fixed entry's, or one of VK's for which
+// the minter has a relay a connection can dial NOW. «Worth» is wider — a call
+// still to ask, a credential due, a relay due by its mark and still under its
+// quota clock — and the mint let through for such a slot asks VK first, inside
+// the pause that the same answer began, and lands that relay to wait. The
+// bootstrap makes ONE attempt ahead of its schedule an interval: spent on that
+// mint, it was gone when the blocked relay's own re-try came due six seconds
+// later, and the start came up at its next scheduled attempt (the tables of
+// small worlds: 248 of 30 784 at the 60th second for the 36th or the 38th —
+// each beside VK naming the same pair again, which is the pause's premise).
+// The price, measured and chosen (the user's word): where VK WOULD have named
+// another pair to that request, the start waits for the re-try or the pause's
+// end instead — 288 worlds later, most by five or six seconds.
+//
+// The rows, by the two counts (fresh and blocked · waiting on a clock, every
+// relay marked):
+//
+//	0, 0   nobody is parked here. Inside the pause the wake is armed for the
+//	       first moment a vacant slot has a relay to dial, the pause's end at
+//	       the latest (vacantSeatMomentLocked).
+//	0, >0  outside the pause: no park, a mint is the way. Inside: no park while
+//	       a vacant slot is WORTH a mint (vacantSlotLocked); else parked, woken
+//	       at the earliest of the credentials' re-tries, a mark's re-try that
+//	       makes a vacant slot worth one, the pause's end.
+//	>0, *  under a fixed list, or inside the pause: no park while a vacant
+//	       slot is READY (cookie mode; in the others none is); else parked,
+//	       woken at the earliest of the credentials' re-tries, the moment a
+//	       vacant slot will be ready, the pause's end (a fixed list outside
+//	       the pause has none). Outside the pause with no fixed list: no park,
+//	       a mint is the way.
+//
+// 🚫 The two rows ask different questions on purpose. Beside a WAITING
+// credential «ready» was measured too and is worse: 282 worlds later and 22
+// sooner by the bootstrap, later than the tree before any of these leaves.
 func (cp *credPool) healthParkLocked() error {
 	now := cp.health.now()
 	_, _, nextDue := cp.peerRecoveryChoiceLocked(-1)
@@ -1114,8 +1150,14 @@ func (cp *credPool) healthParkLocked() error {
 		go cp.reresolveOverride("every relay of the list marked unreachable", true) // DNS may name another relay by now (#105)
 	}
 	fixedList := blocked > 0 && len(cp.override.servers) > 0 && !cp.override.hasVK()
-	if blocked > 0 && (inPause || fixedList) && cp.mode == credCacheModeCookie && way() {
-		return nil // (cookie mode alone: elsewhere a mint is a new identity and a request, whatever slot it is for)
+	if blocked > 0 && (inPause || fixedList) { // (cookie mode's alone: elsewhere no slot is ready — readyVacantLocked)
+		ready, at := cp.readyVacantLocked()
+		if ready {
+			return nil
+		}
+		if !at.IsZero() && (nextDue.IsZero() || at.Before(nextDue)) {
+			nextDue = at
+		}
 	}
 	var why string
 	switch {
@@ -1158,6 +1200,41 @@ func (cp *credPool) vacantSlotLocked() (worth bool, due time.Time) {
 	return false, due
 }
 
+// readyVacantLocked: some slot stands vacant for a mint that needs no new word
+// of VK's to bring it a relay — a fixed entry's slot (its relay is the list's;
+// its mint wants a credential alone), or one of VK's for which the minter has
+// a relay a connection can dial NOW (readyToMintLocked: such a slot is worth a
+// mint — a relay known, free for it and under no mark is something to hand).
+// With none, `at`: the first moment one of VK's will be so by itself (zero: no
+// such moment) — the park's to arm: nobody else announces a quota clock's end
+// on a relay no credential in the pool names. What the dead-mint pause asks
+// before it holds a hand-out beside a BLOCKED credential (healthParkLocked);
+// the mint let through goes to that slot (mintTargetLocked's first pass, the
+// same question of each slot). Cookie mode's: in the others a mint is a new
+// identity and a request whatever slot it is for, and none is ever ready — a
+// fixed entry's slot is cookie mode's by its definition (fixedSlotLocked), and
+// with cookie auth off the minter knows no call and no relay (SetVKCookieAuth
+// empties both). Caller holds cp.mu.
+func (cp *credPool) readyVacantLocked() (ready bool, at time.Time) {
+	now := time.Now() // (the clock the mint pause and the fetch flag are written by)
+	for i := 0; i < min(cp.size, len(cp.pool)); i++ {
+		if !cp.vacantForMintLocked(i, now) {
+			continue
+		}
+		if cp.fixedSlotLocked(i) {
+			return true, time.Time{}
+		}
+		is, when := cp.readyToMintLocked(i) // 🚫 one look a slot: its answer and its moment together
+		if is {
+			return true, time.Time{}
+		}
+		if !when.IsZero() && (at.IsZero() || when.Before(at)) {
+			at = when
+		}
+	}
+	return false, at
+}
+
 // vacantSeatMomentLocked: inside the dead-mint pause, the first moment a slot
 // that stands vacant and is no mint's target (worthMintingLocked) will have a
 // relay a connection can DIAL — a marked relay the minter knows, free for that
@@ -1165,7 +1242,8 @@ func (cp *credPool) vacantSlotLocked() (worth bool, due time.Time) {
 // pause's end at the latest, where every such slot is a target again. Zero:
 // none stands so, or one is a target now (the hand-out that goes on takes it).
 // ONE look a slot: the answer and the moments together. 🚫 Not the mark's
-// moment alone, which is what the park beside a credential arms (way): due by
+// moment alone, which is what the park beside a WAITING credential arms (way;
+// beside a blocked one the park arms the moment a slot is ready): due by
 // its mark, a relay whose seats may still be held is one the minter keeps away
 // from — woken then, the bootstrap spent its one early attempt on a mint that
 // asked VK and landed that relay to wait, and came up at its next scheduled
@@ -1684,25 +1762,72 @@ func (cp *credPool) quarantinedRelays() []string {
 	return cp.quarantinedRelaysLocked()
 }
 
-// readyToMintLocked: the minter has, for slot, a relay a connection can dial
-// NOW (cookie mode; cookieHasRelayFor) — one it knows, free for that slot, and
-// none of those it is told to keep away from. What a mint's target prefers
-// while the dead-mint pause runs (mintTargetLocked). Never a fixed entry's
-// slot: its relay is the list's, whatever VK has named. Caller holds cp.mu.
-func (cp *credPool) readyToMintLocked(slot int) bool {
-	return cookieHasRelayFor(slot, cp.override.servers, cp.heldRelaysExceptLocked(slot), cp.quarantinedRelaysLocked())
+// readyToMintLocked: the minter has, for slot — one of VK's — a relay a
+// connection can dial NOW (cookie mode): one it knows, free for that slot
+// (cookieRelaysFor), and none of those it is told to keep away from
+// (keepAwayLocked — the very list it is told). What a mint's target prefers
+// while the dead-mint pause runs (mintTargetLocked) and what that pause's
+// leave beside a blocked credential asks (readyVacantLocked). Never a fixed
+// entry's slot: its relay is the list's, whatever VK has named.
+//
+// at, with «not now»: the first moment one of those relays can be dialled —
+// its mark's re-try (or the peer's check) due, its quota clock and any bar out
+// (zero: none; a relay left UNANSWERED has no such moment — only an answer
+// from somewhere ends that). 🚫 The answer and the moments come out of ONE
+// reading of the marks and ONE of the clock (two readings of a clock are two
+// moments: a relay on the list by a clock that ran out before its moment was
+// asked would have none, and nobody woken for it). Caller holds cp.mu.
+func (cp *credPool) readyToMintLocked(slot int) (ready bool, at time.Time) {
+	free := cookieRelaysFor(slot, cp.override.servers, cp.heldRelaysExceptLocked(slot))
+	if len(free) == 0 {
+		return false, time.Time{}
+	}
+	marks, now := cp.markedNotDueLocked(), time.Now()
+	away := map[string]bool{}
+	for _, relay := range cp.keepAwayLocked(marks, now) {
+		away[relay] = true
+	}
+	silent := map[string]bool{}
+	for _, relay := range cp.unansweredRelaysLocked() {
+		silent[relay] = true
+	}
+	for _, relay := range free {
+		if !away[relay] {
+			return true, time.Time{}
+		}
+		if silent[relay] {
+			continue
+		}
+		until := marks[relay] // (on the list and not silent: a mark, a clock or a bar holds it — one of the three is ahead)
+		if q := cp.relayQuarantineAtLocked(relay, now); q.After(until) {
+			until = q
+		}
+		if bar := cp.relayBarLocked(relay); bar.After(until) {
+			until = bar
+		}
+		if at.IsZero() || until.Before(at) {
+			at = until
+		}
+	}
+	return false, at
 }
 
 // quarantinedRelaysLocked is quarantinedRelays for a caller that holds cp.mu.
 func (cp *credPool) quarantinedRelaysLocked() []string {
+	return cp.keepAwayLocked(cp.markedNotDueLocked(), time.Now())
+}
+
+// keepAwayLocked is that list over the marks and the moment its caller has
+// read — for one who asks the marks' and the clocks' moments too
+// (readyToMintLocked). Caller holds cp.mu.
+func (cp *credPool) keepAwayLocked(marks map[string]time.Time, now time.Time) []string {
 	// A relay's clock runs behind a lease that ended there OR behind a 486 that
 	// benched it (tcphold.go) — a relay that refused its FIRST allocation has
 	// the bench and no lease that ever ended: both sets of keys are asked.
 	seen := map[string]bool{}
 	var out []string
-	now := time.Now()
 	add := func(relay string) {
-		if !seen[relay] && (!cp.relayQuarantineUntilLocked(relay).IsZero() || now.Before(cp.relayBarLocked(relay))) {
+		if !seen[relay] && (!cp.relayQuarantineAtLocked(relay, now).IsZero() || now.Before(cp.relayBarLocked(relay))) {
 			seen[relay] = true
 			out = append(out, relay)
 		}
@@ -1736,7 +1861,7 @@ func (cp *credPool) quarantinedRelaysLocked() []string {
 	// once it knows none asks VK — at its floor; an answer that names the same
 	// relays begins the dead-mint pause, which is what bounds the asking.
 	// (Not one whose re-try is due: markedNotDueLocked.)
-	for relay := range cp.markedNotDueLocked() {
+	for relay := range marks {
 		out = append(out, relay)
 	}
 	sort.Strings(out)
@@ -1981,10 +2106,16 @@ func (cp *credPool) rebindOverrideSlotsLocked(reason string) {
 // by leases that ended (cookie mode: one okcdn user id, the quota the
 // relay's) — the zero time when the relay was not used within the cooldown.
 func (cp *credPool) relayQuarantineUntilLocked(relay string) time.Time {
+	return cp.relayQuarantineAtLocked(relay, time.Now())
+}
+
+// relayQuarantineAtLocked is relayQuarantineUntilLocked by a moment its caller
+// has read (one who lays several clocks side by side: readyToMintLocked).
+func (cp *credPool) relayQuarantineAtLocked(relay string, now time.Time) time.Time {
 	if cp.mode != credCacheModeCookie || relay == "" || cp.override.unlimited(relay) {
 		return time.Time{} // a relay without a quota holds no seats
 	}
-	return cp.relayClockLocked(relay, time.Now())
+	return cp.relayClockLocked(relay, now)
 }
 
 // applyRelayQuarantineLocked (cookie mode): slot's availableAt IS the clock

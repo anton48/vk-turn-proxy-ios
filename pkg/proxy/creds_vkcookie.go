@@ -168,7 +168,7 @@ func cookieNothingToHand(slot int, override []string, noUse []string, marked []s
 // for no other in this process, no fixed entry of the list (a fixed entry is a fixed slot's, whoever VK hands it to) — with
 // the calls and the knowledge they were read from, out of ONE look. ok false: nothing is known yet, or the slot is a fixed
 // entry's, or stands under a fixed list. ONE answer for «has the minter nothing to hand this slot» (cookieNothingToHand)
-// and «has it a relay to dial for this slot now» (cookieHasRelayFor). 🚫 Never cookieMu.
+// and «which relays could it hand this slot» (cookieRelaysFor). 🚫 Never cookieMu.
 func cookieFreeRelaysFor(slot int, override []string, noUse []string) (links []string, k *cookieKnowledge, free []string, ok bool) {
 	links, k = cookieLinks(), cookieKnown.Load()
 	if k == nil || len(links) == 0 {
@@ -196,20 +196,15 @@ func cookieFreeRelaysFor(slot int, override []string, noUse []string) (links []s
 	return links, k, free, true
 }
 
-// cookieHasRelayFor: the minter knows a relay that a mint for slot — one of VK's — would hand and a connection could
-// dial NOW: free for the slot (cookieFreeRelaysFor) and none of those the pool tells it to keep away from (avoid: under
-// its quota clock, left unanswered, marked with no re-try due — credPool.quarantinedRelays). Narrower than «something to
-// hand» (cookieNothingToHand's other side): a relay under its clock is something to hand — and what the mint then does
-// is ask VK first, and land it to wait. The credential's term is not asked: a mint that renews one brings that relay
-// all the same. 🚫 Never cookieMu — the pool calls this under cp.mu.
-func cookieHasRelayFor(slot int, override []string, noUse []string, avoid []string) bool {
+// cookieRelaysFor: the relays the minter knows that a mint for slot — one of VK's — could hand: free for the slot
+// (cookieFreeRelaysFor). Which of them a connection could dial NOW, and from when the first of the others, is the pool's
+// to say (credPool.readyToMintLocked: it knows the quota clocks, the marks and what was left unanswered — what it tells
+// the minter to keep away from). Wider than «ready»: a relay under its clock is something to hand — and what the mint
+// then does is ask VK first, and land it to wait. The credential's term is not asked: a mint that renews one brings that
+// relay all the same. 🚫 Never cookieMu — the pool calls this under cp.mu.
+func cookieRelaysFor(slot int, override []string, noUse []string) []string {
 	_, _, free, _ := cookieFreeRelaysFor(slot, override, noUse)
-	for _, a := range free {
-		if !slices.Contains(avoid, a) {
-			return true
-		}
-	}
-	return false
+	return free
 }
 
 // cookieMintCall asks VK for one call's credential. A variable for the tests (set
