@@ -1171,10 +1171,15 @@ func (cp *credPool) healthParkLocked() error {
 		// re-try, no moment a vacant slot will be ready: then a mint spoils
 		// nothing by going first, and a slot worth one is let through as it
 		// was (way; with none, its mark's re-try is the moment to wake at).
-		// (Under a fixed list outside the pause the question has no «yes»: a
-		// slot worth a mint there is a fixed entry's, and ready. And nextDue is
-		// a moment: a credential stands blocked by a mark, and a mark has one.)
-		if cp.mode == credCacheModeCookie && !nextDue.Before(cp.deadMintUntil) && way() {
+		// 🚫 NO moment on record is «nothing due» too: a credential stands
+		// blocked by a mark — which has a re-try — or by relays left UNANSWERED,
+		// which have none. Read as «a moment before the pause's end» (the zero
+		// time is before everything), a pool with nothing scheduled at all was
+		// held for the rest of the pause with VK ready to name another pair (a
+		// review of fe6b831: fifty-two seconds, where the trees before the
+		// hold asked at once). (Outside the pause — a fixed list — the pause's
+		// end is long past: a slot worth a mint is let through, as ever.)
+		if cp.mode == credCacheModeCookie && (nextDue.IsZero() || !nextDue.Before(cp.deadMintUntil)) && way() {
 			return nil // (cookie mode alone: elsewhere every vacant slot is «worth» a mint — a new identity and a request)
 		}
 	}
@@ -1220,11 +1225,9 @@ func (cp *credPool) vacantSlotLocked() (worth bool, due time.Time) {
 }
 
 // readyVacantLocked: some slot stands vacant for a mint that needs no new word
-// of VK's to bring it a relay — a fixed entry's slot (its relay is the list's;
-// its mint wants a credential alone), or one of VK's for which the minter has
-// a relay a connection can dial NOW (readyToMintLocked: such a slot is worth a
-// mint — a relay known, free for it and under no mark is something to hand).
-// With none, `at`: the first moment one of VK's will be so by itself (zero: no
+// of VK's to bring it a relay a connection can dial NOW (readyToMintLocked —
+// ONE answer a slot, a fixed entry's and VK's alike; such a slot is worth a
+// mint). With none, `at`: the first moment one will be so by itself (zero: no
 // such moment) — the park's to arm: nobody else announces a quota clock's end
 // on a relay no credential in the pool names. What the dead-mint pause asks
 // before it holds a hand-out beside a BLOCKED credential (healthParkLocked);
@@ -1240,9 +1243,6 @@ func (cp *credPool) readyVacantLocked() (ready bool, at time.Time) {
 		if !cp.vacantForMintLocked(i, now) {
 			continue
 		}
-		if cp.fixedSlotLocked(i) {
-			return true, time.Time{}
-		}
 		is, when := cp.readyToMintLocked(i) // 🚫 one look a slot: its answer and its moment together
 		if is {
 			return true, time.Time{}
@@ -1252,6 +1252,28 @@ func (cp *credPool) readyVacantLocked() (ready bool, at time.Time) {
 		}
 	}
 	return false, at
+}
+
+// unlimitedReadyLocked: the slot of a fixed entry WITHOUT A QUOTA (the list's
+// host:port:0 — the user's own relay) that stands vacant for a mint, its
+// relay one a connection can dial now; -1: none. A mint's first target
+// whoever asks (mintTargetLocked) — the hand-out's own Priority 0
+// (pickAcquireSlotLocked: such a relay takes every connection while it
+// answers) for a slot that is still to be filled. Caller holds cp.mu.
+func (cp *credPool) unlimitedReadyLocked(now time.Time) int {
+	if cp.mode != credCacheModeCookie {
+		return -1
+	}
+	fixed, _ := cp.override.cookieShape()
+	for i, relay := range fixed {
+		if i >= min(cp.size, len(cp.pool)) || !cp.override.unlimited(relay) || !cp.vacantForMintLocked(i, now) {
+			continue
+		}
+		if ready, _ := cp.readyToMintLocked(i); ready {
+			return i
+		}
+	}
+	return -1
 }
 
 // vacantSeatMomentLocked: inside the dead-mint pause, the first moment a slot
@@ -1781,13 +1803,19 @@ func (cp *credPool) quarantinedRelays() []string {
 	return cp.quarantinedRelaysLocked()
 }
 
-// readyToMintLocked: the minter has, for slot — one of VK's — a relay a
-// connection can dial NOW (cookie mode): one it knows, free for that slot
-// (cookieRelaysFor), and none of those it is told to keep away from
-// (keepAwayLocked — the very list it is told). What a mint's target prefers
-// while the dead-mint pause runs (mintTargetLocked) and what that pause's
-// leave beside a blocked credential asks (readyVacantLocked). Never a fixed
-// entry's slot: its relay is the list's, whatever VK has named.
+// readyToMintLocked: a mint for slot brings a relay a connection can dial NOW
+// (cookie mode) — for one of VK's slots a relay the minter knows that is free
+// for it (cookieRelaysFor), for a fixed entry's slot the entry itself,
+// whatever VK has named — and none of those the minter is told to keep away
+// from (keepAwayLocked — the very list it is told: marked, left unanswered,
+// under a quota clock or a bar). What a mint's target prefers while the
+// dead-mint pause runs (mintTargetLocked) and what that pause's leave beside
+// a blocked credential asks (readyVacantLocked) — ONE answer for both.
+// 🚫 Asked as two — the leave counting every fixed entry's vacant slot ready,
+// the target asking the minter, which knows no fixed entry — the hand-out was
+// let through for the user's own relay and its mint went to VK's slot: under
+// `O:0,$vkurls`, inside the pause, every connection was seated on VK's relay
+// with the own one free (a review of fe6b831; since 444c96d).
 //
 // at, with «not now»: the first moment one of those relays can be dialled —
 // its mark's re-try (or the peer's check) due, its quota clock and any bar out
@@ -1797,7 +1825,12 @@ func (cp *credPool) quarantinedRelays() []string {
 // moments: a relay on the list by a clock that ran out before its moment was
 // asked would have none, and nobody woken for it). Caller holds cp.mu.
 func (cp *credPool) readyToMintLocked(slot int) (ready bool, at time.Time) {
-	free := cookieRelaysFor(slot, cp.override.servers, cp.heldRelaysExceptLocked(slot))
+	var free []string
+	if fixed, _ := cp.override.cookieShape(); cp.fixedSlotLocked(slot) {
+		free = fixed[slot : slot+1]
+	} else {
+		free = cookieRelaysFor(slot, cp.override.servers, cp.heldRelaysExceptLocked(slot))
+	}
 	if len(free) == 0 {
 		return false, time.Time{}
 	}

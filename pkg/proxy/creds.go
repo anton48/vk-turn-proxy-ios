@@ -2755,6 +2755,14 @@ func (cp *credPool) mintTargetLocked(connIdx, ownSlot int) int {
 	}
 
 	now := time.Now()
+	// Priority 0, as the hand-out's own: the user's own relay — a fixed entry
+	// without a quota — takes every connection while it answers, and so its
+	// slot, standing vacant with that relay one to dial now, is the first
+	// mint whoever asks (unlimitedReadyLocked). Marked, left unanswered or
+	// already filled, it is no target here, and the order below decides.
+	if slot := cp.unlimitedReadyLocked(now); slot >= 0 {
+		return slot
+	}
 	target := -1
 	// The first slot in the connection's order that is worth a mint — and,
 	// while the dead-mint pause runs, a later one for which the minter has a
