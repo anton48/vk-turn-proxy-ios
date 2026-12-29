@@ -2818,7 +2818,7 @@ func (cp *credPool) mintTargetLocked(connIdx, ownSlot int) int {
 				continue
 			}
 			e := cp.pool[slot]
-			blocked := e.creds != nil && (!cp.health.hasCandidate(cp.candidatesLocked(slot)) || cp.waitsMarkedLocked(slot)) && cp.mintBringsLocked(slot, unanswered) // every relay it names is marked — and none due, or none to be dialled before its clock is out: a fresh mint may bring others
+			blocked := cp.blockedForMintLocked(slot, unanswered) // no relay to dial, and a fresh mint may bring others
 			benched := e.creds != nil && cp.mintMayHelpLocked(slot, cp.peekAddrLocked(slot, connIdx), now)
 			if e.creds != nil && (benched || blocked) && e.active == 0 && !e.fetching && !now.Before(e.cooldownUntil) {
 				target = slot
@@ -3429,8 +3429,25 @@ func (cp *credPool) release(slot int, creds *TURNCreds, addr string) {
 			}
 		}
 	}
+	// …or the slot has become a mint's TARGET: this was the last lease of a
+	// credential with no relay to dial that a mint has something to bring for
+	// (blockedForMintLocked). The mint's second pass replaces such a credential
+	// only once NOBODY holds it (mintTargetLocked) — and that moment is this
+	// release. 🚫 Unannounced, a connection parked on «no slot to mint for» came
+	// back on its own timer: two to seven seconds, or a dormancy of thirty to
+	// sixty. A phone, 2026-12-29 (build 524): twenty sessions on two relays that
+	// could no longer reach the server ended one behind another; the first
+	// release took the relay off its cap and woke everyone while the slot's
+	// other leases were still out, the last one woke nobody, and the pair the
+	// minter held was handed two seconds later by the luck of one connection's
+	// timer.
+	// 🚫 A LOOK: nothing of it is kept (relayHealth.look) — the session ending
+	// here still stands in the tables a relay's voice is read from.
+	mintTarget := counted && cp.pool[slot].active == 0 && cp.health.look(func() bool {
+		return cp.blockedForMintLocked(slot, cp.unansweredRelaysLocked())
+	})
 	cp.mu.Unlock()
-	if slotBecomesUsable {
+	if slotBecomesUsable || mintTarget {
 		cp.broadcastSlotAvailable()
 	}
 }

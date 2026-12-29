@@ -4400,3 +4400,126 @@ func TestACredentialUnderAQuotasBarWithItsRelayMarkedHasNoRelayToDial(t *testing
 		})
 	}
 }
+
+// The release that leaves a credential a mint may replace with NO holder is announced. Such a credential — every
+// relay it names marked, VK ready to name another pair — is replaced by the mint's second pass only once nobody
+// holds it, and its leases end one behind another: the first release takes the relay off its cap and wakes the
+// connections that wait, which find the slot still held and sleep again; the LAST one made the slot a mint's target
+// and woke nobody — a connection came back on its own timer, two to seven seconds or a dormancy of thirty to sixty
+// (a phone, 2026-12-29, build 524: twenty sessions on two relays that could no longer reach the server; the pair
+// the minter held was handed two seconds late, by one connection's timer). Told with the leases simply released,
+// and given back — each seat counted its second more (the phone's case).
+func TestTheLastLeaseOfACredentialAMintMayReplaceIsAnnounced(t *testing.T) {
+	for _, givenBack := range []bool{false, true} {
+		inFakeTime(t, fmt.Sprintf("the leases given back %v", givenBack), func(t *testing.T) {
+			pair := []string{relayA, relayB}
+			cp, asked, _ := pausePool(t, 1, turnOverride{}, func(int) []string { return pair })
+			for s := 0; s < 2; s++ {
+				if !cp.tryFill(s, false, 0) {
+					t.Fatalf("slot %d not filled", s)
+				}
+			}
+			time.Sleep(32 * time.Second)
+			type lease struct {
+				slot  int
+				creds *TURNCreds
+				addr  string
+			}
+			var onA []lease
+			for conn := 0; conn < 2*connsPerSlot; conn++ { // ten sessions on each relay
+				a, c, s, h, err := cp.handOut(conn, false)
+				if err != nil {
+					t.Fatalf("conn %d not seated", conn)
+				}
+				cp.noteAllocatedAt(s, c, a, time.Now(), h)
+				if a == relayA {
+					onA = append(onA, lease{s, c, a})
+				}
+			}
+			if len(onA) != connsPerSlot {
+				t.Fatalf("%d sessions on relayA — want ten", len(onA))
+			}
+			markedFarOff(cp, relayA)        // relayA carries nothing any more: marked, its re-try half an hour off
+			pair = []string{relayE, relayF} // VK names another pair from here on
+			*asked = 0
+			start := time.Now()
+			last := time.Second + time.Duration(len(onA)-1)*75*time.Millisecond // the last lease's end…
+			if givenBack {
+				last += seatCoolFor // …and the relay's second behind it
+			}
+			go func() {
+				time.Sleep(time.Second)
+				for i, l := range onA { // relayA's ten sessions end 75 ms apart
+					if givenBack {
+						cp.releaseGivenBack(l.slot, l.creds, l.addr, time.Now())
+					} else {
+						cp.release(l.slot, l.creds, l.addr)
+					}
+					if i < len(onA)-1 {
+						time.Sleep(75 * time.Millisecond)
+					}
+				}
+			}()
+			woken, timers := 0, 0
+			seated, on := time.Duration(-1), ""
+			for time.Since(start) < 3*time.Minute { // a connection of that slot: it sleeps on the pool's wake, a timer of its own beside it
+				a, _, _, _, err := cp.handOut(3, false)
+				if err == nil {
+					seated, on = time.Since(start), a
+					break
+				}
+				var park *poolParkError
+				if !errors.As(err, &park) {
+					t.Fatalf("no seat and no park")
+				}
+				select {
+				case <-park.wake:
+					woken++
+				case <-time.After(30 * time.Second):
+					timers++
+				}
+			}
+			if seated != last || on != relayE || woken != 2 || timers != 0 || *asked != 1 {
+				t.Errorf("seated %v on (the last lease ended %v on), on the new pair %v, woken by the pool %d times, by its own timer %d, VK asked %d — want seated at the last lease's end, woken twice (the relay off its cap; the slot nobody's), one request", seated, last, on == relayE, woken, timers, *asked)
+			}
+		})
+	}
+}
+
+// …and no other last lease is: a credential whose relay can be dialled is no mint's target when its leases end — a
+// wake there sends every waiting connection to ask for nothing.
+func TestTheLastLeaseOfACredentialWithARelayToDialWakesNobody(t *testing.T) {
+	inFakeTime(t, "", func(t *testing.T) {
+		cp, _, _ := pausePool(t, 1, turnOverride{}, func(int) []string { return []string{relayA, relayB} })
+		for s := 0; s < 2; s++ {
+			if !cp.tryFill(s, false, 0) {
+				t.Fatalf("slot %d not filled", s)
+			}
+		}
+		time.Sleep(32 * time.Second)
+		type lease struct {
+			slot  int
+			creds *TURNCreds
+			addr  string
+		}
+		var out []lease
+		for conn := 0; conn < 5; conn++ { // five sessions on relayA: under its cap
+			a, c, s, h, err := cp.handOut(conn, false)
+			if err != nil || a != relayA {
+				t.Fatalf("conn %d: on relayA %v, seated %v", conn, a == relayA, err == nil)
+			}
+			cp.noteAllocatedAt(s, c, a, time.Now(), h)
+			out = append(out, lease{s, c, a})
+		}
+		wake := cp.slotAvailableChannel()
+		for _, l := range out {
+			cp.release(l.slot, l.creds, l.addr)
+		}
+		time.Sleep(time.Second)
+		select {
+		case <-wake:
+			t.Errorf("the last lease of a credential whose relay can be dialled woke the connections that wait")
+		default:
+		}
+	})
+}

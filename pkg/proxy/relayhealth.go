@@ -288,6 +288,28 @@ func (h *relayHealth) heardBeside(addr string, r *relayRecord) bool {
 	return !r.voiceAt.IsZero() && !r.voiceAt.Before(r.lastStart.Add(-relayAnswerGrace))
 }
 
+// look runs a question about the relays for one who only LOOKS, and keeps
+// nothing of it: heardBeside writes down the voice it learns (voiceAt — a fact
+// of its moment, kept for the asks that follow), and that is an ASK's to
+// keep. A release is no ask. Its look — is the slot it leaves a mint's target
+// (credPool.release) — comes while the session that is ending still stands in
+// the tables a voice is read from: kept there, a relay silent to new attempts
+// would be a candidate again by the word of the very session that has just
+// gone, where the next ask, finding that session's connection handed out
+// anew, hears nothing. The same question, the same answer, the record as it
+// was. (A run-out claim settled on the way is a fact whoever meets it.)
+func (h *relayHealth) look(question func() bool) bool {
+	kept := make(map[*relayRecord]time.Time, len(h.rec))
+	for _, r := range h.rec {
+		kept[r] = r.voiceAt
+	}
+	answer := question()
+	for r, voice := range kept {
+		r.voiceAt = voice
+	}
+	return answer
+}
+
 // releaseClaim gives back, UNCOUNTED, the re-try that an attempt begun at
 // start held on a marked addr: the attempt was not listening (the process
 // slept through it — noteRelayFailureSeen), so it is no failed re-try. The

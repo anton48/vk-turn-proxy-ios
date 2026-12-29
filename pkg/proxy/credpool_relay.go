@@ -1283,6 +1283,17 @@ func (cp *credPool) waitsMarkedLocked(slot int) bool {
 	return relay != "" && time.Now().Before(cp.barredUntilLocked(slot, relay))
 }
 
+// blockedForMintLocked: slot's credential has no relay to dial — every relay it
+// names marked and none due, or the re-try's own relay under its clock or a bar
+// (waitsMarkedLocked) — and a mint has something to bring there (mintBringsLocked).
+// What the mint's second pass replaces once nobody holds it (mintTargetLocked),
+// and what the release of its last lease announces (release) — ONE answer for
+// both: the second is the moment the first turns true. (Asked of a slot that
+// holds a credential: both callers see to that.) Caller holds cp.mu.
+func (cp *credPool) blockedForMintLocked(slot int, unanswered []string) bool {
+	return (!cp.health.hasCandidate(cp.candidatesLocked(slot)) || cp.waitsMarkedLocked(slot)) && cp.mintBringsLocked(slot, unanswered)
+}
+
 // vacantSlotLocked: some slot stands vacant for a mint that has something to
 // bring there (worthMintingLocked — the mint's own choice of a target); with
 // none, `due` is the earliest moment a vacant slot will have one by a mark's
