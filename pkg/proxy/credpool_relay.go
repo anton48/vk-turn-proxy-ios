@@ -1110,20 +1110,26 @@ func (cp *credPool) healthParkLocked() error {
 			continue
 		}
 		switch {
-		case cp.isFreshLocked(i):
+		case cp.isFreshLocked(i): // (a quota's bar is no clock: one barred so, its relay marked, is fresh by its clock and counted here)
 			blocked++
 		case cp.pendingLocked(i):
 			waiting++
 		default:
 			continue
 		}
-		// When it will have a relay to dial: a mark's re-try coming due — and,
-		// for a credential whose re-try IS due and cannot be dialled yet, its
-		// relay's clock or bar running out. 🚫 Asked without a claim
-		// (dueCandidate, not probe): a park reserves no re-try.
-		_, _, due := cp.health.dueCandidate(cp.candidatesLocked(i))
-		if cp.waitsMarkedLocked(i) {
-			if until := cp.barredUntilLocked(i, cp.dialNowLocked(i)); until.After(due) {
+		// When it will have a relay to dial: a mark's re-try coming due — and
+		// THAT relay's clock or bar running out, where it ends later. 🚫 The
+		// re-try's own relay (retryRelayLocked), never the one the slot's
+		// other questions are asked of (dialNowLocked — the first candidate):
+		// a credential may name several, each with its own history, and with
+		// the first one's clock laid on another's re-try a start waited for
+		// the bootstrap's own timer where that re-try, half a minute off, was
+		// free to be dialled (a review of b264daf: 60 s for 31, by the order of
+		// the addresses alone). 🚫 Asked without a claim (dueCandidate, not
+		// probe): a park reserves no re-try.
+		relay, due := cp.retryRelayLocked(i)
+		if relay != "" {
+			if until := cp.barredUntilLocked(i, relay); until.After(due) {
 				due = until
 			}
 		}
@@ -1216,13 +1222,36 @@ func (cp *credPool) healthParkLocked() error {
 	return &poolParkError{msg: fmt.Sprintf("credpool: %s (%d credential(s) held) — parking, %s", why, blocked+waiting, wait), wake: cp.slotAvailableCh}
 }
 
-// waitsMarkedLocked: slot's credential waits on its relay's clock (or a bar)
-// and every relay it names is marked — due by its mark or not, none can be
-// dialled before the clock is out. Such a credential has no relay to dial,
-// for the three that act on that: the dead-mint pause's count
-// (healthParkLocked), whether a mint just landed anything (noteMintLocked),
-// and whether a mint may replace the credential (mintTargetLocked's second
-// pass) — ONE answer beside each one's own «no candidate».
+// retryRelayLocked: of the marked relays slot's credential names, the one a
+// re-try dials and when its mark lets it — the one longest due (the zero
+// moment: now), or with none due yet the one FIRST due, which is the one a
+// pick names from that moment on (dueCandidate takes the longest due); with a
+// re-try out on one of them, that one and the end of its claim. No relay:
+// nothing is marked (peer marks apart — they come back by their own check).
+// What decides whether THAT relay can be dialled then — its clock, a bar — is
+// asked of it by name (barredUntilLocked). Caller holds cp.mu.
+func (cp *credPool) retryRelayLocked(slot int) (relay string, due time.Time) {
+	cands := cp.candidatesLocked(slot)
+	relay, now, due := cp.health.dueCandidate(cands)
+	if now || due.IsZero() {
+		return relay, time.Time{}
+	}
+	for _, c := range cands { // whose moment it is
+		if _, _, own := cp.health.dueCandidate([]string{c}); own.Equal(due) {
+			return c, due
+		}
+	}
+	return "", due
+}
+
+// waitsMarkedLocked: every relay slot's credential names is marked, and the
+// one a re-try dials (retryRelayLocked) is under its clock or a bar — due by
+// its mark or not, the credential cannot be dialled before that is out. Such
+// a credential has no relay to dial, for the three that act on that: the
+// dead-mint pause's count (healthParkLocked), whether a mint just landed
+// anything (noteMintLocked), and whether a mint may replace the credential
+// (mintTargetLocked's second pass) — ONE answer beside each one's own «no
+// candidate».
 //
 // 🚫 «A re-try is due» alone was a relay to dial for all three, the clock
 // notwithstanding. It was told from «no relay» only by a defect: the pick
@@ -1234,9 +1263,24 @@ func (cp *credPool) healthParkLocked() error {
 // this the credential waited its clock out — ten minutes over UDP — with VK
 // ready to name another pair: a start given up (the tables: 8 worlds, and 8
 // more nine seconds later, at one moment of the marks' re-try).
+//
+// 🚫 The question is the hand-out's own — barredUntilLocked, of the relay it
+// would be handed — not «pending» (pendingLocked): that reads the credential's
+// clock alone, on the slot's first candidate. A quota's bar is no clock: a
+// credential placed under one — the account's refusal on that relay, a lease
+// of it still held — is fresh by its clock and barred all the same, and over
+// UDP, where the placement lays no clock beside the bar, it read as a relay
+// to dial: no pause, no mint, the connection handed the old relay when the
+// bar ran out ten minutes on, with VK ready to name another pair (a review of
+// b264daf; over TCP the clock stood in for the bar — two minutes).
+// (Asked of a slot that holds a credential: its three callers see to that.)
 // Caller holds cp.mu.
 func (cp *credPool) waitsMarkedLocked(slot int) bool {
-	return cp.pendingLocked(slot) && len(cp.health.alive(cp.candidatesLocked(slot))) == 0
+	if len(cp.health.alive(cp.candidatesLocked(slot))) > 0 {
+		return false
+	}
+	relay, _ := cp.retryRelayLocked(slot)
+	return relay != "" && time.Now().Before(cp.barredUntilLocked(slot, relay))
 }
 
 // vacantSlotLocked: some slot stands vacant for a mint that has something to
