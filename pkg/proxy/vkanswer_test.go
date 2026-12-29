@@ -2052,6 +2052,12 @@ func TestTheDeadMintPauseLeavesAVacantSlotToItsMint(t *testing.T) {
 // call beside the list's fixed entries. asked counts the requests to VK, fetched lists the slots minted for.
 func pausePool(t *testing.T, n int, override turnOverride, pair func(call int) []string) (cp *credPool, asked *int, fetched *[]int) {
 	t.Helper()
+	return pausePoolOver(t, true, n, override, pair)
+}
+
+// pausePoolOver is pausePool by the relay leg: tcp, or UDP — where a relay's quota clock runs ten minutes.
+func pausePoolOver(t *testing.T, tcp bool, n int, override turnOverride, pair func(call int) []string) (cp *credPool, asked *int, fetched *[]int) {
+	t.Helper()
 	cookieTestMode(t, callURLs(n)...)
 	ids := cookieLinks()
 	asked, fetched = new(int), new([]int)
@@ -2071,7 +2077,7 @@ func pausePool(t *testing.T, n int, override turnOverride, pair func(call int) [
 			return "", nil, fmt.Errorf("mint: %w", err)
 		}
 		return c.Address, c, nil
-	}, withControlTCP(true))
+	}, withControlTCP(tcp))
 	if len(override.servers) > 0 {
 		cp.setOverride(override)
 	}
@@ -3816,4 +3822,351 @@ func TestWithNoReTryOnRecordASlotWorthAMintIsLetThroughInsideThePause(t *testing
 			}
 		})
 	}
+}
+
+// A marked relay's re-try is claimed for a connection that is SEATED, behind a mint as in every other hand-out. The
+// pick behind a mint reserved the due re-try first and asked about the seat after: a relay due by its mark and still
+// under its quota clock was claimed by a connection that parked — nobody dialled it, the claim ran out, the re-try
+// was booked as failed, and when the clock was out the next one stood two minutes off.
+func TestBehindAMintARetryIsClaimedOnlyForASeat(t *testing.T) {
+	inFakeTime(t, "the relay under no clock: seated behind the mint, its re-try this connection's", func(t *testing.T) {
+		cp, _, _ := pausePool(t, 1, turnOverride{}, func(int) []string { return []string{relayA, relayB} })
+		for s := 0; s < 2; s++ {
+			if !cp.tryFill(s, false, 0) {
+				t.Fatalf("slot %d not filled", s)
+			}
+		}
+		time.Sleep(32 * time.Second)
+		for conn := 0; conn < connsPerSlot; conn++ {
+			a, c, s, h, err := cp.handOut(conn, false)
+			if err != nil || a != relayA {
+				t.Fatalf("conn %d: on the first relay %v, seated %v", conn, a == relayA, err == nil)
+			}
+			cp.noteAllocatedAt(s, c, a, time.Now(), h)
+		}
+		cp.mu.Lock()
+		c := cp.pool[1].creds
+		cp.mu.Unlock()
+		cp.invalidateEntry(1, c)
+		cp.mu.Lock()
+		cp.health.rec[relayB] = &relayRecord{dead: true, deadSince: time.Now().Add(-time.Hour), retried: time.Now().Add(-time.Hour)} // marked, its re-try due; no session ever ended on it
+		cp.mu.Unlock()
+		addr, _, _, _, err := cp.handOut(connsPerSlot, false)
+		cp.mu.Lock()
+		claimed := !cp.health.rec[relayB].claimedUntil.IsZero()
+		cp.mu.Unlock()
+		if err != nil || addr != relayB || !claimed {
+			t.Errorf("seated %v, on the relay %v, its re-try claimed %v — want the seat and the claim", err == nil, addr == relayB, claimed)
+		}
+	})
+	inFakeTime(t, "the relay under its quota clock: parked behind the mint, its re-try nobody's", func(t *testing.T) {
+		cp, _, _ := pausePool(t, 1, turnOverride{}, func(int) []string { return []string{relayA, relayB} })
+		for s := 0; s < 2; s++ {
+			if !cp.tryFill(s, false, 0) {
+				t.Fatalf("slot %d not filled", s)
+			}
+		}
+		time.Sleep(32 * time.Second)
+		for conn := 0; conn < connsPerSlot; conn++ { // the first relay's ten seats out: no seat there for anybody else
+			a, c, s, h, err := cp.handOut(conn, false)
+			if err != nil || a != relayA {
+				t.Fatalf("conn %d: on the first relay %v, seated %v", conn, a == relayA, err == nil)
+			}
+			cp.noteAllocatedAt(s, c, a, time.Now(), h)
+		}
+		addr, creds, slot, hand, err := cp.handOut(connsPerSlot, false) // a session on the second relay, ended now: its quota clock runs
+		if err != nil || addr != relayB || slot != 1 {
+			t.Fatalf("the second relay's session: slot %d, on it %v, seated %v", slot, addr == relayB, err == nil)
+		}
+		cp.noteAllocatedAt(slot, creds, addr, time.Now(), hand)
+		cp.release(slot, creds, addr)
+		cp.mu.Lock()
+		c := cp.pool[1].creds
+		cp.mu.Unlock()
+		cp.invalidateEntry(1, c) // its slot stands vacant
+		begun := time.Now()
+		cp.mu.Lock()
+		cp.health.rec[relayB] = &relayRecord{dead: true, deadSince: begun.Add(-time.Hour), retried: begun.Add(-time.Hour)} // marked, its re-try due
+		out := cp.relayQuarantineUntilLocked(relayB)
+		cp.mu.Unlock()
+		if !out.After(begun.Add(time.Minute)) {
+			t.Fatalf("the fixture: the relay's clock is out %v on", out.Sub(begun))
+		}
+		_, _, _, _, err = cp.handOut(connsPerSlot, false) // mints for the vacant slot: the relay lands, due by its mark and under its clock
+		var park *poolParkError
+		cp.mu.Lock()
+		landed := cp.pool[1].creds != nil && cp.dialNowLocked(1) == relayB
+		claimed := !cp.health.rec[relayB].claimedUntil.IsZero()
+		cp.mu.Unlock()
+		if !errors.As(err, &park) || !landed {
+			t.Fatalf("behind the mint: a park %v, the relay in its slot %v — want both", errors.As(err, &park), landed)
+		}
+		if claimed {
+			t.Errorf("the parked connection holds the relay's re-try")
+		}
+		for time.Now().Before(out.Add(time.Second)) { // the connection waits its relay's clock out, asking on every wake and once a second
+			select {
+			case <-park.wake:
+			case <-time.After(time.Second):
+			}
+			if addr, _, _, _, err = cp.handOut(connsPerSlot, false); err == nil {
+				break
+			}
+			if !errors.As(err, &park) {
+				t.Fatalf("waiting the clock out: no seat and no park")
+			}
+		}
+		if at := time.Since(begun).Round(time.Second); err != nil || addr != relayB || at != out.Sub(begun).Round(time.Second) {
+			t.Errorf("seated %v, on the relay %v, %v on — want its re-try dialled when its clock is out, %v on", err == nil, addr == relayB, at, out.Sub(begun).Round(time.Second))
+		}
+	})
+}
+
+// A start beside relays left unanswered, their re-tries then due under their quota clocks (the world traced: a mixed
+// list, the own relay refused by the peer far off, VK's pair named again, the cached credentials in their last half
+// hour): the mints let through inside the pause landed both relays under their clocks, each had its re-try claimed
+// by an attempt that parked, and when the clocks ran out neither was due — the start was given up at its seventh
+// attempt. It is up when the clocks are out.
+func TestAStartIsUpWhenTheClocksOfRelaysDueByTheirMarksRunOut(t *testing.T) {
+	inFakeTime(t, "", func(t *testing.T) {
+		cp, _, _ := pausePool(t, 1, turnOverride{servers: []string{relayO + ":0", TURNServersVK}}, func(int) []string { return []string{relayA, relayB} })
+		for s := 0; s < 3; s++ {
+			if !cp.tryFill(s, false, 0) {
+				t.Fatalf("slot %d not filled", s)
+			}
+		}
+		time.Sleep(32 * time.Second)
+		cp.mu.Lock()
+		cp.health.peerFailed[relayO] = peerRelayMark{next: cp.health.now().Add(30 * time.Minute), retries: 6} // the own relay refused by the peer, its check half an hour off
+		cp.mu.Unlock()
+		type lease struct {
+			slot  int
+			creds *TURNCreds
+			addr  string
+		}
+		var out []lease
+		for conn := connsPerSlot; conn < 3*connsPerSlot; conn++ { // ten sessions on each of VK's relays
+			a, c, s, h, err := cp.handOut(conn, false)
+			if err != nil || s != conn/connsPerSlot {
+				t.Fatalf("conn %d: slot %d, seated %v", conn, s, err == nil)
+			}
+			cp.noteAllocatedAt(s, c, a, time.Now(), h)
+			out = append(out, lease{s, c, a})
+		}
+		cp.mu.Lock()
+		for _, relay := range []string{relayA, relayB} { // …which then left this path's attempts unanswered, with no verdict
+			cp.health.rec[relay] = &relayRecord{unanswered: 1, unansweredSince: cp.health.now(), lastStart: cp.health.now()}
+		}
+		cp.mu.Unlock()
+		cookieMu.Lock()
+		for id := range cookieCache {
+			staleInCacheLocked(t, id)
+		}
+		cookieMu.Unlock()
+		for _, l := range out {
+			cp.release(l.slot, l.creds, l.addr)
+		}
+		cp.invalidate() // a Resume: the pool empty, VK's relays under their quota clocks
+		start := time.Now()
+		cp.mu.Lock()
+		clock := cp.relayQuarantineUntilLocked(relayA)
+		cp.mu.Unlock()
+		ctx, cancel := context.WithCancel(context.Background())
+		var on string
+		seen, done := bootstrapUnderTest(cp, ctx, func(p *Proxy) error {
+			a, _, _, _, err := p.resolveTURNAddr(context.Background(), 0, false)
+			if err == nil {
+				on = a
+			}
+			return err
+		})
+		up, gaveUp := time.Duration(-1), false
+		for time.Since(start) < 6*time.Minute && up < 0 && !gaveUp {
+			time.Sleep(100 * time.Millisecond)
+			if c := seen(); len(c) > 0 && c[len(c)-1].err == nil {
+				up = c[len(c)-1].at.Sub(start).Round(time.Second)
+			}
+			select {
+			case <-done:
+				gaveUp = true
+			default:
+			}
+		}
+		cancel()
+		if !gaveUp {
+			<-done
+		}
+		if want := clock.Sub(start).Round(time.Second); gaveUp || up != want || (on != relayA && on != relayB) {
+			t.Errorf("given up %v, up at the clocks' end %v, on one of VK's relays %v — want up when their clocks are out, %v on", gaveUp, up == want, on == relayA || on == relayB, want)
+		}
+	})
+}
+
+// A credential that waits on its relay's clock with every relay it names MARKED has no relay to dial — whether the
+// mark's re-try is due or not: the pause holds it, and a mint behind the pause may replace it. Over a UDP relay leg
+// the clock runs ten minutes: the slot's relay due by its mark at the 15th second, the credential landed out of the
+// cache, and VK ready to name another pair — the mint at the pause's end replaces it, asks VK and seats the start on
+// the new pair. (Until the re-try's claim was taken only for a seat this held by a defect: the claim, run out, made
+// the relay «not due». With the re-try intact and «due» read as a relay to dial, the start waited the clock out and
+// was given up.) The control: VK naming the same pair — the asking bounded by the pause, as for any marked relay.
+func TestACredentialWaitingOnAMarkedRelaysClockIsReplacedBehindThePause(t *testing.T) {
+	for _, newPair := range []bool{true, false} {
+		inFakeTime(t, fmt.Sprintf("VK names another pair %v", newPair), func(t *testing.T) {
+			pair := []string{relayA, relayB}
+			cp, asked, fetched := pausePoolOver(t, false, 1, turnOverride{}, func(int) []string { return pair })
+			for s := 0; s < 2; s++ {
+				if !cp.tryFill(s, false, 0) {
+					t.Fatalf("slot %d not filled", s)
+				}
+			}
+			a, c, s, h, err := cp.handOut(0, false) // a session on the first relay: its clock runs from its end
+			if err != nil || a != relayA {
+				t.Fatalf("the first relay's session: on it %v, seated %v", a == relayA, err == nil)
+			}
+			cp.noteAllocatedAt(s, c, a, time.Now(), h)
+			time.Sleep(31 * time.Second)
+			cp.release(s, c, a)
+			time.Sleep(time.Second)
+			marked := time.Now()
+			soon := func(relay string, in time.Duration) {
+				cp.mu.Lock()
+				cp.health.rec[relay] = &relayRecord{dead: true, deadSince: marked.Add(-time.Hour), retried: marked.Add(in - probeBackoff(0))}
+				cp.mu.Unlock()
+			}
+			soon(relayA, 20*time.Second)
+			type lease struct {
+				slot  int
+				creds *TURNCreds
+				addr  string
+			}
+			var out []lease
+			for conn := connsPerSlot; conn < 2*connsPerSlot; conn++ { // ten sessions on the second relay
+				a, c, s, h, err := cp.handOut(conn, false)
+				if err != nil || s != 1 {
+					t.Fatalf("conn %d: slot %d, seated %v", conn, s, err == nil)
+				}
+				cp.noteAllocatedAt(s, c, a, time.Now(), h)
+				out = append(out, lease{s, c, a})
+			}
+			soon(relayB, 15*time.Second)
+			if _, _, _, _, err := cp.handOut(0, false); err == nil { // the first slot's connection: its re-mint is named the same pair — the pause begins
+				t.Fatalf("the first slot's connection was seated")
+			}
+			time.Sleep(2 * time.Second)
+			for _, l := range out {
+				cp.release(l.slot, l.creds, l.addr)
+			}
+			cp.mu.Lock()
+			c = cp.pool[1].creds
+			pauseEnd := cp.deadMintUntil
+			cp.mu.Unlock()
+			cp.invalidateEntry(1, c)
+			if newPair {
+				pair = []string{relayE, relayF}
+			}
+			start := time.Now()
+			*asked, *fetched = 0, nil
+			ctx, cancel := context.WithCancel(context.Background())
+			var on string
+			seen, done := bootstrapUnderTest(cp, ctx, func(p *Proxy) error {
+				a, _, _, _, err := p.resolveTURNAddr(context.Background(), 0, false)
+				if err == nil {
+					on = a
+				}
+				return err
+			})
+			up, gaveUp := time.Duration(-1), false
+			for time.Since(start) < 6*time.Minute && up < 0 && !gaveUp {
+				time.Sleep(100 * time.Millisecond)
+				if c := seen(); len(c) > 0 && c[len(c)-1].err == nil {
+					up = c[len(c)-1].at.Sub(start).Round(time.Second)
+				}
+				select {
+				case <-done:
+					gaveUp = true
+				default:
+				}
+			}
+			cancel()
+			if !gaveUp {
+				<-done
+			}
+			if newPair {
+				if want := pauseEnd.Sub(start).Round(time.Second); gaveUp || up != want || on != relayE || *asked != 1 {
+					t.Errorf("given up %v, up at the pause's end %v, on the new pair %v, VK asked %d — want up at the pause's end, %v on, on the new pair, one request", gaveUp, up == want, on == relayE, *asked, want)
+				}
+				return
+			}
+			if !gaveUp || *asked > 2 || len(*fetched) > 6 { // (ten minutes of clocks: no seat inside a start's three and a half)
+				t.Errorf("VK naming the same pair: given up %v, VK asked %d, minted %d times — want the asking bounded by the pause", gaveUp, *asked, len(*fetched))
+			}
+		})
+	}
+}
+
+// The moment a credential that waits on a marked relay's clock can be dialled — the clock's end — is a moment the
+// park knows: beside a blocked credential «nothing comes due before the pause's end» is false while such a clock
+// runs out inside the pause, and no mint is let through to ask VK ahead of it. Two calls: the first relay's slot
+// blocked, the second relay's credential due by its mark and under a clock that ends inside the pause, the other
+// call's slots vacant with their relays under clocks that outlast it.
+func TestAClockRunningOutInsideThePauseIsSomethingDue(t *testing.T) {
+	inFakeTime(t, "", func(t *testing.T) {
+		pairs := [][]string{{relayA, relayB}, {relayE, relayF}}
+		cp, asked, fetched := pausePool(t, 2, turnOverride{}, func(call int) []string { return pairs[call] })
+		for s := 0; s < 4; s++ {
+			if !cp.tryFill(s, false, 0) {
+				t.Fatalf("slot %d not filled", s)
+			}
+		}
+		time.Sleep(32 * time.Second)
+		session := func(conn int, relay string) { // a session of ours on the relay, ended now
+			a, c, s, h, err := cp.handOut(conn, false)
+			if err != nil || a != relay {
+				t.Fatalf("conn %d: on its relay %v, seated %v", conn, a == relay, err == nil)
+			}
+			cp.noteAllocatedAt(s, c, a, time.Now(), h)
+			cp.release(s, c, a)
+		}
+		session(connsPerSlot, relayB)
+		time.Sleep(time.Minute)
+		session(2*connsPerSlot, relayE)
+		session(3*connsPerSlot, relayF)
+		markedFarOff(cp, relayA)
+		cp.mu.Lock()
+		cp.health.rec[relayB] = &relayRecord{dead: true, deadSince: time.Now().Add(-time.Hour), retried: time.Now().Add(-time.Hour)} // marked, its re-try due
+		cp.mu.Unlock()
+		for _, s := range []int{2, 3, 1} { // the other call's slots vacant; the second relay's filled anew under its clock — VK asked, the same pair: the pause begins
+			cp.mu.Lock()
+			c := cp.pool[s].creds
+			cp.mu.Unlock()
+			cp.invalidateEntry(s, c)
+		}
+		cp.tryFill(1, false, 0)
+		begun := time.Now()
+		cp.mu.Lock()
+		blocked := cp.isFreshLocked(0) && !cp.hasRelayLocked(0)
+		waits := cp.waitsMarkedLocked(1)
+		out, pauseEnd := cp.relayQuarantineUntilLocked(relayB), cp.deadMintUntil
+		later := cp.relayQuarantineUntilLocked(relayE)
+		cp.mu.Unlock()
+		if !blocked || !waits || !out.After(begun.Add(40*time.Second)) || !out.Before(pauseEnd) || !later.After(pauseEnd) {
+			t.Fatalf("the world is not the one named: the first slot blocked %v, the second waits on its marked relay's clock %v, that clock out %v on, the pause's end %v on, the other call's clocks out %v on", blocked, waits, out.Sub(begun), pauseEnd.Sub(begun), later.Sub(begun))
+		}
+		time.Sleep(31 * time.Second) // (past the minter's floor: a mint let through would ask VK)
+		*asked, *fetched = 0, nil
+		_, _, _, _, err := cp.handOut(0, false)
+		var park *poolParkError
+		if !errors.As(err, &park) || *asked != 0 || len(*fetched) != 0 {
+			t.Fatalf("with a clock running out inside the pause: a park %v, VK asked %d, minted for %v — want a park and neither", errors.As(err, &park), *asked, *fetched)
+		}
+		select {
+		case <-park.wake:
+		case <-time.After(10 * time.Minute):
+			t.Fatalf("never woken")
+		}
+		addr, _, _, _, err := cp.handOut(0, false)
+		if at := time.Since(begun).Round(time.Second); err != nil || addr != relayB || at != out.Sub(begun).Round(time.Second) || *asked != 0 {
+			t.Errorf("woken %v on: seated %v, on the second relay %v, VK asked %d — want its re-try dialled when its clock is out, %v on, no request", at, err == nil, addr == relayB, *asked, out.Sub(begun).Round(time.Second))
+		}
+	})
 }

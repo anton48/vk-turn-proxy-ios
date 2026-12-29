@@ -2818,7 +2818,7 @@ func (cp *credPool) mintTargetLocked(connIdx, ownSlot int) int {
 				continue
 			}
 			e := cp.pool[slot]
-			blocked := e.creds != nil && !cp.health.hasCandidate(cp.candidatesLocked(slot)) && cp.mintBringsLocked(slot, unanswered) // every relay it names is marked: a fresh mint may bring others
+			blocked := e.creds != nil && (!cp.health.hasCandidate(cp.candidatesLocked(slot)) || cp.waitsMarkedLocked(slot)) && cp.mintBringsLocked(slot, unanswered) // every relay it names is marked — and none due, or none to be dialled before its clock is out: a fresh mint may bring others
 			benched := e.creds != nil && cp.mintMayHelpLocked(slot, cp.peekAddrLocked(slot, connIdx), now)
 			if e.creds != nil && (benched || blocked) && e.active == 0 && !e.fetching && !now.Before(e.cooldownUntil) {
 				target = slot
@@ -3150,8 +3150,18 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr strin
 			// its relay's seats may still be held by leases that ended a
 			// minute ago (the relay's clock made it pending at placement; the
 			// user's review of 451: handed out with fresh=false, active=1).
-			dial, ok := cp.pickAddrLocked(got, connIdx)
-			if !ok {
+			//
+			// 🚫 Judged on the address a pick WOULD name (peekAddrLocked), the pick
+			// itself — which reserves a marked relay's due re-try for this
+			// connection — taken behind the checks, as every other hand-out does
+			// (pickAcquireSlotLocked judges on a peek). Picked first, a relay due
+			// by its mark and still under its quota clock had its re-try claimed
+			// by a connection that then parked: nobody dialled it, the claim ran
+			// out, and the re-try was booked as FAILED — the next one two minutes
+			// off, with the clock long out by then (traced in a start that was
+			// given up: two relays so, the seventh attempt spent on a re-mint).
+			dial := cp.peekAddrLocked(got, connIdx)
+			if dial == "" {
 				park := cp.relayParkLocked(connIdx, got)
 				cp.mu.Unlock()
 				cp.saveToDisk()
@@ -3185,6 +3195,17 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr strin
 				cp.saveToDisk()
 				log.Printf("credpool: conn %d: slot %d's credential was issued again with its %d previous holders still out — kept, no seat until they release", connIdx, got, held)
 				return "", nil, -1, 0, &poolParkError{msg: fmt.Sprintf("credpool: slot %d's credential was issued again with its %d previous holders still out — parking until they release", got, held), wake: wake}
+			}
+			if picked, ok := cp.pickAddrLocked(got, connIdx); !ok || (picked != dial && !cp.seatableOnLocked(got, picked)) {
+				// (The pick names another address than the one judged, and that
+				// one has no seat — the looks are a moment apart: parked, as
+				// with nothing to dial.)
+				park := cp.relayParkLocked(connIdx, got)
+				cp.mu.Unlock()
+				cp.saveToDisk()
+				return "", nil, -1, 0, park
+			} else {
+				dial = picked
 			}
 			cp.spendSilentRunLocked(connIdx, runSeen) // the credential this very ask minted: where its run of silent relays stood, that was the run's one refusal (credpool_relay.go)
 			hand := cp.handOutLocked(connIdx, got, dial)
