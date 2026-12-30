@@ -417,18 +417,19 @@ func TestEveryParkIsWokenAtAPendingClocksEnd(t *testing.T) {
 		atTheClock(t, parkAndWait(t, cp, 25, "fresh credential is pending"))
 	})
 	// The clock runs out while the hand-out is under way (here: during its
-	// mint). It was pending when the hand-out was asked — announced at once.
+	// mint). The hand-out, about to park behind that mint, asks the pool once
+	// more and is seated there — no park at all. (Until 2026-12-30 it parked
+	// and was woken at once, the clock's end armed from the moment it was
+	// ASKED — and asked again: a seat by two asks. What it parked on, though,
+	// was the wake channel of AFTER whatever was announced during the mint.)
 	t.Run("the clock runs out inside the hand-out", func(t *testing.T) {
 		cp := pool(t, 3, 30, minted(150*time.Millisecond))
 		cp.mu.Lock()
 		cp.relayUsedAt[relayC] = time.Now()
 		cp.mu.Unlock()
 		pending(cp, 1, relayB, 50*time.Millisecond)
-		if took := parkAndWait(t, cp, 25, "fresh credential is pending"); took > 200*time.Millisecond {
-			t.Fatalf("woken after %s — the clock was out before the park; want the wake at once", took.Round(time.Millisecond))
-		}
 		if _, _, slot, err := cp.get(25, false); err != nil || slot != 1 {
-			t.Fatalf("after the wake: slot %d, %v — want a seat on slot 1", slot, err)
+			t.Fatalf("slot %d, seated %v — want the slot whose clock ran out inside the mint, at once", slot, err == nil)
 		}
 	})
 	// A hand-out that SEATS the connection wakes nobody, whatever else pends.

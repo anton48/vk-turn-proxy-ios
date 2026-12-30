@@ -3165,6 +3165,15 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr strin
 				return "", nil, -1, 0, park
 			}
 			if until := cp.barredUntilLocked(got, dial); time.Now().Before(until) {
+				// 🚫 …but first the pool once more (seatElsewhereLocked): the mint ran
+				// with the lock let go, and a seat that came meanwhile was told to
+				// the connections that WAITED — this one was minting.
+				if addr, cr, slot, hand, ok := cp.seatElsewhereLocked(connIdx, ownSlot); ok {
+					cp.mu.Unlock()
+					cp.saveToDisk()
+					log.Printf("credpool: conn %d minted slot %d, whose relay is not to be dialled yet — seated on slot %d meanwhile (%s)", connIdx, got, slot, addr)
+					return addr, cr, slot, hand, nil
+				}
 				wait := time.Until(until).Round(time.Second)
 				cp.armHealthWakeLocked(until)
 				wake := cp.slotAvailableCh
@@ -3183,6 +3192,12 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr strin
 			// the credential is kept and we park: those holders' releases
 			// announce the room.
 			if !cp.roomOnLocked(got, dial) {
+				if addr, cr, slot, hand, ok := cp.seatElsewhereLocked(connIdx, ownSlot); ok { // (as above: the pool once more before the park)
+					cp.mu.Unlock()
+					cp.saveToDisk()
+					log.Printf("credpool: conn %d minted slot %d, whose relay has no seat left — seated on slot %d meanwhile (%s)", connIdx, got, slot, addr)
+					return addr, cr, slot, hand, nil
+				}
 				held := cp.seatsOnLocked(got, dial)
 				wake := cp.slotAvailableCh
 				cp.mu.Unlock()

@@ -542,6 +542,15 @@ func TestARelayWithoutAQuotaIsNotBarredByARefusal(t *testing.T) {
 		cp.pool = []credPoolEntry{{}}
 		cp.mu.Unlock()
 		cp.markSaturatedAt(0, old, relayO, time.Now(), 0)
+		// Asked of the bar itself: a hand-out that finds its minted relay barred looks at the pool once more
+		// (seatElsewhereLocked) and is seated on that very relay by the pick, whose own look knows a relay
+		// without a quota — the address below says nothing of the bar any more.
+		cp.mu.Lock()
+		bar, until := cp.relayBarLocked(relayO), cp.barredUntilLocked(0, relayO)
+		cp.mu.Unlock()
+		if !bar.IsZero() || !until.IsZero() {
+			t.Errorf("the relay without a quota barred by its refusal: a bar %v, barred %v — want neither", !bar.IsZero(), !until.IsZero())
+		}
 		if a, _, _ := asked(cp, 0); a != relayO {
 			t.Fatalf("a connection is handed %q, want the relay without a quota", label(a))
 		}

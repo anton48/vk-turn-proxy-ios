@@ -4710,3 +4710,121 @@ func TestTheLastLeaseOfASlotTheListSwitchedOffWakesNobody(t *testing.T) {
 		}
 	})
 }
+
+// A hand-out that would park behind its OWN mint asks the pool once more. The mint runs with the lock let go, for as
+// long as VK takes — a second here. Inside that second the own relay's re-try comes due, another connection is seated
+// on it, it answers, and the pool tells everyone who waits. The connection that was minting was not among them: its
+// mint lands a VK relay it cannot be seated on yet — under its clock; or every seat of it still out — and it parked on
+// THAT, with the wake channel of after the announcement: a seat stood free on the own relay and the connection came
+// back on its own timer, thirty seconds on (the model of an outage: one connection of thirty, half a minute behind
+// the rest). Not while the path-change pause runs — no seat is handed then.
+func TestBehindItsOwnMintAHandOutAsksThePoolOnceMore(t *testing.T) {
+	for _, world := range []string{"the minted relay under its clock", "the minted relay full", "the path-change pause begun inside the mint"} {
+		inFakeTime(t, world, func(t *testing.T) {
+			var cp *credPool
+			pause := world == "the path-change pause begun inside the mint"
+			cookieTestMode(t, callURLs(1)...)
+			asked := 0
+			standInForVK(func(ctx context.Context, linkID, _ string) (*TURNCreds, error) {
+				asked++
+				if asked > 1 { // (the fixture's own fills answer at once)
+					time.Sleep(time.Second) // VK's answer takes a second
+					if pause {
+						cp.mu.Lock()
+						cp.pauseAcquireUntil = time.Now().Add(20 * time.Second) // a path change, inside the mint
+						cp.mu.Unlock()
+					}
+				}
+				return &TURNCreds{Username: futureUser(fmt.Sprintf("%s-%d", linkID, asked)), Password: "p", Address: relayA, Addresses: []string{relayA, relayB}}, nil
+			})
+			cp = newCredPool(context.Background(), 3, 2*time.Minute, "", func(_ bool, slot int) (string, *TURNCreds, error) {
+				mctx, done := context.WithTimeout(context.Background(), cookieMintTime)
+				defer done()
+				c, err := cookieCredForSlot(mctx, slot, cp.overrideServers(), cp.heldRelaysExcept(slot), cp.quarantinedRelays(), cp.unansweredRelays())
+				if err != nil {
+					return "", nil, fmt.Errorf("mint: %w", err)
+				}
+				return c.Address, c, nil
+			}, withControlTCP(true))
+			cp.setOverride(turnOverride{servers: []string{relayO + ":0", TURNServersVK}})
+			cp.setColdStartTarget(30)
+			for s := 0; s < 3; s++ {
+				if !cp.tryFill(s, false, 0) {
+					t.Fatalf("slot %d not filled", s)
+				}
+			}
+			time.Sleep(32 * time.Second)
+			markedFarOff(cp, relayO) // (the own relay takes every connection while it answers: out of the way for the fixture's sessions)
+			full := world == "the minted relay full"
+			for s := 1; s <= 2; s++ {
+				sessions := 1 // a session on each VK relay, ended now: its clock runs
+				if full {
+					sessions = connsPerSlot // …or ten, and they stay
+				}
+				var c *TURNCreds
+				for i := 0; i < sessions; i++ {
+					a, cr, slot, h, err := cp.handOut(s*connsPerSlot+i, false)
+					if err != nil || slot != s {
+						t.Fatalf("slot %d: conn %d handed slot %d, seated %v", s, s*connsPerSlot+i, slot, err == nil)
+					}
+					cp.noteAllocatedAt(slot, cr, a, time.Now(), h)
+					if !full {
+						cp.release(slot, cr, a)
+					}
+					c = cr
+				}
+				if s == 1 || !full {
+					cp.invalidateEntry(s, c) // the slot vacant: the next ask for it goes to a mint
+				}
+			}
+			cookieMu.Lock()
+			for id := range cookieCache { // …and the minter's cached credential in its last half hour: that mint asks VK
+				staleInCacheLocked(t, id)
+			}
+			cookieMu.Unlock()
+			start := time.Now()
+			cp.mu.Lock()
+			cp.health.rec[relayO] = &relayRecord{dead: true, deadSince: start.Add(-time.Hour), retried: start.Add(500*time.Millisecond - probeBackoff(0))} // the own relay's re-try due in half a second
+			cp.mu.Unlock()
+			before := asked
+			type seat struct {
+				at time.Duration
+				on string
+			}
+			ask := func(conn int, wait time.Duration) seat {
+				time.Sleep(wait)
+				for time.Since(start) < 3*time.Minute {
+					a, c, s, h, err := cp.handOut(conn, false)
+					if err == nil {
+						cp.noteAllocatedAt(s, c, a, time.Now(), h) // the relay answers
+						return seat{time.Since(start).Round(100 * time.Millisecond), a}
+					}
+					var park *poolParkError
+					if !errors.As(err, &park) {
+						t.Errorf("conn %d: no seat and no park", conn)
+						return seat{-1, ""}
+					}
+					select {
+					case <-park.wake:
+					case <-time.After(30 * time.Second): // its own timer
+					}
+				}
+				return seat{-1, ""}
+			}
+			minting, other := make(chan seat, 1), make(chan seat, 1)
+			go func() { minting <- ask(connsPerSlot+5, 0) }()     // its own slot vacant: the ask goes into a mint at once
+			go func() { other <- ask(0, 600*time.Millisecond) }() // the own relay's connection, asking as the re-try comes due
+			x, y := <-minting, <-other
+			if y.at != 600*time.Millisecond || y.on != relayO || asked-before != 1 {
+				t.Fatalf("the world is not the one named: the other connection seated %v on, on the own relay %v, VK asked %d", y.at, y.on == relayO, asked-before)
+			}
+			want := time.Second // the moment its mint is back
+			if pause {
+				want = 31 * time.Second // …its own timer: nothing is handed inside the pause (and nothing announces this fixture's)
+			}
+			if x.at != want || x.on != relayO {
+				t.Errorf("the connection that was minting: seated %v on, on the own relay %v — want %v on, on the own relay", x.at, x.on == relayO, want)
+			}
+		})
+	}
+}

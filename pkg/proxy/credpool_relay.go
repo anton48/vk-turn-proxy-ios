@@ -1293,6 +1293,30 @@ func (cp *credPool) blockedForMintLocked(slot int, unanswered []string) bool {
 	return (!cp.health.hasCandidate(cp.candidatesLocked(slot)) || cp.waitsMarkedLocked(slot)) && cp.mintBringsLocked(slot, unanswered)
 }
 
+// seatElsewhereLocked: a hand-out about to PARK behind its own mint — the
+// credential it minted cannot seat it: its relay under its clock or a bar, or
+// full — asks the pool's pick once more, as the path of a failed mint does.
+// The mint ran with the lock let go, for as long as VK took. A seat that came
+// meanwhile — the own relay answering again, a relay's clock run out — was
+// announced to the connections that WAITED, and this one was not among them:
+// its park took the wake channel of AFTER that announcement, and it came back
+// on its own timer — two to seven seconds, or a dormancy — with a seat
+// standing free all the while (the model of an outage: one connection of
+// thirty, thirty seconds behind the rest). 🚫 Not while the path-change pause
+// runs: no seat is handed then (handOut's first gate). ok=false: no seat —
+// the caller parks as it was about to. Caller holds cp.mu.
+func (cp *credPool) seatElsewhereLocked(connIdx, ownSlot int) (addr string, creds *TURNCreds, slot int, hand uint64, ok bool) {
+	if time.Now().Before(cp.pauseAcquireUntil) {
+		return "", nil, -1, 0, false
+	}
+	slot, addr, _, ok = cp.pickForHandOutLocked(connIdx, ownSlot, false)
+	if slot < 0 || !ok {
+		return "", nil, -1, 0, false
+	}
+	hand = cp.handOutLocked(connIdx, slot, addr)
+	return addr, cp.pool[slot].creds, slot, hand, true
+}
+
 // replaceableLocked: slot's credential is one the mint's second pass replaces
 // for a connection that would dial relayOf() on it — nobody holds it, no fetch
 // is out for the slot, no mint pause runs on it, and it is BLOCKED (no relay
