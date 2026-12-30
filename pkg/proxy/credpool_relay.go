@@ -1171,7 +1171,7 @@ func (cp *credPool) healthParkLocked() error {
 	if blocked == 0 && (!inPause || way()) {
 		return nil
 	}
-	if len(cp.override.servers) > 0 {
+	if len(cp.override.servers) > 0 && !cp.health.looking {
 		go cp.reresolveOverride("every relay of the list marked unreachable", true) // DNS may name another relay by now (#105)
 	}
 	fixedList := blocked > 0 && len(cp.override.servers) > 0 && !cp.override.hasVK()
@@ -1286,12 +1286,41 @@ func (cp *credPool) waitsMarkedLocked(slot int) bool {
 // blockedForMintLocked: slot's credential has no relay to dial — every relay it
 // names marked and none due, or the re-try's own relay under its clock or a bar
 // (waitsMarkedLocked) — and a mint has something to bring there (mintBringsLocked).
-// What the mint's second pass replaces once nobody holds it (mintTargetLocked),
-// and what the release of its last lease announces (release) — ONE answer for
-// both: the second is the moment the first turns true. (Asked of a slot that
-// holds a credential: both callers see to that.) Caller holds cp.mu.
+// One of the two reasons the mint's second pass replaces a credential nobody
+// holds (replaceableLocked). (Asked of a slot that holds a credential: its
+// caller sees to that.) Caller holds cp.mu.
 func (cp *credPool) blockedForMintLocked(slot int, unanswered []string) bool {
 	return (!cp.health.hasCandidate(cp.candidatesLocked(slot)) || cp.waitsMarkedLocked(slot)) && cp.mintBringsLocked(slot, unanswered)
+}
+
+// replaceableLocked: slot's credential is one the mint's second pass replaces
+// for a connection that would dial relayOf() on it — nobody holds it, no fetch
+// is out for the slot, no mint pause runs on it, and it is BLOCKED (no relay
+// to dial, a mint has something to bring: blockedForMintLocked) or BENCHED
+// under a bar a mint may answer (mintMayHelpLocked, on that relay). The pass's
+// own test (mintTargetLocked) and what the release of a last lease asks
+// (lastLeaseOpensMintLocked) — ONE answer for both. Caller holds cp.mu.
+func (cp *credPool) replaceableLocked(slot int, relayOf func() string, unanswered []string, now time.Time) bool {
+	e := cp.pool[slot]
+	blocked := cp.blockedForMintLocked(slot, unanswered)
+	benched := e.creds != nil && cp.mintMayHelpLocked(slot, relayOf(), now)
+	return e.creds != nil && (benched || blocked) && e.active == 0 && !e.fetching && !now.Before(e.cooldownUntil)
+}
+
+// lastLeaseOpensMintLocked: the release of slot's last lease — it was on relay
+// — has opened the slot for a mint: the second pass would take it now
+// (replaceableLocked), and a hand-out asked this moment REACHES that pass —
+// not while the path-change pause runs, nor behind the relay-health park (the
+// dead-mint pause holds a re-mint) or the quota breaker's pause
+// (mintGatesOpenLocked). Caller holds cp.mu.
+func (cp *credPool) lastLeaseOpensMintLocked(slot int, relay string, now time.Time) bool {
+	if cp.configuredOffLocked(slot) || now.Before(cp.pauseAcquireUntil) {
+		return false
+	}
+	if !cp.replaceableLocked(slot, func() string { return relay }, cp.unansweredRelaysLocked(), now) {
+		return false
+	}
+	return cp.mintGatesOpenLocked(now)
 }
 
 // vacantSlotLocked: some slot stands vacant for a mint that has something to
@@ -1521,7 +1550,7 @@ func (cp *credPool) mintBringsLocked(slot int, unanswered []string) bool {
 // counts sleep in its clock and that is not shown there), its callback is on
 // its way and nothing is armed over it.
 func (cp *credPool) armHealthWakeLocked(at time.Time) {
-	if at.IsZero() {
+	if at.IsZero() || cp.health.looking { // (a look arms nothing: relayHealth.look)
 		return
 	}
 	now := time.Now()
@@ -1658,13 +1687,20 @@ func (cp *credPool) lookOfWaiter(connIdx int) waiterLook {
 	if _, addr, _, ok := cp.askPeekLocked(connIdx, asked); ok {
 		return waiterLook{on: addr, ask: true, left: addr == cp.peerProbe.primary && cp.peerProbeReservedLocked(connIdx)}
 	}
+	return waiterLook{mint: cp.mintGatesOpenLocked(asked) && cp.mintTargetLocked(connIdx, ownSlot) >= 0}
+}
+
+// mintGatesOpenLocked: the gates a hand-out passes before it chooses a mint's
+// target, in its order — the relay-health park (asked as a parked hand-out
+// asks it: its wake is armed) and the quota breaker's pause. What a waiter is
+// told (lookOfWaiter) and what a release asks before it announces a slot
+// opened for a mint (lastLeaseOpensMintLocked). Caller holds cp.mu.
+func (cp *credPool) mintGatesOpenLocked(asked time.Time) bool {
 	if cp.healthParkLocked() != nil {
-		return waiterLook{}
+		return false
 	}
-	if _, paused := cp.mintPausedLocked(asked); paused {
-		return waiterLook{}
-	}
-	return waiterLook{mint: cp.mintTargetLocked(connIdx, ownSlot) >= 0}
+	_, paused := cp.mintPausedLocked(asked)
+	return !paused
 }
 
 // beginMintPauseLocked is the ONE place a mint pause begins: a mint into slot

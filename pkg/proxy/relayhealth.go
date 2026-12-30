@@ -149,6 +149,9 @@ type relayHealth struct {
 	// from it (zero: never, or nobody knows) — the pool's, asked under its
 	// lock (credpool_relay.go, heardOnRelayLocked). nil: no such clock.
 	heardOn func(addr string) time.Time
+	// looking: a question is being asked for one who only looks (look) —
+	// nothing of it is kept, and the pool arms no wake.
+	looking bool
 }
 
 type peerRelayMark struct {
@@ -298,12 +301,22 @@ func (h *relayHealth) heardBeside(addr string, r *relayRecord) bool {
 // gone, where the next ask, finding that session's connection handed out
 // anew, hears nothing. The same question, the same answer, the record as it
 // was. (A run-out claim settled on the way is a fact whoever meets it.)
+//
+// 🚫 Nor is a WAKE armed by it (looking — credPool.armHealthWakeLocked): the
+// pool keeps one wake, the earliest moment asked for, and a hand-out that
+// parks arms the moment it waits for. The health's park, asked by a release,
+// armed the dead-mint pause's moments for nobody — and the wake that came of
+// it took the bootstrap's one early attempt of an interval, or brought it
+// forward (the tables of small worlds, with it: a start 128 worlds sooner and
+// 64 later in one table, 128 later in another).
 func (h *relayHealth) look(question func() bool) bool {
 	kept := make(map[*relayRecord]time.Time, len(h.rec))
 	for _, r := range h.rec {
 		kept[r] = r.voiceAt
 	}
+	h.looking = true
 	answer := question()
+	h.looking = false
 	for r, voice := range kept {
 		r.voiceAt = voice
 	}

@@ -2817,10 +2817,7 @@ func (cp *credPool) mintTargetLocked(connIdx, ownSlot int) int {
 				// b7a5584: four slots filled, then a fixed list of two).
 				continue
 			}
-			e := cp.pool[slot]
-			blocked := cp.blockedForMintLocked(slot, unanswered) // no relay to dial, and a fresh mint may bring others
-			benched := e.creds != nil && cp.mintMayHelpLocked(slot, cp.peekAddrLocked(slot, connIdx), now)
-			if e.creds != nil && (benched || blocked) && e.active == 0 && !e.fetching && !now.Before(e.cooldownUntil) {
+			if cp.replaceableLocked(slot, func() string { return cp.peekAddrLocked(slot, connIdx) }, unanswered, now) {
 				target = slot
 				break
 			}
@@ -3430,21 +3427,30 @@ func (cp *credPool) release(slot int, creds *TURNCreds, addr string) {
 		}
 	}
 	// …or the slot has become a mint's TARGET: this was the last lease of a
-	// credential with no relay to dial that a mint has something to bring for
-	// (blockedForMintLocked). The mint's second pass replaces such a credential
-	// only once NOBODY holds it (mintTargetLocked) — and that moment is this
-	// release. 🚫 Unannounced, a connection parked on «no slot to mint for» came
-	// back on its own timer: two to seven seconds, or a dormancy of thirty to
-	// sixty. A phone, 2026-12-29 (build 524): twenty sessions on two relays that
-	// could no longer reach the server ended one behind another; the first
-	// release took the relay off its cap and woke everyone while the slot's
-	// other leases were still out, the last one woke nobody, and the pair the
-	// minter held was handed two seconds later by the luck of one connection's
-	// timer.
+	// credential the mint's second pass replaces once NOBODY holds it — one
+	// with no relay to dial, or under a bench a mint may answer
+	// (replaceableLocked) — and that moment is this release. 🚫 Unannounced, a
+	// connection parked on «no slot to mint for» came back on its own timer:
+	// two to seven seconds, or a dormancy of thirty to sixty. A phone,
+	// 2026-12-29 (build 524): twenty sessions on two relays that could no
+	// longer reach the server ended one behind another; the first release took
+	// the relay off its cap and woke everyone while the slot's other leases
+	// were still out, the last one woke nobody, and the pair the minter held
+	// was handed two seconds later by the luck of one connection's timer.
+	// 🚫 Announced only where a hand-out asked this moment would REACH that
+	// pass (lastLeaseOpensMintLocked: the hand-out's own gates): a wake is not
+	// free — the bootstrap makes one attempt ahead of its schedule an interval
+	// for it, and inside the dead-mint pause, which holds a re-mint, that
+	// attempt was refused and gone when the relay beside came due five seconds
+	// later (a review of 6accf87: up at the 60th second for the 36th).
 	// 🚫 A LOOK: nothing of it is kept (relayHealth.look) — the session ending
 	// here still stands in the tables a relay's voice is read from.
-	mintTarget := counted && cp.pool[slot].active == 0 && cp.health.look(func() bool {
-		return cp.blockedForMintLocked(slot, cp.unansweredRelaysLocked())
+	relay := addr
+	if !on {
+		relay = cp.dialNowLocked(slot) // the lease's relay is not on record: the one the slot's questions are asked of
+	}
+	mintTarget := cp.health.look(func() bool {
+		return cp.lastLeaseOpensMintLocked(slot, relay, now)
 	})
 	cp.mu.Unlock()
 	if slotBecomesUsable || mintTarget {
