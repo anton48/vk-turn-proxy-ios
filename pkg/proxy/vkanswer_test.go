@@ -4998,3 +4998,196 @@ func TestTheLastLeaseIsAnnouncedWhicheverRelayOfTheCredentialItWasOn(t *testing.
 		})
 	}
 }
+
+// slowCookiePool: cookie mode over the real minter, one call naming relayA and relayB, two slots, TCP. Once *slow is
+// set VK takes a second to answer — `inside` runs 0.6 s into it — and fails where *fail says so.
+func slowCookiePool(t *testing.T, slow, fail *bool, inside func()) *credPool {
+	t.Helper()
+	var cp *credPool
+	cookieTestMode(t, callURLs(1)...)
+	asked := 0
+	standInForVK(func(ctx context.Context, linkID, _ string) (*TURNCreds, error) {
+		asked++
+		if *slow {
+			time.Sleep(600 * time.Millisecond)
+			inside()
+			time.Sleep(400 * time.Millisecond)
+			if *fail {
+				return nil, errors.New("VK is down")
+			}
+		}
+		return &TURNCreds{Username: futureUser(fmt.Sprintf("%s-%d", linkID, asked)), Password: "p", Address: relayA, Addresses: []string{relayA, relayB}}, nil
+	})
+	cp = newCredPool(context.Background(), 2, 2*time.Minute, "", func(_ bool, slot int) (string, *TURNCreds, error) {
+		mctx, done := context.WithTimeout(context.Background(), cookieMintTime)
+		defer done()
+		c, err := cookieCredForSlot(mctx, slot, cp.overrideServers(), cp.heldRelaysExcept(slot), cp.quarantinedRelays(), cp.unansweredRelays())
+		if err != nil {
+			return "", nil, fmt.Errorf("mint: %w", err)
+		}
+		return c.Address, c, nil
+	}, withControlTCP(true))
+	cp.setColdStartTarget(2 * connsPerSlot)
+	for s := 0; s < 2; s++ {
+		if !cp.tryFill(s, false, 0) {
+			t.Fatalf("slot %d not filled", s)
+		}
+	}
+	time.Sleep(32 * time.Second)
+	return cp
+}
+
+// seatedWhen: conn asks `wait` behind start and sleeps on the pool's wake between its asks, a timer of thirty seconds
+// of its own beside it; the relay answers. When it is seated, and on which relay (-1: not in three minutes).
+func seatedWhen(cp *credPool, start time.Time, conn int, wait time.Duration) (at time.Duration, on string) {
+	time.Sleep(wait)
+	for time.Since(start) < 3*time.Minute {
+		a, c, s, h, err := cp.handOut(conn, false)
+		if err == nil {
+			cp.noteAllocatedAt(s, c, a, time.Now(), h)
+			return time.Since(start).Round(100 * time.Millisecond), a
+		}
+		wake := cp.slotAvailableChannel()
+		var park *poolParkError
+		if errors.As(err, &park) {
+			wake = park.wake
+		}
+		select {
+		case <-wake:
+		case <-time.After(30 * time.Second):
+		}
+	}
+	return -1, ""
+}
+
+// A hand-out that is seated ELSEWHERE behind its own mint still arms what it would have armed had it seated nobody.
+// The end of a hand-out arms the pool's wake for the nearest pending clock only where the hand-out parks; one that
+// lands a credential and is then seated on another slot is no park — and the connection parked BEFORE that mint
+// armed the ends there were then. relayA marked, its re-try due at 3 s, its quota clock out at 5 s; relayB's re-try
+// due at 0.6 s, one seat left on it. Connection 0 mints for a second, connection 2 parks at 0.1 s; the mint lands
+// relayA — nothing to dial — and connection 0 takes relayB's last seat. Connection 2 then sat its own timer out,
+// 30.1 s, with the one wake on record at the dead-mint pause's end, two minutes off (a review of 544efc1; before the
+// look at the pool reached that park both were seated at the fifth second).
+func TestAConnectionParkedBeforeAMintIsWokenAtTheMintedRelaysClockEnd(t *testing.T) {
+	inFakeTime(t, "", func(t *testing.T) {
+		slow, fail := false, false
+		cp := slowCookiePool(t, &slow, &fail, func() {})
+		a, c, s, h, err := cp.handOut(0, false) // relayA: a session, ended — its quota clock runs; its slot vacant
+		if err != nil || s != 0 || a != relayA {
+			t.Fatalf("conn 0: seated %v, slot %d, on relayA %v", err == nil, s, a == relayA)
+		}
+		cp.noteAllocatedAt(s, c, a, time.Now(), h)
+		cp.release(s, c, a)
+		cp.invalidateEntry(s, c)
+		for conn := connsPerSlot; conn < 2*connsPerSlot-1; conn++ { // relayB: nine seats out, one left
+			a, c, s, h, err := cp.handOut(conn, false)
+			if err != nil || s != 1 || a != relayB {
+				t.Fatalf("conn %d: seated %v, slot %d, on relayB %v", conn, err == nil, s, a == relayB)
+			}
+			cp.noteAllocatedAt(s, c, a, time.Now(), h)
+		}
+		cp.mu.Lock()
+		left := time.Until(cp.relayQuarantineUntilLocked(relayA))
+		cp.mu.Unlock()
+		time.Sleep(left - 5*time.Second) // five seconds of relayA's quota clock left
+		cookieMu.Lock()
+		for id := range cookieCache { // the minter's cached credential in its last half hour: the mint asks VK
+			staleInCacheLocked(t, id)
+		}
+		cookieMu.Unlock()
+		start := time.Now()
+		cp.mu.Lock()
+		cp.health.rec[relayA] = &relayRecord{dead: true, deadSince: start.Add(-time.Hour), retried: start.Add(3*time.Second - probeBackoff(0))}
+		cp.health.rec[relayB] = &relayRecord{dead: true, deadSince: start.Add(-time.Hour), retried: start.Add(600*time.Millisecond - probeBackoff(0))}
+		clock := time.Until(cp.relayQuarantineUntilLocked(relayA)).Round(time.Second)
+		cp.mu.Unlock()
+		if clock != 5*time.Second {
+			t.Fatalf("the world is not the one named: relayA's quota clock has %v left", clock)
+		}
+		slow = true
+		type seat struct {
+			at time.Duration
+			on string
+		}
+		minting, parked := make(chan seat, 1), make(chan seat, 1)
+		go func() { at, on := seatedWhen(cp, start, 0, 0); minting <- seat{at, on} }()
+		go func() { at, on := seatedWhen(cp, start, 2, 100*time.Millisecond); parked <- seat{at, on} }()
+		x, y := <-minting, <-parked
+		if x.at != time.Second || x.on != relayB {
+			t.Fatalf("the world is not the one named: the minting connection seated %v on, on relayB %v — want relayB's last seat when its mint is back", x.at, x.on == relayB)
+		}
+		if y.at != 5*time.Second || y.on != relayA {
+			t.Errorf("the connection parked before the mint: seated %v on, on relayA %v — want relayA when its clock is out, 5 s on", y.at, y.on == relayA)
+		}
+	})
+}
+
+// No seat is handed inside a path-change pause that BEGAN during the fetch. The pause is handOut's first gate — and
+// the fetch behind it runs with the lock let go, a second here: a path change 0.6 s in (the pool's own writer, five
+// seconds — what iOS's step through its own TUN between two interfaces sets) found the gate long passed, and the
+// hand-out seated its connection 0.4 s into the pause: on the credential it had minted; on the slot beside, where the
+// fetch failed; and there too where the slot had changed hands meanwhile (a review of 544efc1). Asked again behind the
+// fetch: the connection parks — or takes its mint's failure — and is seated when the pause's own timer wakes it; a
+// credential that landed stays.
+func TestNoSeatIsHandedInsideAPathChangePauseBegunDuringAFetch(t *testing.T) {
+	const minted, failed, changedHands = "the mint lands a credential that can be dialled", "the fetch fails, a seat free on the slot beside", "the slot changes hands, a seat free on the slot beside"
+	for _, world := range []string{minted, failed, changedHands} {
+		for _, change := range []bool{true, false} {
+			inFakeTime(t, fmt.Sprintf("%s; a path change inside the fetch %v", world, change), func(t *testing.T) {
+				slow, fail := false, false
+				var cp *credPool
+				var beside func()
+				cp = slowCookiePool(t, &slow, &fail, func() {
+					if change {
+						cp.ExtendPauseAcquireForTransition(5 * time.Second)
+					}
+					if world != minted {
+						beside() // a seat of the slot beside comes free inside the fetch
+					}
+					if world == changedHands {
+						cp.mu.Lock()
+						cp.pool[0] = credPoolEntry{gen: cp.pool[0].gen + 1}
+						cp.mu.Unlock()
+					}
+				})
+				for conn := connsPerSlot; conn < 2*connsPerSlot; conn++ { // the slot beside (relayB): its ten seats out
+					a, c, s, h, err := cp.handOut(conn, false)
+					if err != nil || s != 1 || a != relayB {
+						t.Fatalf("conn %d: seated %v, slot %d, on relayB %v", conn, err == nil, s, a == relayB)
+					}
+					cp.noteAllocatedAt(s, c, a, time.Now(), h)
+					beside = func() { cp.release(s, c, a) }
+				}
+				cp.mu.Lock()
+				old := cp.pool[0].creds
+				cp.mu.Unlock()
+				cp.invalidateEntry(0, old) // relayA's slot vacant, no clock on relayA: the ask for it goes to a mint
+				cookieMu.Lock()
+				for id := range cookieCache {
+					staleInCacheLocked(t, id)
+				}
+				cookieMu.Unlock()
+				fail = world == failed
+				start := time.Now()
+				slow = true
+				at, on := seatedWhen(cp, start, 0, 0)
+				want, relay := time.Second, relayA // the moment the fetch is back
+				if change {
+					want = 5600 * time.Millisecond // …the pause's end
+				}
+				if world != minted {
+					relay = relayB
+				}
+				if at != want || on != relay {
+					t.Errorf("seated %v on, on the relay expected %v — want %v on", at, on == relay, want)
+				}
+				cp.mu.Lock()
+				kept := cp.pool[0].creds != nil
+				cp.mu.Unlock()
+				if kept != (world == minted) {
+					t.Errorf("relayA's slot holds a credential %v — want %v (a credential that landed stays, pause or no pause)", kept, world == minted)
+				}
+			})
+		}
+	}
+}

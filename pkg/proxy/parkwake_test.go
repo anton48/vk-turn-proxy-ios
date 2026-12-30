@@ -185,8 +185,8 @@ func TestRetryWaitsTakeTheParkErrorsChannel(t *testing.T) {
 	}
 	c := string(creds)
 	parks := regexp.MustCompile(`&poolParkError\{`).FindAllStringIndex(c, -1)
-	if len(parks) != 7 {
-		t.Fatalf("creds.go constructs poolParkError %d times, want 7 (the pause, the relay-refusal breaker's mint pause, the cold-start cap, no slot; and behind a successful mint: a fresh credential naming only relays marked unreachable, one pending on its relay's quota clock, one issued again with all its previous holders still out)", len(parks))
+	if len(parks) != 8 {
+		t.Fatalf("creds.go constructs poolParkError %d times, want 8 (the pause, the relay-refusal breaker's mint pause, the cold-start cap, no slot; and behind a successful mint: the pause begun inside the fetch, a fresh credential naming only relays marked unreachable, one pending on its relay's quota clock, one issued again with all its previous holders still out)", len(parks))
 	}
 	// The parks behind a successful mint are made in ONE stretch that never lets
 	// the lock go — each takes the channel in its own literal — and leave through
@@ -212,8 +212,8 @@ func TestRetryWaitsTakeTheParkErrorsChannel(t *testing.T) {
 			t.Errorf("a park at creds.go offset %d does not capture the channel (`wake := cp.slotAvailableCh`) BEFORE cp.mu.Unlock() — a channel read after the unlock can already be the next one", m[0])
 		}
 	}
-	if behindMint != 3 {
-		t.Errorf("%d parks are made behind a successful mint — want 3", behindMint)
+	if behindMint != 4 {
+		t.Errorf("%d parks are made behind a successful mint — want 4", behindMint)
 	}
 	// The hand-out that ends in its mint's own failure: one site, the channel
 	// captured before the unlock like a park's.

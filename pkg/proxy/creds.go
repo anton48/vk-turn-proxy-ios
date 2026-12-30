@@ -3166,16 +3166,22 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr strin
 			var park *poolParkError
 			say := func() {} // the park's own line, said only where the connection does park
 			dial := ""
-			if !dialable {
+			if left := time.Until(cp.pauseAcquireUntil); left > 0 {
+				// 🚫 A path change INSIDE the fetch: the pause it began is asked again
+				// here, behind the fetch, before any seat — the first gate was passed
+				// a second ago, on the network that has since gone. The credential
+				// stays where it landed; the pause's own timer wakes the parked at
+				// its end. (A seat was handed 0.4 s into a five-second pause: a
+				// review of 544efc1 — iOS between two interfaces, OnPathTransition.)
+				park = &poolParkError{msg: fmt.Sprintf("credpool: paused for path-change settle, begun inside the mint for slot %d (%s remaining)", got, left.Round(time.Millisecond)), wake: cp.slotAvailableCh}
+			} else if !dialable {
 				park = &poolParkError{msg: fmt.Sprintf("credpool: the fresh credential in slot %d names only relays marked unreachable — parking", got), wake: cp.slotAvailableCh}
 			} else if dial = cp.peekAddrLocked(got, connIdx); dial == "" {
 				park = cp.relayParkLocked(connIdx, got)
 			} else if until := cp.barredUntilLocked(got, dial); time.Now().Before(until) {
-				// 🚫 The clock's end is armed whether this connection parks or is seated
-				// elsewhere: a credential has landed that a connection parked EARLIER
-				// knows nothing of — its park armed the ends there were then.
+				// (The clock's end is armed below, with every end a hand-out that seats
+				// nobody arms — whether this connection parks or is seated elsewhere.)
 				wait := time.Until(until).Round(time.Second)
-				cp.armHealthWakeLocked(until)
 				say = func() {
 					log.Printf("credpool: conn %d: the fresh credential in slot %d dials a relay whose seats may still be held — pending, usable in %s — parking", connIdx, got, wait)
 				}
@@ -3210,6 +3216,13 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr strin
 				// still slept its own timer out beside a free seat (a review of
 				// 2269eb0). The dead-mint pause such a mint begins stands: it holds
 				// mints, not seats.
+				// 🚫 And the ends this hand-out would arm had it seated nobody are armed
+				// HERE, before the look — a credential has landed, and where the look
+				// seats the connection the hand-out's own end arms nothing: seated at
+				// once on another slot's last seat, the connection left the one parked
+				// before its mint with no wake for the end of the minted relay's clock
+				// (30 s by its own timer for 5: a review of 544efc1).
+				cp.armNextEndsLocked(connIdx, asked)
 				if addr, cr, slot, hand, ok := cp.seatElsewhereLocked(connIdx, ownSlot); ok {
 					cp.mu.Unlock()
 					cp.saveToDisk()
@@ -3254,7 +3267,15 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr strin
 	// filled a slot during our fetch window, prefer the most-active
 	// one. logSkips=false because Phase 1's initial scan already
 	// emitted any per-slot "VK-saturated" lines for these slots.
-	if slot, dial, kind, ok := cp.pickForHandOutLocked(connIdx, ownSlot, false); slot >= 0 { // the same choice as every hand-out: the override's, the health's
+	// 🚫 …but not inside the path-change pause — one that began during the fetch
+	// included: no seat is handed then (handOut's first gate, asked again behind
+	// the fetch). The mint's failure is returned as it is; the pause's own timer
+	// wakes whoever waits.
+	slot, dial, kind, ok := -1, "", "", false
+	if !time.Now().Before(cp.pauseAcquireUntil) {
+		slot, dial, kind, ok = cp.pickForHandOutLocked(connIdx, ownSlot, false) // the same choice as every hand-out: the override's, the health's
+	}
+	if slot >= 0 {
 		if !ok {
 			park := cp.relayParkLocked(connIdx, slot)
 			cp.mu.Unlock()
