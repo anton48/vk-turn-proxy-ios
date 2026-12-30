@@ -185,16 +185,35 @@ func TestRetryWaitsTakeTheParkErrorsChannel(t *testing.T) {
 	}
 	c := string(creds)
 	parks := regexp.MustCompile(`&poolParkError\{`).FindAllStringIndex(c, -1)
-	if len(parks) != 8 {
-		t.Fatalf("creds.go constructs poolParkError %d times, want 8 (the pause, the relay-refusal breaker's mint pause, the cold-start cap, no slot, a credential issued again with all its previous holders still out, a fresh credential naming only relays marked unreachable — into its slot, or into an empty one —, a fresh credential pending on its relay's quota clock)", len(parks))
+	if len(parks) != 7 {
+		t.Fatalf("creds.go constructs poolParkError %d times, want 7 (the pause, the relay-refusal breaker's mint pause, the cold-start cap, no slot; and behind a successful mint: a fresh credential naming only relays marked unreachable, one pending on its relay's quota clock, one issued again with all its previous holders still out)", len(parks))
 	}
+	// The parks behind a successful mint are made in ONE stretch that never lets
+	// the lock go — each takes the channel in its own literal — and leave through
+	// one place (TestEveryParkBehindASuccessfulMintLeavesThroughOnePlace).
+	mint := strings.Index(c, "\tif fetchErr == nil {\n\t\tgot, why := target, ")
+	from, to := mint+strings.Index(c[max(0, mint):], "var park *poolParkError"), mint+strings.Index(c[max(0, mint):], "if park != nil {")
+	if mint < 0 || from < mint || to < from || strings.Contains(c[from:to], "cp.mu.Unlock()") {
+		t.Fatalf("creds.go: the stretch that makes the parks behind a successful mint (`var park *poolParkError` … `if park != nil {`) not found, or it lets the lock go")
+	}
+	behindMint := 0
 	for _, m := range parks {
+		if m[0] > from && m[0] < to {
+			behindMint++
+			if line := c[m[0] : m[0]+strings.Index(c[m[0]:], "\n")]; !strings.HasSuffix(line, "wake: cp.slotAvailableCh}") {
+				t.Errorf("a park behind a successful mint at creds.go offset %d does not take the channel in its own literal (`wake: cp.slotAvailableCh}`), under the lock", m[0])
+			}
+			continue
+		}
 		window := c[max(0, m[0]-400):m[0]]
 		capture := strings.LastIndex(window, "wake := cp.slotAvailableCh")
 		unlock := strings.LastIndex(window, "cp.mu.Unlock()")
 		if capture < 0 || unlock < 0 || capture > unlock {
 			t.Errorf("a park at creds.go offset %d does not capture the channel (`wake := cp.slotAvailableCh`) BEFORE cp.mu.Unlock() — a channel read after the unlock can already be the next one", m[0])
 		}
+	}
+	if behindMint != 3 {
+		t.Errorf("%d parks are made behind a successful mint — want 3", behindMint)
 	}
 	// The hand-out that ends in its mint's own failure: one site, the channel
 	// captured before the unlock like a park's.
@@ -213,6 +232,44 @@ func TestRetryWaitsTakeTheParkErrorsChannel(t *testing.T) {
 		if strings.Contains(c, `fmt.Errorf("credpool: `+msg) {
 			t.Errorf("creds.go still returns %q as a plain fmt.Errorf — a park without its channel", msg)
 		}
+	}
+}
+
+// Every way a successful mint ends WITHOUT a seat for the connection that made it
+// leaves handOut through one place — the one that asks the pool once more first
+// (seatElsewhereLocked) — and the minted slot's tally of auth errors is cleared
+// in one place too, where the credential lands. Pinned by spelling: the look
+// stood before two of the parks only, and the tally was cleared at three of the
+// exits and missed at the others (a review of 2269eb0); a park added with a
+// return of its own is the next one without either.
+// Sabotage seen red: a park behind the mint returning by itself; the tally
+// cleared at an exit again.
+func TestEveryParkBehindASuccessfulMintLeavesThroughOnePlace(t *testing.T) {
+	src, err := os.ReadFile("creds.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := string(src)
+	from, to := strings.Index(c, "\tif fetchErr == nil {\n\t\tgot, why := target, "), strings.Index(c, "\t// Fetch failed.")
+	if from < 0 || to < from {
+		t.Fatal("creds.go: handOut's stretch behind a successful mint not found")
+	}
+	mint := c[from:to]
+	if n := strings.Count(c, "cp.seatElsewhereLocked("); n != 1 || strings.Count(mint, "cp.seatElsewhereLocked(") != 1 {
+		t.Errorf("creds.go asks the pool once more (cp.seatElsewhereLocked) in %d places — want 1, behind the successful mint", n)
+	}
+	if n := strings.Count(mint, "return \"\", nil, -1, 0, "); n != 1 || !strings.Contains(mint, "return \"\", nil, -1, 0, park\n") {
+		t.Errorf("handOut returns without a seat %d times behind a successful mint — want 1: `return \"\", nil, -1, 0, park`, behind the look at the pool", n)
+	}
+	look, out := strings.Index(mint, "cp.seatElsewhereLocked("), strings.Index(mint, "return \"\", nil, -1, 0, park\n")
+	if look < 0 || out < look {
+		t.Error("the park's return does not stand behind the look at the pool")
+	}
+	if n := strings.Count(mint, "cp.clearAuthErrors(got)"); n != 1 || strings.Contains(mint, "cp.authErrors[") {
+		t.Errorf("the minted slot's tally of auth errors is cleared %d times behind a successful mint (and by hand: %v) — want once, where the credential lands", n, strings.Contains(mint, "cp.authErrors["))
+	}
+	if landed, first := strings.Index(mint, "cp.clearAuthErrors(got)"), strings.Index(mint, "var park *poolParkError"); landed < 0 || first < landed {
+		t.Error("the tally is not cleared BEFORE the first way the hand-out can end")
 	}
 }
 

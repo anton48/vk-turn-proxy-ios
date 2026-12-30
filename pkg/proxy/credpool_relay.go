@@ -1294,8 +1294,9 @@ func (cp *credPool) blockedForMintLocked(slot int, unanswered []string) bool {
 }
 
 // seatElsewhereLocked: a hand-out about to PARK behind its own mint — the
-// credential it minted cannot seat it: its relay under its clock or a bar, or
-// full — asks the pool's pick once more, as the path of a failed mint does.
+// credential it minted cannot seat it: nothing on it to dial (its relays
+// marked, by the mint's end), its relay under its clock or a bar, or full —
+// asks the pool's pick once more, as the path of a failed mint does.
 // The mint ran with the lock let go, for as long as VK took. A seat that came
 // meanwhile — the own relay answering again, a relay's clock run out — was
 // announced to the connections that WAITED, and this one was not among them:
@@ -1318,30 +1319,38 @@ func (cp *credPool) seatElsewhereLocked(connIdx, ownSlot int) (addr string, cred
 }
 
 // replaceableLocked: slot's credential is one the mint's second pass replaces
-// for a connection that would dial relayOf() on it — nobody holds it, no fetch
-// is out for the slot, no mint pause runs on it, and it is BLOCKED (no relay
-// to dial, a mint has something to bring: blockedForMintLocked) or BENCHED
-// under a bar a mint may answer (mintMayHelpLocked, on that relay). The pass's
-// own test (mintTargetLocked) and what the release of a last lease asks
-// (lastLeaseOpensMintLocked) — ONE answer for both. Caller holds cp.mu.
-func (cp *credPool) replaceableLocked(slot int, relayOf func() string, unanswered []string, now time.Time) bool {
+// for a connection that would dial one of relaysOf() on it — nobody holds it,
+// no fetch is out for the slot, no mint pause runs on it, and it is BLOCKED
+// (no relay to dial, a mint has something to bring: blockedForMintLocked) or
+// BENCHED under a bar a mint may answer (mintMayHelpLocked, on such a relay).
+// The pass's own test (mintTargetLocked: the one relay its connection would
+// dial) and what the release of a last lease asks (lastLeaseOpensMintLocked:
+// every relay the credential names) — ONE answer for both. Caller holds cp.mu.
+func (cp *credPool) replaceableLocked(slot int, relaysOf func() []string, unanswered []string, now time.Time) bool {
 	e := cp.pool[slot]
 	blocked := cp.blockedForMintLocked(slot, unanswered)
-	benched := e.creds != nil && cp.mintMayHelpLocked(slot, relayOf(), now)
+	benched := false
+	if e.creds != nil {
+		for _, relay := range relaysOf() {
+			benched = benched || cp.mintMayHelpLocked(slot, relay, now)
+		}
+	}
 	return e.creds != nil && (benched || blocked) && e.active == 0 && !e.fetching && !now.Before(e.cooldownUntil)
 }
 
-// lastLeaseOpensMintLocked: the release of slot's last lease — it was on relay
-// — has opened the slot for a mint: the second pass would take it now
-// (replaceableLocked), and a hand-out asked this moment REACHES that pass —
-// not while the path-change pause runs, nor behind the relay-health park (the
-// dead-mint pause holds a re-mint) or the quota breaker's pause
-// (mintGatesOpenLocked). Caller holds cp.mu.
-func (cp *credPool) lastLeaseOpensMintLocked(slot int, relay string, now time.Time) bool {
+// lastLeaseOpensMintLocked: the release of slot's last lease has opened the
+// slot for a mint: the second pass would take it now (replaceableLocked) for
+// a connection that would dial SOME relay the credential names — the pass
+// asks of the one relay ITS connection would dial, and who waits, with a
+// cursor on which relay, a release does not know — and a hand-out asked this
+// moment REACHES that pass: not while the path-change pause runs, nor behind
+// the relay-health park (the dead-mint pause holds a re-mint) or the quota
+// breaker's pause (mintGatesOpenLocked). Caller holds cp.mu.
+func (cp *credPool) lastLeaseOpensMintLocked(slot int, now time.Time) bool {
 	if cp.configuredOffLocked(slot) || now.Before(cp.pauseAcquireUntil) {
 		return false
 	}
-	if !cp.replaceableLocked(slot, func() string { return relay }, cp.unansweredRelaysLocked(), now) {
+	if !cp.replaceableLocked(slot, func() []string { return cp.candidatesLocked(slot) }, cp.unansweredRelaysLocked(), now) {
 		return false
 	}
 	return cp.mintGatesOpenLocked(now)

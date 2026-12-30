@@ -1893,6 +1893,14 @@ func (cp *credPool) recordAuthError(slot int) {
 	cp.authErrors[slot].Add(1)
 }
 
+// clearAuthErrors: a fresh credential has landed in slot — the tally is that
+// credential's own from here.
+func (cp *credPool) clearAuthErrors(slot int) {
+	if slot >= 0 && slot < len(cp.authErrors) {
+		cp.authErrors[slot].Store(0)
+	}
+}
+
 // authErrorCount returns the current accumulated auth-error count for the
 // slot since it was last refilled. -1 for invalid slot.
 func (cp *credPool) authErrorCount(slot int) int64 {
@@ -2817,7 +2825,7 @@ func (cp *credPool) mintTargetLocked(connIdx, ownSlot int) int {
 				// b7a5584: four slots filled, then a fixed list of two).
 				continue
 			}
-			if cp.replaceableLocked(slot, func() string { return cp.peekAddrLocked(slot, connIdx) }, unanswered, now) {
+			if cp.replaceableLocked(slot, func() []string { return []string{cp.peekAddrLocked(slot, connIdx)} }, unanswered, now) {
 				target = slot
 				break
 			}
@@ -3100,6 +3108,7 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr strin
 	}
 	if fetchErr == nil {
 		got, why := target, ""
+		dialable := true // what landed names a relay a connection can dial (noteMintLocked) — false: the dead-mint pause's business, and no seat on it
 		if owns {
 			// The entry's count comes from the record of leases still out on
 			// this very (slot, credential) — see credPool.holders. For a NEW
@@ -3112,26 +3121,15 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr strin
 			held := cp.outstandingLocked(target, creds)
 			cp.placeLocked(target, credPoolEntry{addr: addr, addrs: cp.candidatesForSlot(target, creds), creds: creds, ts: time.Now(), minted: true, active: held, gen: gen})
 			cp.noteFetchAnsweredLocked(creds, fetchStart)
-			if !cp.noteMintLocked(target) {
-				wake := cp.slotAvailableCh
-				cp.mu.Unlock()
-				cp.saveToDisk()
-				return "", nil, -1, 0, &poolParkError{msg: fmt.Sprintf("credpool: the fresh credential in slot %d names only relays marked unreachable — parking", target), wake: wake}
-			}
+			dialable = cp.noteMintLocked(target)
 			// The seat is taken below, after the address is picked — and
 			// judged against THAT relay's quota and the holders still out on
 			// it (roomOnLocked).
 		} else {
 			cp.noteFetchAnsweredLocked(creds, fetchStart)
-			if !cp.health.hasCandidate(cp.candidatesForSlot(-1, creds)) {
-				if got, why = cp.placeIntoEmptySlotLocked(addr, creds, 0); got >= 0 && !cp.noteMintLocked(got) {
-					wake := cp.slotAvailableCh
-					cp.mu.Unlock()
-					cp.saveToDisk()
-					return "", nil, -1, 0, &poolParkError{msg: fmt.Sprintf("credpool: the fresh credential in slot %d names only relays marked unreachable — parking", got), wake: wake}
-				}
-			} else {
-				got, why = cp.placeIntoEmptySlotLocked(addr, creds, 0) // the seat below, after the pick
+			lame := !cp.health.hasCandidate(cp.candidatesForSlot(-1, creds)) // (asked before the placement, as ever)
+			if got, why = cp.placeIntoEmptySlotLocked(addr, creds, 0); got >= 0 && lame {
+				dialable = cp.noteMintLocked(got)
 			}
 		}
 		if got < 0 {
@@ -3142,6 +3140,11 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr strin
 			log.Printf("credpool: conn %d: slot %d changed hands during the fetch — fetched cred dropped (%s)", connIdx, target, why)
 			fetchErr = fmt.Errorf("credpool: slot %d changed hands during the fetch, fetched cred dropped (%s)", target, why)
 		} else {
+			// A fresh credential sits in its slot: the tally of auth errors is ITS OWN
+			// from here — whatever becomes of this hand-out. 🚫 Cleared exit by exit
+			// it was missed at two: the park «nothing to dial» never cleared it, and
+			// the seat taken elsewhere (below) came without it (a review of 2269eb0).
+			cp.clearAuthErrors(got)
 			// The fresh credential sits in its slot now — and the slot has to
 			// be READY like any other before a seat is taken: in cookie mode
 			// its relay's seats may still be held by leases that ended a
@@ -3157,67 +3160,66 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr strin
 			// out, and the re-try was booked as FAILED — the next one two minutes
 			// off, with the clock long out by then (traced in a start that was
 			// given up: two relays so, the seventh attempt spent on a re-mint).
-			dial := cp.peekAddrLocked(got, connIdx)
-			if dial == "" {
-				park := cp.relayParkLocked(connIdx, got)
-				cp.mu.Unlock()
-				cp.saveToDisk()
-				return "", nil, -1, 0, park
-			}
-			if until := cp.barredUntilLocked(got, dial); time.Now().Before(until) {
-				// 🚫 …but first the pool once more (seatElsewhereLocked): the mint ran
-				// with the lock let go, and a seat that came meanwhile was told to
-				// the connections that WAITED — this one was minting.
-				if addr, cr, slot, hand, ok := cp.seatElsewhereLocked(connIdx, ownSlot); ok {
-					cp.mu.Unlock()
-					cp.saveToDisk()
-					log.Printf("credpool: conn %d minted slot %d, whose relay is not to be dialled yet — seated on slot %d meanwhile (%s)", connIdx, got, slot, addr)
-					return addr, cr, slot, hand, nil
-				}
+			//
+			// 🚫 And every way this ends WITHOUT a seat on the minted credential is a
+			// `park` — taken to ONE place below, which asks the pool once more first.
+			var park *poolParkError
+			say := func() {} // the park's own line, said only where the connection does park
+			dial := ""
+			if !dialable {
+				park = &poolParkError{msg: fmt.Sprintf("credpool: the fresh credential in slot %d names only relays marked unreachable — parking", got), wake: cp.slotAvailableCh}
+			} else if dial = cp.peekAddrLocked(got, connIdx); dial == "" {
+				park = cp.relayParkLocked(connIdx, got)
+			} else if until := cp.barredUntilLocked(got, dial); time.Now().Before(until) {
+				// 🚫 The clock's end is armed whether this connection parks or is seated
+				// elsewhere: a credential has landed that a connection parked EARLIER
+				// knows nothing of — its park armed the ends there were then.
 				wait := time.Until(until).Round(time.Second)
 				cp.armHealthWakeLocked(until)
-				wake := cp.slotAvailableCh
-				cp.mu.Unlock()
-				if got < len(cp.authErrors) {
-					cp.authErrors[got].Store(0)
+				say = func() {
+					log.Printf("credpool: conn %d: the fresh credential in slot %d dials a relay whose seats may still be held — pending, usable in %s — parking", connIdx, got, wait)
 				}
-				cp.saveToDisk()
-				log.Printf("credpool: conn %d: the fresh credential in slot %d dials a relay whose seats may still be held — pending, usable in %s — parking", connIdx, got, wait)
-				return "", nil, -1, 0, &poolParkError{msg: fmt.Sprintf("credpool: slot %d's fresh credential is pending (its relay's seats may still be held) — parking, usable in %s", got, wait), wake: wake}
-			}
-			// A credential issued AGAIN into its slot (cookie mode after a
-			// Resume's invalidate()) starts with its previous holders still
-			// seated; with every seat on this relay out there is none for us
-			// — an eleventh lease on one credential is what earns a 486 — so
-			// the credential is kept and we park: those holders' releases
-			// announce the room.
-			if !cp.roomOnLocked(got, dial) {
-				if addr, cr, slot, hand, ok := cp.seatElsewhereLocked(connIdx, ownSlot); ok { // (as above: the pool once more before the park)
-					cp.mu.Unlock()
-					cp.saveToDisk()
-					log.Printf("credpool: conn %d minted slot %d, whose relay has no seat left — seated on slot %d meanwhile (%s)", connIdx, got, slot, addr)
-					return addr, cr, slot, hand, nil
-				}
+				park = &poolParkError{msg: fmt.Sprintf("credpool: slot %d's fresh credential is pending (its relay's seats may still be held) — parking, usable in %s", got, wait), wake: cp.slotAvailableCh}
+			} else if !cp.roomOnLocked(got, dial) {
+				// A credential issued AGAIN into its slot (cookie mode after a
+				// Resume's invalidate()) starts with its previous holders still
+				// seated; with every seat on this relay out there is none for us
+				// — an eleventh lease on one credential is what earns a 486 — so
+				// the credential is kept and we park: those holders' releases
+				// announce the room.
 				held := cp.seatsOnLocked(got, dial)
-				wake := cp.slotAvailableCh
-				cp.mu.Unlock()
-				if got < len(cp.authErrors) {
-					cp.authErrors[got].Store(0)
+				say = func() {
+					log.Printf("credpool: conn %d: slot %d's credential was issued again with its %d previous holders still out — kept, no seat until they release", connIdx, got, held)
 				}
-				cp.saveToDisk()
-				log.Printf("credpool: conn %d: slot %d's credential was issued again with its %d previous holders still out — kept, no seat until they release", connIdx, got, held)
-				return "", nil, -1, 0, &poolParkError{msg: fmt.Sprintf("credpool: slot %d's credential was issued again with its %d previous holders still out — parking until they release", got, held), wake: wake}
-			}
-			if picked, ok := cp.pickAddrLocked(got, connIdx); !ok || (picked != dial && !cp.seatableOnLocked(got, picked)) {
+				park = &poolParkError{msg: fmt.Sprintf("credpool: slot %d's credential was issued again with its %d previous holders still out — parking until they release", got, held), wake: cp.slotAvailableCh}
+			} else if picked, ok := cp.pickAddrLocked(got, connIdx); !ok || (picked != dial && !cp.seatableOnLocked(got, picked)) {
 				// (The pick names another address than the one judged, and that
 				// one has no seat — the looks are a moment apart: parked, as
 				// with nothing to dial.)
-				park := cp.relayParkLocked(connIdx, got)
-				cp.mu.Unlock()
-				cp.saveToDisk()
-				return "", nil, -1, 0, park
+				park = cp.relayParkLocked(connIdx, got)
 			} else {
 				dial = picked
+			}
+			if park != nil {
+				// 🚫 …but first the pool once more (seatElsewhereLocked): the mint ran
+				// with the lock let go, and a seat that came meanwhile was told to
+				// the connections that WAITED — this one was minting. ONE place for
+				// every park behind a successful mint: asked before two of them only
+				// (the relay under its clock; full), the connection whose mint landed
+				// a relay marked meanwhile — or refused the peer inside the mint —
+				// still slept its own timer out beside a free seat (a review of
+				// 2269eb0). The dead-mint pause such a mint begins stands: it holds
+				// mints, not seats.
+				if addr, cr, slot, hand, ok := cp.seatElsewhereLocked(connIdx, ownSlot); ok {
+					cp.mu.Unlock()
+					cp.saveToDisk()
+					log.Printf("credpool: conn %d minted slot %d and is not seated on it (%s) — seated on slot %d meanwhile (%s)", connIdx, got, park.msg, slot, addr)
+					return addr, cr, slot, hand, nil
+				}
+				cp.mu.Unlock()
+				cp.saveToDisk()
+				say()
+				return "", nil, -1, 0, park
 			}
 			cp.spendSilentRunLocked(connIdx, runSeen) // the credential this very ask minted: where its run of silent relays stood, that was the run's one refusal (credpool_relay.go)
 			hand := cp.handOutLocked(connIdx, got, dial)
@@ -3229,9 +3231,6 @@ func (cp *credPool) handOut(connIdx int, allowCaptchaBlock bool) (seatAddr strin
 			} else {
 				log.Printf("credpool: conn %d: slot %d changed hands during the fetch — fresh cred placed into slot %d (%d/%d slots filled)",
 					connIdx, target, got, filled, cp.size)
-			}
-			if got < len(cp.authErrors) {
-				cp.authErrors[got].Store(0)
 			}
 			cp.saveToDisk()
 			// Inline fetch placed a fresh cred into a previously empty/
@@ -3460,12 +3459,16 @@ func (cp *credPool) release(slot int, creds *TURNCreds, addr string) {
 	// later (a review of 6accf87: up at the 60th second for the 36th).
 	// 🚫 A LOOK: nothing of it is kept (relayHealth.look) — the session ending
 	// here still stands in the tables a relay's voice is read from.
-	relay := addr
-	if !on {
-		relay = cp.dialNowLocked(slot) // the lease's relay is not on record: the one the slot's questions are asked of
-	}
+	// 🚫 Asked of EVERY relay the credential names, not of the one this lease
+	// was on: the pass asks of the relay the connection that asks would dial,
+	// and where a credential names several (anonymous mode, a WorkSpace
+	// guest) the last lease may end on another relay than the one refused —
+	// the waiter whose cursor stood on the refused one slept its own timer
+	// out, thirty seconds, with the slot a mint's target for it (a review of
+	// f95965c). The price, said: with no waiter's cursor on such a relay the
+	// wake brings asks that are refused.
 	mintTarget := cp.health.look(func() bool {
-		return cp.lastLeaseOpensMintLocked(slot, relay, now)
+		return cp.lastLeaseOpensMintLocked(slot, now)
 	})
 	cp.mu.Unlock()
 	if slotBecomesUsable || mintTarget {
