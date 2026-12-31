@@ -36,6 +36,7 @@ import (
 
 	"github.com/pion/dtls/v3"
 	"github.com/pion/dtls/v3/pkg/crypto/selfsign"
+	"github.com/pion/dtls/v3/pkg/protocol/recordlayer"
 	"github.com/pion/rtp"
 	"github.com/pion/srtp/v3"
 )
@@ -110,6 +111,36 @@ func IsDTLS(b byte) bool { return b >= 20 && b <= 63 }
 // packet (version-2 in top 2 bits → 128..191).
 func IsRTP(b byte) bool { return b >= 128 && b <= 191 }
 
+// afterHandshake returns what of a datagram is heard on the DTLS leg once the
+// handshake is done; b is compacted in place. An unencrypted record is
+// nobody's word then — whoever can send from the peer's address could send it
+// — and pion acts on more of them than alerts: a plain alert ends the
+// connection, and plain application data, a change-cipher-spec with a wrong
+// body or a record of an unknown type make it send the PEER a fatal alert of
+// its own. So of epoch 0 only handshake messages stay, and every record is
+// looked at, not the datagram's first: pion takes a datagram apart and hears
+// each record by itself — the split here is pion's own function. Encrypted
+// records, the peer's goodbye among them, pass as they are. The server's copy
+// of this package has the same function.
+func afterHandshake(b []byte) []byte {
+	recs, err := recordlayer.UnpackDatagram(b)
+	if err != nil {
+		return nil // pion drops such a datagram whole
+	}
+	n, cut := 0, false
+	for _, r := range recs {
+		if r[3]|r[4] == 0 && r[0] != 22 {
+			cut = true
+			continue
+		}
+		if cut {
+			copy(b[n:], r)
+		}
+		n += len(r)
+	}
+	return b[:n]
+}
+
 // ─── Client ───────────────────────────────────────────────────────────────
 
 // Client performs a DTLS-SRTP handshake on top of an existing
@@ -149,7 +180,8 @@ func Client(ctx context.Context, underlay net.PacketConn, remote net.Addr, rxDep
 	// Using context.Background() as the demux's parent makes that
 	// boundary explicit — only Close ends the demux.
 	demuxCtx, demuxCancel := context.WithCancel(context.Background())
-	go runDemuxFromPacketConn(demuxCtx, underlay, dtlsCh, rtpCh, rxDepthGauge)
+	var established atomic.Bool // the handshake is done: the demux hears no plain record but a handshake message from here
+	go runDemuxFromPacketConn(demuxCtx, underlay, dtlsCh, rtpCh, rxDepthGauge, &established)
 
 	adapter := &packetConnAdapter{
 		raw:    underlay,
@@ -186,6 +218,7 @@ func Client(ctx context.Context, underlay net.PacketConn, remote net.Addr, rxDep
 		return nil, fmt.Errorf("srtpwrap: dtls client handshake: %w", hsErr)
 	}
 
+	established.Store(true)
 	wrap, err := newWrappedConn(underlay, remote, dconn, rtpCh, true /*isClient*/, demuxCancel)
 	if err != nil {
 		_ = dconn.Close()
@@ -193,6 +226,7 @@ func Client(ctx context.Context, underlay net.PacketConn, remote net.Addr, rxDep
 		demuxCancel()
 		return nil, fmt.Errorf("srtpwrap: post-handshake setup: %w", err)
 	}
+	go wrap.watchPeer()
 	return wrap, nil
 }
 
@@ -686,6 +720,30 @@ func (c *wrappedConn) Write(b []byte) (int, error) {
 	return len(b), nil
 }
 
+// watchPeer ends the connection when the peer says it is over (a DTLS
+// close_notify): a server that is closed — restarted — says goodbye to every
+// session, and nothing else reads the DTLS leg behind the handshake, so the
+// goodbye went unheard and the session stood until its echoes were two
+// minutes stale. A Read parked on the connection then returns net.ErrClosed.
+func (c *wrappedConn) watchPeer() {
+	buf := make([]byte, 64)
+	for {
+		// Behind the handshake the leg carries no data: an answer other than
+		// the end is a stray record.
+		if _, err := c.dtlsConn.Read(buf); err != nil {
+			if errors.Is(err, io.EOF) || errors.Is(err, dtls.ErrConnClosed) || errors.Is(err, net.ErrClosed) {
+				_ = c.Close()
+				return
+			}
+			select {
+			case <-c.closed:
+				return
+			case <-time.After(100 * time.Millisecond):
+			}
+		}
+	}
+}
+
 func (c *wrappedConn) Close() error {
 	var err error
 	c.closeOnce.Do(func() {
@@ -798,7 +856,7 @@ func (c *wrappedConn) fireDeadline() {
 
 // ─── client-side demux from a single-peer PacketConn ──────────────────────
 
-func runDemuxFromPacketConn(ctx context.Context, raw net.PacketConn, dtlsCh, rtpCh chan<- []byte, rxDepthGauge *atomic.Int64) {
+func runDemuxFromPacketConn(ctx context.Context, raw net.PacketConn, dtlsCh, rtpCh chan<- []byte, rxDepthGauge *atomic.Int64, established *atomic.Bool) {
 	// Cancellation pattern: ReadFrom blocks until a packet actually
 	// arrives. To unblock on ctx cancellation, AfterFunc sets the read
 	// deadline to "now" — the next ReadFrom returns immediately with a
@@ -845,6 +903,11 @@ func runDemuxFromPacketConn(ctx context.Context, raw net.PacketConn, dtlsCh, rtp
 		}
 		if n == 0 {
 			continue
+		}
+		if IsDTLS(buf[0]) && established.Load() {
+			if n = len(afterHandshake(buf[:n])); n == 0 {
+				continue
+			}
 		}
 		// pktPoolGet returns a pool-backed slice; pktPoolPut on
 		// wrappedConn.Read consumer side returns it after decrypt.
